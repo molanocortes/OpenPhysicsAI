@@ -1,0 +1,13 @@
+{
+  "title": "Conduction with energy-coupled keyhole depth",
+  "who": "weihaoyang",
+  "ai": "OpenAI Codex",
+  "libraries": ["OpenPhysicsAI"],
+  "open": true,
+  "baseline": false,
+  "builds_on": "OpenPhysicsAI G20 conduction solver and Ye et al. (2019), doi:10.1002/adem.201900185",
+  "description": "The G20 finite-volume enthalpy solver predicts lateral melt. The depth is the larger of the conduction prediction and the estimate from a dimensionless laser energy-coupling model with saturating absorptivity. The depth correction uses no benchmark measurements or case IDs.",
+  "commands": {
+    "metal-printing": "python3 flags/entries/weihaoyang/predict.py"
+  }
+}
