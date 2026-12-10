@@ -52,6 +52,10 @@ typedef struct SupportCellProps {
     double C[36];                    /* the cell's effective stiffness matrix over the solid's E (Voigt, engineering shear) */
     double cond_z, cond_x, cond_y;   /* conductivities over that of solid */
     double surface_per_volume;       /* 1/m: the pattern's surface area per unit cell volume (heat it exchanges with the air) */
+    double area_z;                   /* the load-bearing horizontal area fraction: over the cell's voxel layers, the smallest sum
+                                      * of the solid fractions of the voxels that carry load, over the cell's area; 1 for an
+                                      * explicit support, 0 for the homogeneous type, which has no geometry (supports.md
+                                      * section 6) */
     int voxels_per_pitch, layers;    /* the discretisation used */
     int elements;                    /* solid voxels in the mechanical solve */
 } SupportCellProps;
@@ -72,6 +76,18 @@ bool support_spec_check(const SupportSpec *s, char *err, size_t errlen);
  * Prismatic types ignore d0 and d1 outside the tooth band and solve a slab two pitches tall. */
 bool support_cell_solve(const SupportSpec *s, double d0, double d1, double nu, int voxels, SupportCellProps *out, char *err,
                         size_t errlen);
+
+/* The check F2 of supports.md section 6: the cell of the slab between d0 and d1 solved explicitly under the macroscopic
+ * uniaxial stress sigma_zz = 1 (the macroscopic strain (C + 1e-6 C_solid)^-1 (0, 0, 1, 0, 0, 0), C over the solid's E, the
+ * matrix the build applies). mean: the volume mean of sigma_zz over the cell; section: the mean of sigma_zz over the
+ * load-bearing voxels of the narrowest horizontal section (its force over their solid area); area_z as in
+ * SupportCellProps. False with a message when the cell cannot be solved. */
+bool support_cell_section_stress(const SupportSpec *s, double d0, double d1, double nu, int voxels, double *mean, double *section,
+                                 double *area_z, char *err, size_t errlen);
+
+/* The wall stress estimate of a homogenised support element (supports.md section 6): its macroscopic sigma_zz over the
+ * load-bearing area fraction of its band; NAN when area_z is not positive (no geometry) */
+double support_wall_stress(double sigma_zz, double area_z);
 
 /* The homogenised stiffness of any periodic cell given voxel by voxel, by the same solver and the same scaling of each
  * voxel by its solid fraction (GOALS.md G23 step 5: the lattice cores of src/cad/lattice.cpp). phi: n x n x nz solid

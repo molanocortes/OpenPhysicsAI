@@ -42,7 +42,8 @@ WEB = os.path.join(ROOT, "build", "web")
 OUT = os.path.join(WEB, "site", "lab")
 CATALOGUE = os.path.join(ROOT, "site", "lab", "catalogue.json")
 
-# the 3D magnetic backends need MFEM (C++), which this build does not carry; the headset's scene writer is not used
+# the 3D magnetic backends need MFEM (C++), which this build does not carry, and so does the only caller of spdirect.c (the
+# physics kernel's sparse solve, in the core on every native system since 2026-11-07); the headset's scene writer is not used
 LEAVE_OUT = {"src/lab/magnet/spdirect.c", "src/lab/magnet/motor3d.c", "src/lab/magnet/induct3d.c", "src/lab/labxr.c"}
 
 CFLAGS = ["-std=c11", "-O2", "-ffp-contract=off", "-D_GNU_SOURCE", "-DOPENPHYSICS_HAS_MFEM=0",

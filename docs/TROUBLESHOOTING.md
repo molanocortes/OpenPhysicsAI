@@ -25,19 +25,32 @@ so a 3D case can take many minutes on a laptop. `flag_3d` and `heart_valve` cann
 valve's leaflets) is an immersed boundary that only the GPU engine has, and `labrun` says so. The water scenarios need nothing: without Metal they run on the CPU by
 themselves. In the test suites the GPU cases are reported as not run on such a machine, not as failures.
 
-## "the physics kernel needs macOS for now" (and the same for 3D magnetics)
+## "3D magnetics needs macOS for now", or a kernel field "is not symmetric ... needs macOS for now"
 
-The kernel ([docs/lab/kernel.md](lab/kernel.md)) and 3D magnetics solve with MFEM and with the sparse direct solvers of
-Apple's Accelerate framework. MFEM builds on Linux (`make mfem`), but two of the lab's files still call Accelerate, so
-on Linux the twelve examples that need them (the nine `kernel_*`, `pm_motor_3d`, `pm_motor_3d_drive`,
-`induction_gear`) stop with this message. `make mfem` does not change that. A portable sparse solver in their place is
-open work. On macOS, run `make mfem` once per clone, then `make lab` again.
+3D magnetics and the kernel's fields that convect (or carry a full diffusion tensor) need the pivoted sparse solvers of
+Apple's Accelerate framework: a nearly semidefinite or indefinite system (3D magnetics) and a non-symmetric one (the
+LU). On Linux `pm_motor_3d`, `pm_motor_3d_drive` and `induction_gear` stop with the first message, and a kernel scenario
+whose field convects with the second, before its mesh is built (none of the nine `kernel_*` examples does: the heated
+ring's convection is a boundary's heat transfer coefficient). The rest of the kernel is set up to build on Linux since 2026-11-07: its symmetric
+systems go to the engine's own supernodal Cholesky
+([kernel.md](lab/kernel.md#without-accelerate-the-built-in-sparse-solver-2026-11-07)), verified on macOS against
+Accelerate. It has not yet been built or run on Linux, so there it links only when asked: `make mfem`, then `make
+PHYSICS_KERNEL=1` (since 2026-11-08; plain `make` on a clone with MFEM builds as before, without the kernel). A build
+without the kernel says "this build has no physics kernel: build MFEM first (make mfem), then rebuild" on macOS, and on
+Linux "... then make PHYSICS_KERNEL=1, which links it on this system until its run here has passed". Builds before
+2026-11-07 said "the physics kernel needs macOS for now" on Linux. On macOS, `OPENPHYSICS_SPARSE=builtin` sends every sparse solve to the built-in solver, as on Linux: `labrun` then
+refuses a convecting kernel field and 3D magnetics before their mesh, with the reasons Linux gives. It is meant for the
+kernel and `labrun`: `mag3dtest` and `eddy3dtest`, macOS programs that call 3D magnetics directly, are not run with it
+(`eddy3dtest` stops at I1 on the refused indefinite factorisation).
 
 ## "the fluid's viscosity, diffusivity and heat capacity, and largest_speed_m_s, must be positive"
 
-`examples/lab/crossflow_fan.json` and `examples/lab/seat_climate.json` stop with this on every system: their fluid has
-no `thermal_diffusivity_m2_s` and no `volumetric_heat_capacity_j_m3k`, which the heat solver asks for. They are known
-to be broken and will be fixed; use another example.
+`examples/lab/crossflow_fan.json` and `examples/lab/seat_climate.json` stopped with this on every system from
+2026-09-27 to 2026-10-29: their fluid had no `thermal_diffusivity_m2_s` and no `volumetric_heat_capacity_j_m3k`, which
+the heat solver asks for (the generator `tools/lab_scenarios.py` had a second table of air, for the 3D flow examples,
+that replaced the first). Both are fixed, with the air's values from the same table A.4 as its viscosity and density,
+and `make test-examples` now starts every example so that this cannot go unseen again. If you meet the message with
+another heat scenario, add the two properties of your fluid, each with its source.
 
 ## `labfilm` shows only the outside of a 3D result
 
@@ -65,11 +78,19 @@ which draws volumes and cuts, or read numbers from it with `./build/labprobe` (f
 - The command must be the absolute path of `openphysics-mcp` in your clone (or `navier-mcp`, its old name). Relative
   paths and `~` are not expanded by every client.
 - Run `./openphysics-ctl doctor`: its `mcp_stdio_transport` line says whether the server answers `initialize` and how
-  many tools it lists (75 by default; 88 with `--lab`).
+  many tools it lists (79 by default; 100 with `--lab`; counted 2026-10-29).
 - Nothing may be written to the server's standard output except protocol messages. Wrappers that print a banner break
   the connection; the server's own log goes to standard error.
-- If the client's context is small, the 75 tool definitions are large (about 325 KB). `--lab REPO --lean` serves 16
-  tools instead and reaches the engine's operations through three of them.
+- If the client's context is small, the 79 tool definitions are large (about 380 KB). `--lab REPO --lean` serves 27
+  tools instead and reaches the engine's operations through three of them. Since 2026-11-07 the 79 take about 300 KB:
+  a key an operation shares with a sibling is served as "as in SIBLING" (`setup_validate` as `analysis_run`, the LPBF
+  operations as `lpbf_build_run`). If a client needs every detail inside each tool, `--full-schemas` serves them in
+  full ([compact schemas](mcp-clients.md#compact-schemas-2026-11-07)); calls are validated against the full schema
+  either way.
+- Since 2026-11-08 an answer that names a PNG by path (`cad_part`'s preview, a compensation job's builds) carries up to
+  two of them as pictures, 1 to 2 thousand tokens each. If a client's context fills too fast, or a client cannot show
+  images, `--no-inline-pictures` leaves them out; the paths stay in the answer
+  ([mcp-clients.md](mcp-clients.md#pictures-a-result-names-by-path-2026-11-07)).
 - The server reads files only below its read roots (`$HOME`, `/tmp`, `/Volumes`, the working directory). For STL files
   elsewhere add `--allow-read DIR`.
 - Without `--embedded`, the server connects to a running `openphysics-server` (or one from before the rename) if one

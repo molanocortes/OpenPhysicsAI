@@ -1061,7 +1061,8 @@ typedef enum { RK_STATIC = 0, RK_TRANSIENT, RK_UNSUPPORTED } ResultKind;
 static ResultKind result_kind_of(const char *kind) {
     if (!strcmp(kind, "static_structural")) return RK_STATIC;
     if (!strcmp(kind, "transient_thermal") || !strcmp(kind, "thermomechanical") ||
-        !strcmp(kind, "conjugate_heat_transfer") || !strcmp(kind, "fff_print") || !strcmp(kind, "lpbf_build"))
+        !strcmp(kind, "conjugate_heat_transfer") || !strcmp(kind, "fff_print") || !strcmp(kind, "lpbf_build") ||
+        !strcmp(kind, "steady_thermal") || !strcmp(kind, "steady_thermomechanical")) /* one stored state */
         return RK_TRANSIENT;
     return RK_UNSUPPORTED;
 }
@@ -1149,7 +1150,7 @@ static void *acquire_result(const char *id, char *kind, size_t kindcap) {
         if (!c) return NULL;
         snprintf(c->run_dir, sizeof c->run_dir, "%s", dir);
         if (!c->job_id[0]) snprintf(c->job_id, sizeof c->job_id, "%s", id);
-        const char *k = kind[0] ? kind : (c->settings.mechanical ? "thermomechanical" : "transient_thermal");
+        const char *k = kind[0] ? kind : thermal_case_analysis(&c->settings);
         str_copy(kind, kindcap, k);
         return jobs_attach(e->jobs, id, k, dir, c, thermal_case_free, c->summary ? json_clone(c->summary) : NULL);
     }
@@ -1321,7 +1322,7 @@ static bool field_values(const void *data, const char *kind, int field, int step
         return true;
     }
     const ThermalCase *c = data;
-    s->elem_type = 0;
+    s->elem_type = c->elem_type; /* a transient run on the tetrahedral mesh is drawn on its own faces, like a static one */
     s->xyz = c->xyz, s->conn = c->conn;
     s->face_elem = c->face_elem, s->face_local = c->face_local;
     s->nfaces = c->nfaces, s->nnodes = c->nnodes, s->nelems = c->nelems;
@@ -1448,11 +1449,12 @@ bool fem_build_story(FemStory *st) {
             char *alive = calloc((size_t)nn, 1);
             if (alive) {
                 double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+                int npe = et_npe(c->elem_type);
                 for (int e = 0; e < nelems; e++) {
                     if (!element_alive(&v, e, last)) continue;
                     if (v.group && (v.group[e] == 2 || v.group[e] == 1)) continue; /* the plate and the supports are not the part */
-                    for (int k = 0; k < 8; k++) {
-                        int n = conn[8 * (size_t)e + k];
+                    for (int k = 0; k < npe; k++) {
+                        int n = conn[(size_t)npe * e + k];
                         alive[n] = 1;
                         for (int i = 0; i < 3; i++) {
                             double x = xyz[3 * (size_t)n + i];
@@ -1477,8 +1479,8 @@ bool fem_build_story(FemStory *st) {
                 for (int t = 0; t < last; t++)
                     for (int e = 0; e < nelems; e++) {
                         if (!element_alive(&v, e, t)) continue;
-                        for (int k = 0; k < 8; k++) {
-                            int n = conn[8 * (size_t)e + k];
+                        for (int k = 0; k < npe; k++) {
+                            int n = conn[(size_t)npe * e + k];
                             double uz = c->mech_u[3 * ((size_t)t * nn + n) + 2];
                             if (uz > rise) rise = uz, rise_t = t;
                         }
@@ -1584,8 +1586,8 @@ static bool transient_range(const ThermalCase *c, SurfSrc *s, int field, double 
         s->step = t;
         for (int e = 0; e < s->nelems; e++) {
             if (!element_shown(s, e) || neutral_group(s, e)) continue;
-            for (int k = 0; k < 8; k++) {
-                size_t n = (size_t)t * c->nnodes + s->conn[8 * (size_t)e + k];
+            for (int k = 0; k < et_npe(s->elem_type); k++) {
+                size_t n = (size_t)t * c->nnodes + s->conn[(size_t)et_npe(s->elem_type) * e + k];
                 double v = 0;
                 if (field == FEM_TEMPERATURE && c->T) v = c->T[n] - 273.15;
                 else if (field == FEM_VON_MISES && c->mech_vm) v = c->mech_vm[n] * 1e-6;
@@ -3999,8 +4001,8 @@ static void rebuild_surface(void) {
                 bool complete_at_time = true;
                 for (int e = 0; e < s.nelems; e++) {
                     if (!element_shown(&s, e)) { complete_at_time = false; continue; }
-                    for (int k = 0; k < 8; k++) {
-                        int n = s.conn[8 * (size_t)e + k];
+                    for (int k = 0; k < et_npe(s.elem_type); k++) {
+                        int n = s.conn[(size_t)et_npe(s.elem_type) * e + k];
                         const double *u = tc->mech_u + 3 * ((size_t)t * tc->nnodes + n);
                         big = MAXI(big, u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
                         if (print_result) for (int a = 0; a < 3; a++) {

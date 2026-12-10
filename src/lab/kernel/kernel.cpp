@@ -11,8 +11,9 @@
  *                values), tractions, a total force, a pressure on boundaries; body forces, gravity
  *   coupling     the temperature, solved or given as a formula, strains the solid (one way)
  *
- * Every system is symmetric positive definite and solved by a sparse Cholesky factorisation (Accelerate, spdirect.h),
- * double precision. Reactions come from the residual of the unconstrained system at the held degrees of freedom, so they
+ * Every system is symmetric positive definite and solved by a sparse Cholesky factorisation (spdirect.h: Accelerate on
+ * macOS, the engine's supernodal Cholesky elsewhere or with OPENPHYSICS_SPARSE=builtin, given the unknowns' coordinates
+ * for its order), double precision. Reactions come from the residual of the unconstrained system at the held degrees of freedom, so they
  * balance the loads to round-off; heat through a held boundary likewise. The run's whole record goes beside the
  * result as OUT.lab.kernel.json. */
 #include <cmath>
@@ -1022,12 +1023,64 @@ bool assign(Problem &P, Mesh &mesh, const RefCentres &ref, std::string &err) {
 
 /* ---------------------------------------------------------------- solving */
 
+/* the coordinates of every true degree of freedom of an H1 space (3 per one, the components of a vector field at their
+ * node's point), which the built-in sparse backend orders by (spdirect.h; 2026-11-07); empty for Accelerate, which does
+ * not read them, and where true dofs are not the nodes (a non-conforming mesh) or the elements have no nodes */
+std::vector<double> dof_xyz(FiniteElementSpace &fes) {
+    std::vector<double> xyz;
+    if (spd_backend() != SPD_BUILTIN || fes.GetProlongationMatrix() || fes.GetTrueVSize() != fes.GetVSize()) return xyz;
+    Mesh *mesh = fes.GetMesh();
+    int vdim = fes.GetVDim();
+    xyz.assign(3 * (size_t)fes.GetVSize(), std::nan(""));
+    Array<int> dofs;
+    Vector p(3);
+    for (int e = 0; e < mesh->GetNE(); e++) {
+        const NodalFiniteElement *fe = dynamic_cast<const NodalFiniteElement *>(fes.GetFE(e));
+        if (!fe) return std::vector<double>();
+        fes.GetElementDofs(e, dofs);
+        const IntegrationRule &ir = fe->GetNodes();
+        if (ir.GetNPoints() != dofs.Size()) return std::vector<double>();
+        ElementTransformation *T = mesh->GetElementTransformation(e);
+        for (int i = 0; i < dofs.Size(); i++) {
+            int d = dofs[i] >= 0 ? dofs[i] : -1 - dofs[i];
+            T->SetIntPoint(&ir.IntPoint(i));
+            T->Transform(ir.IntPoint(i), p);
+            for (int c = 0; c < vdim; c++) {
+                int vd = fes.DofToVDof(d, c);
+                vd = vd >= 0 ? vd : -1 - vd;
+                for (int k = 0; k < 3; k++) xyz[3 * (size_t)vd + (size_t)k] = k < p.Size() ? p(k) : 0.0;
+            }
+        }
+    }
+    return xyz; /* a coordinate left unset stays NaN, and the backend then orders by the graph */
+}
+
+/* what factorised this run's systems, each method once in the order first used, for results.sparse_solver: the
+ * backend, the factorisation and the ordering of the factors actually made (spd_method, kn_lu_method), not only the
+ * backend selected (the review of 2026-11-07); one list a thread, emptied when a run starts (kn_run) */
+static thread_local std::vector<std::string> methods_used;
+static void note_method(const std::string &m) {
+    if (!m.empty() && std::find(methods_used.begin(), methods_used.end(), m) == methods_used.end()) methods_used.push_back(m);
+}
+static std::string sparse_solver_used() {
+    std::string r;
+    for (const std::string &m : methods_used) r += (r.empty() ? "" : "; ") + m;
+    return r.empty() ? std::string("no system factorised (selected: ") + spd_backend_description() + ")" : r;
+}
+
+SpDirect *factor_spd(const SparseMatrix &A, FiniteElementSpace &fes, char *e2, size_t len) {
+    std::vector<double> xyz = dof_xyz(fes);
+    SpDirect *s = spd_factor_xyz(A.Height(), A.GetI(), A.GetJ(), A.GetData(), xyz.size() == 3 * (size_t)A.Height() ? xyz.data() : nullptr, e2, len);
+    if (s) note_method(spd_method(s));
+    return s;
+}
+
 bool solve_spd(BilinearForm &a, LinearForm &b, Array<int> &ess, GridFunction &x, double &factor_mb, std::string &err) {
     SparseMatrix A;
     Vector X, B;
     a.FormLinearSystem(ess, x, b, A, X, B);
     char e2[256] = "";
-    SpDirect *s = spd_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2);
+    SpDirect *s = factor_spd(A, *a.FESpace(), e2, sizeof e2);
     if (!s) return err = std::string("the system is not positive definite (is the body held against every rigid motion?): ") + e2, false;
     factor_mb = std::fmax(factor_mb, spd_factor_bytes(s) / 1048576.0);
     X = B;
@@ -1531,7 +1584,7 @@ bool run_fields(Problem &P, Mesh &mesh, LabWriter *w, JsonValue *rec, std::strin
         double ts = now();
         if (!el->chol) {
             char e2[256] = "";
-            el->chol = spd_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2);
+            el->chol = factor_spd(A, *el->V, e2, sizeof e2);
             if (!el->chol) return err = std::string("elasticity: the system cannot be factored (is the body held against every rigid motion?): ") + e2, false;
             factor_mb = std::fmax(factor_mb, spd_factor_bytes(el->chol) / 1048576.0);
         }
@@ -1758,8 +1811,9 @@ bool run_fields(Problem &P, Mesh &mesh, LabWriter *w, JsonValue *rec, std::strin
             spd_free(f.chol), kn_lu_free(f.lu);
             f.chol = nullptr, f.lu = nullptr;
             char e2[256] = "";
-            if (f.symmetric) f.chol = spd_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2);
-            else f.lu = kn_lu_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2);
+            if (f.symmetric) f.chol = factor_spd(A, *f.fes, e2, sizeof e2);
+            else if ((f.lu = kn_lu_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2)))
+                note_method(std::string("Accelerate: sparse ") + kn_lu_method(f.lu) + " of a non-symmetric system");
             if (!f.chol && !f.lu)
                 return err = "field " + q.name + ": its system cannot be solved (is it held somewhere, or exchanging with the outside?): " + e2, false;
             f.factorizations++;
@@ -2187,7 +2241,7 @@ bool solve_contact(const Problem &P, Mesh &mesh, FiniteElementSpace &V, const Sp
                 for (int i = 0; i < ess.Size(); i++) A.EliminateRowCol(ess[i], 0.0, dummy);
                 spd_free(sd);
                 char e2[256] = "";
-                sd = spd_factor(A.Height(), A.GetI(), A.GetJ(), A.GetData(), e2, sizeof e2);
+                sd = factor_spd(A, V, e2, sizeof e2);
                 if (!sd) return err = std::string("contact: the system cannot be factored (is the body held against every rigid motion the obstacles do not stop?): ") + e2, false;
                 factor_mb = std::fmax(factor_mb, spd_factor_bytes(sd) / 1048576.0);
                 fact_active = was, since = 0, nfact++;
@@ -2307,6 +2361,7 @@ void write_record(JsonValue *rec, const char *out, LabRunInfo *info, double t0) 
 
 extern "C" bool kn_run(const JsonValue *root, const char *out, bool quiet, LabRunInfo *info, char *errbuf, size_t errlen) {
     double t0 = now();
+    methods_used.clear();
     std::string err;
     Problem P;
     Mesh mesh;
@@ -2320,7 +2375,14 @@ extern "C" bool kn_run(const JsonValue *root, const char *out, bool quiet, LabRu
         PartMeshInfo &p;
         ~Free() { kn_tet_free(&p.m); }
     } free_part{part};
-    if (!read_problem(root, P, err) || !make_mesh(root, P.order, mesh, ref, part, err) || !assign(P, mesh, ref, err)) return fail(err);
+    if (!read_problem(root, P, err)) return fail(err);
+    for (const FieldEq &q : P.fields) /* before the mesh: a system this build cannot solve is refused at once */
+        if (q.convects || q.ndiff == 9) {
+            char why[256] = "";
+            if (!kn_lu_available(why, sizeof why))
+                return fail("field " + q.name + ": its system is not symmetric (it " + (q.convects ? "convects" : "has a full diffusion tensor") + "), and " + why);
+        }
+    if (!make_mesh(root, P.order, mesh, ref, part, err) || !assign(P, mesh, ref, err)) return fail(err);
     if (!P.fields.empty()) { /* the scenario's own equations */
         if (!quiet)
             fprintf(stderr, "  kernel: %d elements, %zu field%s%s%s\n", mesh.GetNE(), P.fields.size(), P.fields.size() > 1 ? "s" : "",
@@ -2350,6 +2412,7 @@ extern "C" bool kn_run(const JsonValue *root, const char *out, bool quiet, LabRu
         else if (!err.empty() && !quiet) fprintf(stderr, "  kernel: %s\n", err.c_str());
         if (!lab_close(w) && ok) ok = false, snprintf(errbuf, errlen, "write error on %s", out);
         json_set_number(res, "factor_mb", fmb), json_set_number(res, "assemble_s", ta), json_set_number(res, "solve_s", ts);
+        json_set_string(res, "sparse_solver", sparse_solver_used().c_str());
         json_set_number(res, "wall_s", now() - t0);
         record_lines(rec, P);
         write_record(rec, out, info, t0);
@@ -2613,6 +2676,7 @@ extern "C" bool kn_run(const JsonValue *root, const char *out, bool quiet, LabRu
         }
     }
     json_set_number(res, "factor_mb", factor_mb);
+    json_set_string(res, "sparse_solver", sparse_solver_used().c_str());
     json_set_number(res, "assemble_s", assemble_s);
     json_set_number(res, "solve_s", solve_s);
     json_set_number(res, "wall_s", now() - t0);

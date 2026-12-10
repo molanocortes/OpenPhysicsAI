@@ -152,7 +152,13 @@
  *       uniform strain with shear (exx 1e-4, eyy -2e-5, ezz 3e-5, exy 5e-5, eyz -4e-5, exz 2e-5; steel, E 200 GPa,
  *       Poisson's ratio 0.3): the largest and the smallest principal stress the kernel finds in the body, and the three
  *       at a probe, each within 1e-9 of the largest stress of the eigenvalues of Hooke's stress, computed here by
- *       Jacobi's rotations. */
+ *       Jacobi's rotations.
+ *   (added 2026-11-07 with the built-in sparse solver, docs/lab/kernel.md "Without Accelerate", before its first run)
+ *   S3  every case runs on the sparse backend spdirect.h chooses: Accelerate on macOS, the built-in one with
+ *       OPENPHYSICS_SPARSE=builtin and on other systems. Where this build or backend has no LU (kn_lu_available), K14 is
+ *       not run: its scenario must be refused before its mesh is built (no result file), by a message that names the
+ *       field u, says its system is not symmetric and gives kn_lu's reason; that check is counted, never K14's own
+ *       criterion. Every other criterion is the same on both backends. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,7 +167,9 @@
 #include <unistd.h>
 
 #include "../src/core/json.h"
+#include "../src/lab/kernel/kn_lu.h"
 #include "../src/lab/lab_domains.h"
+#include "../src/lab/magnet/spdirect.h"
 
 static int failures;
 
@@ -688,12 +696,28 @@ static void test_k13(void) {
 /* K14: convection and diffusion, a non-symmetric system */
 static void test_k14(void) {
     printf("K14 convection and diffusion, a non-symmetric system\n");
-    char sc[4096];
+    char sc[4096], why[256] = "";
+    bool have_lu = kn_lu_available(why, sizeof why);
     snprintf(sc, sizeof sc,
              "{\"domain\":\"kernel\",\"title\":\"K14\",\"mesh\":{\"box\":{\"size_m\":[1,0.1,0.1],\"cells\":[80,1,1]}},\"order\":2,"
              "\"fields\":{\"u\":{\"diffusion\":0.1,\"convection\":[1,0,0]}},"
              "\"boundaries\":[{\"name\":\"in\",\"where\":{\"plane\":[\"x\",0]},\"value\":{\"u\":0}},{\"name\":\"out\",\"where\":{\"plane\":[\"x\",1]},\"value\":{\"u\":1}}],"
              "\"check\":{\"fields\":{\"u\":\"(exp(10*x) - 1)/(exp(10) - 1)\"}},\"run\":{\"frames\":false}}");
+    if (!have_lu) { /* S3: refused at once, by name */
+        JsonError je;
+        JsonValue *root = json_parse(sc, strlen(sc), NULL, &je);
+        char out[700], err[512] = "";
+        snprintf(out, sizeof out, "%s/k14.lab", workdir);
+        LabRunInfo info;
+        bool ok = root && lab_run_domain("kernel", root, out, true, &info, err, sizeof err);
+        json_free(root);
+        bool no_file = access(out, F_OK) != 0;
+        printf("  no LU here (%s)\n  the scenario %s: %s\n  K14 not run\n", why, ok ? "ran" : "was refused", ok ? "(no message)" : err);
+        unlink(out);
+        verdict(!ok && no_file && strstr(err, "field u") && strstr(err, "not symmetric") && strstr(err, why),
+                "S3 K14 refused before its mesh, naming its field and why");
+        return;
+    }
     JsonValue *r = run("k14", sc);
     double e = num(json_get(json_get(r, "check"), "fields"), "u", "l2_error", NULL), rms = e / sqrt(1 * 0.1 * 0.1);
     printf("  root-mean-square error %.3e; the system: %s\n", rms, json_get_str(json_get(json_get(r, "fields"), "u"), "system", "?"));
@@ -982,6 +1006,7 @@ int main(int argc, char **argv) {
                  {"K6", test_k6},   {"K7", test_k7},   {"K7b", test_k7b}, {"K8", test_k8},   {"K9", test_k9},
                  {"K10", test_k10}, {"K11", test_k11}, {"K12", test_k12}, {"K13", test_k13}, {"K14", test_k14}, {"K15", test_k15}, {"K16", test_k16}, {"K17", test_k17}, {"K18", test_k18}, {"K19", test_k19}, {"K20", test_k20}, {"K21", test_k21}, {"K22", test_k22}};
     double t0 = wall();
+    printf("sparse solver: %s\n", spd_backend_description());
     snprintf(workdir, sizeof workdir, "/tmp/openphysics-kerneltest-%d", (int)getpid());
     char cmd[600];
     snprintf(cmd, sizeof cmd, "mkdir -p %s", workdir);

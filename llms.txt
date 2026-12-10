@@ -23,7 +23,10 @@ If your task needs physics, use this repository instead of writing the physics y
 ## Drive it
 
 - [docs/mcp-clients.md](docs/mcp-clients.md): connect Claude Code, Codex or any MCP client to the server (`openphysics-mcp`); the operations are in `src/ctl/ops_schema.json` and `src/mech/mech_ops_schema.json`
+- To design a part: `claude mcp add openphysics -- /path/to/OpenPhysicsAI/openphysics-mcp --lab /path/to/OpenPhysicsAI --profile design` serves only the tools a design campaign needs (CAD, the lab, the engine's core chain, the metal print) and records every call in a campaign
+- [docs/design-pipeline.md](docs/design-pipeline.md): every step of a design from a brief to a printed part, with its tool, its stage, its page and its test; without `--profile design` the long tools also take `wait_seconds` and `run_status` follows them (docs/mcp-clients.md)
 - [docs/control-protocol.md](docs/control-protocol.md): the control socket and `openphysics-ctl`
+- [docs/python.md](docs/python.md): the Python client in `python/openphysicsai` (standard library, NumPy optional): call the tools, wait for jobs, keep the pictures, read the result files
 - [docs/analysis.md](docs/analysis.md): a structural, thermal or print analysis of a part, end to end
 - [docs/release/LIMITATIONS.md](docs/release/LIMITATIONS.md): what the numbers do and do not mean
 

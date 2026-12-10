@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "../threads.h"
+#include "cmap.h"
 #include "hex8.h"
 #include "sparse.h"
 #include "tet.h"
@@ -56,17 +57,41 @@ typedef struct SolidLoads {
     const double *nodal_force;  /* 3*nnodes: applied nodal forces (N), NULL = none */
     const double *eps0;         /* 6*nelems: stress-free initial strain (thermal, eigenstrain), NULL = none */
     double gravity[3];          /* m/s^2, multiplied by the material density */
+    /* Sliding, coupled and tied conditions beyond the prescribed components (cmap.h): symmetry planes at any angle,
+     * frictionless supports on curved surfaces, a shared axial displacement (generalized plane strain), cyclic
+     * periodicity. NULL = none. Trailing on purpose (positional initialisers elsewhere stay valid). */
+    const CmapSet *constraints;
+    /* Trailing on purpose (positional initialisers stay valid). Optional: an initial strain at every quadrature point of
+     * a tetrahedral model, 6 * tet_gauss_count(elem_type) * nelems in the point order of tet_gauss_points, so that a strain
+     * varying inside the element (the thermal strain of an interpolated temperature) enters through its consistent load
+     * B^T D eps0 and the stress D (eps - eps0) at each point. It replaces eps0 when given; NULL keeps eps0 as before. The
+     * hexahedral path refuses it. */
+    const double *eps0_gp;
 } SolidLoads;
 
-/* SOLID_SOLVER_MG (2026-10-22): conjugate gradients preconditioned by geometric multigrid, for voxel meshes only (vmg.h);
- * a mesh that is not a lattice of equal cubes, or one with hanging nodes, is refused, never solved otherwise */
-typedef enum { SOLID_SOLVER_AUTO = 0, SOLID_SOLVER_DIRECT, SOLID_SOLVER_PCG, SOLID_SOLVER_MG } SolidSolver;
+/* AUTO: the direct solver up to 250 000 equations when its factor fits (and the mesh has no hanging nodes), otherwise
+ * conjugate gradients with smoothed-aggregation multigrid (amg.h) on the nodes' blocks and the rigid-body modes.
+ * PCG: the iterative solver as it was before multigrid (nodal block-Jacobi; on TET10 the two-level preconditioner with
+ * the TET4 problem as coarse space), kept for "iterative".
+ * MG (2026-10-22): conjugate gradients preconditioned by geometric multigrid, for voxel meshes only (vmg.h); a mesh that
+ * is not a lattice of equal cubes, one with hanging nodes, a tetrahedral one, or a model with sliding, coupled or tied
+ * conditions is refused, never solved otherwise. Never chosen by AUTO.
+ * PCG_AMG and PCG_JACOBI: multigrid, or plain nodal block-Jacobi, on every element type.
+ * The values are written as numbers in a project's static settings (static_io.c), so they are never renumbered: MG is 3
+ * as released in 0.4.0; PCG_AMG and PCG_JACOBI were 3 and 4 on the unreleased G22 branch and are 4 and 5 since the two
+ * met (2026-10-29). */
+typedef enum { SOLID_SOLVER_AUTO = 0, SOLID_SOLVER_DIRECT, SOLID_SOLVER_PCG, SOLID_SOLVER_MG, SOLID_SOLVER_PCG_AMG, SOLID_SOLVER_PCG_JACOBI } SolidSolver;
 
 typedef struct SolidOptions {
     SolidSolver solver;
     double pcg_tol;          /* relative residual (default 1e-10) */
     int pcg_max_iter;        /* default 20000 */
-    int64_t max_factor_nnz;  /* direct solver memory guard (default 60 million entries, ~0.7 GB) */
+    /* Direct solver memory guard (default 60 million). The paths count different things against it: the static hex8,
+     * TET4 and TET10 solves and ortho_solve (direct.c) the doubles snchol stores for L, relaxed-supernode padding
+     * included (snchol_stored; 60 million are 0.45 GB); the LPBF build (src/mech/lpbf_solve.c) the entries of its own
+     * snchol factor, without the padding (snchol_nnz); ortho_factor (the modal and printed-part factors) and
+     * direct_reference the entries of chol_factor's L in nested_dissection_order (chol_symbolic_nnz, 12 bytes each). */
+    int64_t max_factor_nnz;
     ThreadPool *pool;
     SolveProgressFn progress;
     void *ctx;
@@ -75,6 +100,12 @@ typedef struct SolidOptions {
      * optimiser's (its warm start, 2026-10-22); prescribed components are not read. NULL starts from zero, as before.
      * The direct solver does not use it. */
     const double *u_guess;
+    /* Trailing on purpose. The direct solver (direct.h, since 2026-11-04 the supernodal Cholesky of snchol.h in the
+     * plane-cut ordering, threaded on pool, its guard max_factor_nnz on the doubles it stores) takes, when true, the path
+     * before that date: nested_dissection_order, the guard on chol_symbolic_nnz and the single-threaded chol_factor. For
+     * verification only (tools/directsolvetest.c); false by default. The progress callback above may be called from the
+     * pool's threads during a direct factorisation, one call at a time. */
+    bool direct_reference;
 } SolidOptions;
 
 enum { SOLID_MAX_ISSUES = 16 };
@@ -86,6 +117,7 @@ typedef struct ConstraintIssue {
     int free_modes;      /* number of unconstrained rigid-body modes */
     double modes[6][6];  /* free mode vectors: translation x y z, rotation about x y z (through the centroid) */
     int weak_links;      /* nodes shared with other regions only through edges or vertices */
+    double scale;        /* m: the length the rotation parts of modes are scaled by (0: not given) */
 } ConstraintIssue;
 
 typedef struct ConstraintReport {
@@ -96,6 +128,9 @@ typedef struct ConstraintReport {
 
 /* face-connected regions and their unconstrained rigid-body modes; returns true when every region is fixed */
 bool solid_check_constraints(const HexModel *m, const unsigned char *fixed, ConstraintReport *rep);
+/* the same, counting sliding, coupled and tied conditions as well (a cyclic sector held only axially still turns
+ * about its axis) */
+bool solid_check_constraints_set(const HexModel *m, const unsigned char *fixed, const CmapSet *set, ConstraintReport *rep);
 void constraint_issue_text(const ConstraintIssue *is, char *out, size_t cap);
 
 typedef struct SolidResult {
@@ -114,6 +149,12 @@ typedef struct SolidResult {
     int colors;
     int stiffness_cache_hits;
     int gp_per_elem; /* quadrature points per element in gp_strain / gp_stress: 1 (TET4), 4 (TET10); 0 means 8 (HEX8) */
+    /* with SolidLoads.constraints: the shared displacement of each coupling (m, along its direction), and how many nodes
+     * were tied or carried a rotated frame. reaction then holds, at every component a condition acts on, the force it
+     * exerts there (the normal force of a sliding support, the force across a cyclic cut on both of its sides). */
+    int ncouple;
+    double *couple_w;
+    int ntied, nframed;
 } SolidResult;
 
 bool solid_solve(const HexModel *m, const SolidLoads *loads, const SolidOptions *opt, SolidResult *res, char *err, size_t errlen);
@@ -121,4 +162,4 @@ void solid_result_free(SolidResult *r);
 
 /* the tetrahedral path (tet.c), reached through solid_solve and solid_check_constraints */
 bool tet_solid_solve(const HexModel *m, const SolidLoads *loads, const SolidOptions *opt, SolidResult *res, char *err, size_t errlen);
-bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, ConstraintReport *rep);
+bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, const CmapSet *set, ConstraintReport *rep);

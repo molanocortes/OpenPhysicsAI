@@ -24,15 +24,17 @@ clone and two folders in your home (see [Where things go](#where-things-go)). Pa
 | The native app, `./openphysics` and `OpenPhysicsAI.app` (Cocoa, OpenGL, Core Text) | yes | no |
 | The headset link ([docs/xr.md](../xr.md)), served by the app | yes | no |
 | The GPU flow and water engines (Metal) | yes | no. Five examples choose the GPU flow engine: `cylinder_mounted_3d`, `sphere_wake_3d` and `wing_3d_10` run on the CPU with `"engine": "cpu"` added at the top of the scenario; `flag_3d` and `heart_valve` need the GPU engine, because the sheet in their flow (its immersed boundary) lives there. The water examples (`breaking_wave`, `dam_break`, `sloshing_tank`) run on the CPU by themselves |
-| The physics kernel (MFEM) and 3D magnetics | yes, after `make mfem` once per clone | not yet: MFEM builds, but two of the lab's files use Apple's Accelerate for their sparse direct solvers. Twelve examples need them: the nine `kernel_*`, `pm_motor_3d`, `pm_motor_3d_drive`, `induction_gear`; `labrun` says so and stops |
+| The physics kernel (MFEM) and 3D magnetics | yes, after `make mfem` once per clone | the kernel is set up to build with `make mfem` since 2026-11-07, its symmetric systems on the engine's own sparse Cholesky (verified on macOS through it, [kernel.md](../lab/kernel.md#without-accelerate-the-built-in-sparse-solver-2026-11-07); its link line checked from the Mac, not yet built or run on Linux, so until then it links there only with `make PHYSICS_KERNEL=1` after `make mfem`; plain `make` builds as before). A field that convects (none of the nine `kernel_*` examples does) and 3D magnetics (`pm_motor_3d`, `pm_motor_3d_drive`, `induction_gear`) need Apple's Accelerate for their pivoted solvers; `labrun` says so and stops. Without the kernel the nine `kernel_*` say to build MFEM (and on Linux to add `PHYSICS_KERNEL=1`) |
 | The CAD tool, `build/openphysics-cad` ([docs/cad.md](../cad.md)) | yes: `make cad build/openphysics-cad` builds its libraries (about an hour, once) and then the tool; `make` builds the tool when the libraries are there | written to build with the distribution's CMake; not part of the Linux release test |
 | The test tiers below | yes | yes |
 
-Of the 77 examples in `examples/lab/`, 58 run on Linux as shipped and 61 with `"engine": "cpu"` added to three of them
-(the 12 that need the kernel or 3D magnetics and `flag_3d` and `heart_valve` do not), and two run nowhere at the
-moment: `crossflow_fan` and `seat_climate` are refused on every
-system because their fluid lacks two properties the solver asks for (`thermal_diffusivity_m2_s` and
-`volumetric_heat_capacity_j_m3k`).
+Of the 78 examples in `examples/lab/`, 61 run on Linux as shipped and 64 with `"engine": "cpu"` added to three of them
+(the 12 that need the kernel or 3D magnetics and `flag_3d` and `heart_valve` do not). `make test-examples`
+([tools/examples_check.py](../../tools/examples_check.py)) starts every example for a few seconds with `labrun --frames 2`
+and lists each as `stepped`, `running`, `platform` (the limits above) or `FAIL`; on 2026-10-29 on Linux it gave 10
+stepped, 52 running, 16 platform, 0 FAIL (a second run gave 11, 50, 17, 0: `wing_3d_10` is refused for Metal after about 3.5 s, so a loaded node files it under `running` or `platform` depending on the budget; the 17 platform cases are the 12 kernel and 3D magnetics examples and the 5 that need Metal). `crossflow_fan` and `seat_climate`, which were refused on every system from
+2026-09-27 for want of two fluid properties (`thermal_diffusivity_m2_s`, `volumetric_heat_capacity_j_m3k`), run since
+2026-10-29.
 
 ## Prerequisites
 
@@ -44,7 +46,10 @@ system because their fluid lacks two properties the solver asks for (`thermal_di
 | a few tools (optional) | NumPy: `python3 -m pip install numpy` | `sudo apt install python3-numpy` |
 
 NumPy is used only by `tools/labread.py`, `tools/ccx_crosscheck.py`, `tools/cadlatticetest.py`,
-`tools/frame_subject.py` and `tools/showcase/gallery_thumbs.py`. No Homebrew, no package manager on macOS and no
+`tools/frame_subject.py` and `tools/showcase/gallery_thumbs.py`, and, when it is there, by the readers of the Python
+client `python/openphysicsai` ([docs/python.md](../python.md)), which also read without it. `make test-quick` does not need it:
+its step `tools/pyclienttest.py` compares those readers with NumPy's when NumPy is there, and reports that comparison
+(criterion P3a) as skipped, by name, when it is not. No Homebrew, no package manager on macOS and no
 library outside the operating system are needed for the build; libraries the lab builds on are fetched at pinned
 versions with their checksums by the targets that need them ([THIRD_PARTY.md](../THIRD_PARTY.md)).
 
@@ -71,7 +76,7 @@ A clone downloads about 140 MB and takes about 310 MB on disk (170 MB of files a
 | `make am` | only the three programs | |
 | `make lab` | the lab's tools and tests | |
 | `make cad build/openphysics-cad` | the CAD libraries (Open CASCADE 7.9.3, Manifold 3.5.4), then the CAD tool | about an hour, once |
-| `make mfem` | MFEM 4.8 for the physics kernel; the kernel itself is macOS only for now | about 20 minutes |
+| `make mfem` | MFEM 4.8 for the physics kernel (on Linux since 2026-11-07, on the built-in sparse solver, not yet run there: link it with `make PHYSICS_KERNEL=1`); 3D magnetics is macOS only | about 20 minutes |
 | `make clean` | removes what the build made; keeps `OpenPhysicsAI.app/Contents/Info.plist`, which is tracked | |
 
 `PORTABLE=1` (for example `make PORTABLE=1`) builds for the processor family's baseline instead of tuning for this
@@ -106,8 +111,11 @@ do, machine-readable.
 |---|---|---|
 | `make smoke` | the first check after a clone | about 20 s |
 | `make test` | the engineering workflow suite: the core, meshing, finite elements, the operations, studies and evidence, the MCP flows, the doctor | about 80 min |
-| `make test-fast` | the session tier: the C verification suites, the lab's suites (with session subsets of the long statistical ones) and the MCP protocol checks | about 4.5 h (`geartest --quick` alone 55 min) |
-| `make test-printing` | the printing suite: analytic FDM and LPBF checks, mesh checks, complete MCP printing workflows | about 13 min |
+| `make test-quick` | the tier for after every step: the suites that take seconds (core, JSON, units, hashing, meshing, small finite-element, thermal, control and operation layers, MCP protocol, lab file format, orbits, the render check), `labrun --frames` and `labdiff` checked, quick.sh's own job count checked, and every example in `examples/lab` started, the frames it writes inside the 3 s budget checked finite (40 of the 78 wrote one in the run of 2026-11-07 evening; the others are checked only to start) ([tools/quick.sh](../../tools/quick.sh)) | 94 s after a 77 s build, on 3 of the 8 threads of a node under load (measured 2026-10-29, 25 steps). On the development laptop at background priority, 2 suites at a time: 33 steps in 245 to 261 s on the merged tree of 2026-11-05 (load average 4 to 10), and 280, 306 and 260 s at af54646 on 2026-11-07 (load 8 to 11). Since 2026-11-07 it has 34 steps (the job-count test; the examples also check that the frames they write are finite) and runs campaigntest beside the pool: 278 s at a load of 11 to 12 and 254 s at 8.7 to 8.8 (the second as `make -j2 test-quick` with QUICK_JOBS unset, 2 at a time from make's `-j`), where the scripts before it took 306 and 260 s at the same loads; after the package's reviews, 233 s (2026-11-07) and 277 s (2026-11-08) at loads of 6 to 12. On the merged tree of the third wave (improve/wave3-int, 2026-11-08) it has 37 steps (also the LPBF build's thermal history, the MCP lab tools and the Python client): 270 s at a load of 6. 150 s is not reached on the loaded laptop: at 2 at a time the examples' wall-clock budget alone takes about 100 s ([GATES.md](GATES.md), criteria (h) and (r)); not timed on a node since 2026-10-29 |
+| `make test-fast` | the session tier: the C verification suites, the lab's suites (with session subsets of the long statistical ones) and the MCP protocol checks; since 2026-11-04 also `femtest --order` and `tettest --order`, the observed order of accuracy ([REFERENCE_CASES.md](REFERENCE_CASES.md#structural-verification-observed-order-of-accuracy-and-calculix-element-for-element-on-tetrahedra)), two commands more than the 52 of the Linux run above, not yet run on Linux | about 4.5 h (`geartest --quick` alone 55 min), measured 2026-10-22; the two `--order` runs took 49 s and 70 s on the development Mac. Since 2026-11-04 it also runs `make test-propulsion`, whose ten tests took 1527 s alone on the development laptop at a load average of 7 to 10 ([GATES.md](GATES.md), criterion (i)); not yet timed on Linux. Since 2026-11-07 it also runs `make test-scenarios`, last: every tracked lab scenario started for up to 3 s, and the frames written in that time checked finite (104 scenarios in this tree in 143 to 148 s at 2 at a time on the laptop, of which 47 to 52 wrote a frame; the target itself, with its self-test, 152 s on 2026-11-08; the public tree holds fewer; [GATES.md](GATES.md) criterion (m)) |
+| `make test-order-full` | `femtest --order` and `tettest --order` with the direct factor guard raised to 400 million stored doubles (what the guard counts since the supernodal solver of 2026-11-05; entries of the old factor before), so that O3 (direct against iterative on the finest meshes) runs; the largest factor needs 144 million stored doubles, about 1.2 GB, and the run wants about 3 GB free ([REFERENCE_CASES.md](REFERENCE_CASES.md#structural-verification-observed-order-of-accuracy-and-calculix-element-for-element-on-tetrahedra)) | not yet run anywhere |
+| `make test-crosscheck` | CalculiX element for element on the engine's TET4, TET10 and hex8 runs (`tools/ccxtettest.py`); needs CalculiX 2.23 through `$CCX` or `~/.navier-eval-tools/ccx-env/bin/ccx`, and prints UNAVAILABLE and passes where it is absent | 4 to 7 min on the development Mac at background priority (2026-11-04), 133 s with the supernodal solver (2026-11-05), against the minute its criterion X8 asks |
+| `make test-printing` | the printing suite: analytic FDM and LPBF checks, mesh checks, complete MCP printing workflows | about 13 min before 2026-11-04. Since then `mechtest --printing` also runs the print results, adaptive mesh and support cell groups: on the development laptop under load it went from 204.5 s to 1156.0 s ([GATES.md](GATES.md), criterion (g)), so the tier is longer than a session's ten minutes and is run detached; not yet timed on Linux |
 | `make test-ui` | clicks every control of the app off-screen (macOS) | |
 | `make check` | the quality gate: warnings, sanitizers, `make test`, links, schema coverage, hygiene | |
 

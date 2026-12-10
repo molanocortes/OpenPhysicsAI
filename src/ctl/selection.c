@@ -221,6 +221,38 @@ static bool eval(Eval *ev, const JsonValue *q, unsigned char *mask) {
             double dx = c[0] - p[0], dy = c[1] - p[1], dz = c[2] - p[2];
             mask[t] = dx * dx + dy * dy + dz * dz <= dist * dist;
         }
+    } else if (!strcmp(key, "tag") || !strcmp(key, "tag_prefix")) {
+        /* surface tags (docs/contracts/stl-tags.md): the triangles whose source facet carries a named tag */
+        bool prefix = key[3] == '_';
+        const char *want = json_str(v);
+        if (!want || (!prefix && !want[0]))
+            return fail(ev, NV_ERR_INVALID_PARAMS, "\"%s\" needs a tag name as a string, e.g. {\"tag\": \"channel:cowl\"} or {\"tag_prefix\": \"channel:\"}", key);
+        if (!b->tags.n || !b->tri_tag)
+            return fail(ev, NV_ERR_NOT_FOUND, "body '%s' carries no surface tags: import its STL with a sidecar NAME.stl.tags.json (docs/contracts/stl-tags.md)",
+                        b->name);
+        unsigned char *lut = calloc(65536, 1);
+        if (!lut) return fail(ev, NV_ERR_RESOURCE_LIMIT, "out of memory");
+        int nmatch = 0;
+        size_t wl = strlen(want);
+        for (int i = 0; i < b->tags.n; i++) {
+            const char *nm = b->tags.tag[i].name;
+            if (prefix ? !strncmp(nm, want, wl) : !strcmp(nm, want)) lut[b->tags.tag[i].id] = 1, nmatch++;
+        }
+        if (!nmatch) {
+            char names[400] = "";
+            for (int i = 0; i < b->tags.n; i++) {
+                size_t L = strlen(names);
+                if (L + strlen(b->tags.tag[i].name) + 8 >= sizeof names) {
+                    snprintf(names + L, sizeof names - L, ", ...");
+                    break;
+                }
+                snprintf(names + L, sizeof names - L, "%s%s", i ? ", " : "", b->tags.tag[i].name);
+            }
+            free(lut);
+            return fail(ev, NV_ERR_NOT_FOUND, "no surface tag of body '%s' %s \"%s\" (its tags: %s)", b->name, prefix ? "begins with" : "is named", want, names);
+        }
+        for (int t = 0; t < nt; t++) mask[t] = b->tri_tag[t] && lut[b->tri_tag[t]];
+        free(lut);
     } else if (!strcmp(key, "type")) {
         const char *ty = json_str(v);
         if (!ty) return fail(ev, NV_ERR_INVALID_PARAMS, "type must be \"planar\", \"cylindrical\" or \"other\"");

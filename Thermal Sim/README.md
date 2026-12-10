@@ -97,9 +97,9 @@ analysis_run           analysis: transient_thermal | thermomechanical
                        property_evaluation, capacity_model, phase_change, ...
 job_status             progress, then the summary with the energy budget
 results_query          quantity: temperature | displacement | von_mises
-results_probe          points_mm, history
+results_probe          points_mm or points_file (up to 100 000), history, output_file; the full stress tensor
 results_render         a PNG with legend, units and colour scale
-results_export         formats: vtu | csv | summary
+results_export         formats: vtu | csv | summary | npz
 ```
 
 Every run writes a hashed `spec.json` holding the resolved setup — geometry and mesh revisions, resolved materials

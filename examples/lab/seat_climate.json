@@ -12,8 +12,11 @@
  },
  "fluid": {
   "kinematic_viscosity_m2_s": 1.589e-05,
+  "thermal_diffusivity_m2_s": 2.25e-05,
+  "volumetric_heat_capacity_j_m3k": 1169.5298,
+  "expansion_1_k": 0.0033333333333333335,
   "density_kg_m3": 1.1614,
-  "source": "Incropera, DeWitt, Bergman and Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (2007), table A.4 (air at 300 K and 1 atm): nu 15.89e-6 m2/s, rho 1.1614 kg/m3, 300 K; typed from the table, not re-checked against a copy in this session"
+  "source": "Incropera, DeWitt, Bergman and Lavine, Fundamentals of Heat and Mass Transfer, 6th ed. (2007), table A.4 (air); expansion 1/T of a perfect gas, 300 K; typed from the table, not re-checked against a copy in this session"
  },
  "gravity_m_s2": [
   0,

@@ -73,6 +73,14 @@ typedef struct StlInfo {
  * reoriented, no normals are computed; bounds and name are set). max_bytes / max_triangles of 0 mean no limit. */
 bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_bytes, uint32_t max_triangles, char *err,
                       size_t errlen);
+/* The same, also returning the 16-bit attribute field of every binary record in *attr (tri_count values, owned by the
+ * caller; NULL for an ASCII file, which has no such field). What the field means is not this function's business:
+ * surface tags (docs/contracts/stl-tags.md) are read from it only when a sidecar says so, since some writers store a
+ * colour there. */
+bool mesh_load_stl_attr(const char *path, Mesh *out, StlInfo *info, uint64_t max_bytes, uint32_t max_triangles, uint16_t **attr,
+                        char *err, size_t errlen);
 
 /* Save as binary STL. */
 bool mesh_save_stl(const char *path, const Mesh *m, char *err, size_t errlen);
+/* Save as binary STL with attr[t] in the attribute field of record t (NULL writes 0 there, as mesh_save_stl does). */
+bool mesh_save_stl_attr(const char *path, const Mesh *m, const uint16_t *attr, char *err, size_t errlen);

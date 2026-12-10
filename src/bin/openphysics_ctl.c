@@ -2,6 +2,7 @@
 #include "../core/json.h"
 #include "../ctl/cli_local.h"
 #include "../ctl/engine.h"
+#include "../ctl/queue.h"
 #include "../net/ctlclient.h"
 #include "../net/ctlserver.h"
 #include "../net/netutil.h"
@@ -19,16 +20,23 @@ static void usage(FILE *f) {
             "  hello                      protocol and server information\n"
             "  ops [--schemas]            list operations\n"
             "  call OP [JSON | @FILE | -] run an operation; prints the result (exit 0) or the error (exit 1)\n"
+            "       [--images DIR]        keep the result's images as files in DIR (each listed with its path and sha256)\n"
             "  raw LINE                   send one raw protocol line and print the reply\n"
             "  wait-ready [SECONDS]       wait until the server answers (exit 0) or give up (exit 3)\n"
             "commands without a server (an engine inside this process; study and doctor always run this way):\n"
-            "  call OP [JSON | @FILE | -] [--wait]   run an operation; --wait follows a started job to its end\n"
+            "  call OP [JSON | @FILE | -] [--wait] [--images DIR]   run an operation; --wait follows a started job to its end\n"
             "  study check FILE                      check a comparison-study definition (exit 0 ready, 4 needs input, 5 not supported)\n"
             "  study run FILE [--dir DIR]            check, run and wait; prints the outcome and the report path\n"
             "  study replay DIR [--into DIR]         rerun a study from its study.json and stored inputs and compare (exit 6 when it differs)\n"
             "  study evidence DIR [--full]           print the evidence record\n"
             "  study report DIR                      print report.md\n"
             "  doctor [--json] [--no-solve]          check executables, libraries, writable folders, MCP stdio and a reference solve\n"
+            "commands of the machine-wide job queue (an openphysics-queue daemon; docs/queue.md; openphysics-ctl queue --help for options):\n"
+            "  queue submit [OPTIONS] -- COMMAND [ARG...]   run a command within the budget of cores and memory; prints its id\n"
+            "  queue status [--json] [--all] [ID]           the jobs of every client, the budget and its use\n"
+            "  queue cancel ID | queue wait ID              end a job and all its processes | wait and exit with its status\n"
+            "  queue budget [--cores N] [--memory-mb M]     read or set the budget\n"
+            "  queue estimate --unknowns N [--element E]    peak memory and wall time of an analysis on this machine\n"
             "exit codes: 0 success, 1 operation error, 2 usage or transport error, 3 not ready or job failed, 4 study needs input, 5 not supported,\n"
             "            6 replay differs, 7 a diagnostic failed\n");
 }
@@ -105,6 +113,7 @@ int main(int argc, char **argv) {
         usage(stderr);
         return 2;
     }
+    if (!strcmp(argv[i], "queue")) return queue_cli_main(argc, argv, i + 1);
     /* no --socket and no server at the default: a server started before the rename listens at the old place */
     char old_socket[512], default_socket[512];
     if (ctl_default_socket_path(default_socket, sizeof default_socket) && !strcmp(socket_path, default_socket) &&
@@ -180,14 +189,21 @@ int main(int argc, char **argv) {
             ctl_close(c);
             return 2;
         }
-        const char *op = argv[i++];
+        const char *op = argv[i++], *images_dir = NULL;
         char *text = NULL;
-        if (i < argc && !strcmp(argv[i], "-")) text = read_all(stdin);
-        else if (i < argc && argv[i][0] == '@') {
-            FILE *f = fopen(argv[i] + 1, "rb");
-            text = f ? read_all(f) : NULL;
-            if (f) fclose(f);
-        } else if (i < argc) text = strdup(argv[i]);
+        for (; i < argc; i++) {
+            if (!strcmp(argv[i], "--images") && i + 1 < argc) {
+                images_dir = argv[++i];
+                continue;
+            }
+            if (text) break;
+            if (!strcmp(argv[i], "-")) text = read_all(stdin);
+            else if (argv[i][0] == '@') {
+                FILE *f = fopen(argv[i] + 1, "rb");
+                text = f ? read_all(f) : NULL;
+                if (f) fclose(f);
+            } else text = strdup(argv[i]);
+        }
         JsonValue *params = NULL;
         if (text) {
             JsonError jerr;
@@ -207,8 +223,12 @@ int main(int argc, char **argv) {
             status = 2;
         } else if (json_get(r, "result")) {
             JsonValue *res = json_get(r, "result");
-            /* do not flood the terminal with base64 image data */
-            const JsonValue *imgs = json_get(res, "images");
+            /* do not flood the terminal with base64 image data: kept as files with --images DIR, else left out */
+            JsonValue *imgs = json_get(res, "images");
+            if (images_dir && cli_save_images(imgs, images_dir, op) < 0) {
+                fprintf(stderr, "openphysics-ctl: cannot write the images into %s\n", images_dir);
+                status = 2;
+            }
             for (size_t k = 0; k < json_len(imgs); k++) json_remove(json_at(imgs, k), "data");
             print_json(res);
         } else {

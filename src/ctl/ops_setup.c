@@ -1,4 +1,6 @@
 /* ops_setup.c - materials (library, project definitions, assignments) and boundary conditions */
+#include "bctable.h"
+#include "cyclic.h"
 #include "matlib.h"
 #include "ops_internal.h"
 #include "selection.h"
@@ -266,12 +268,26 @@ static int dominant_axis(const double n[3]) {
     return ax;
 }
 
-static void prescribed(const BoundaryCondition *bc, const Selection *sel, bool comp[3], double val[3]) {
+/* a frictionless support on a flat face normal to x, y or z (within 1 degree) holds that component; on any other surface it
+ * holds the normal of each node in a rotated frame (cmap.h) */
+static bool frictionless_on_axis(Project *proj, const Selection *sel, int *axis) {
+    Body *b = sel ? project_body(proj, sel->body) : NULL;
+    int ax = sel ? dominant_axis(sel->normal) : 0;
+    const double c = cos(M_PI / 180.0);
+    if (!b) return false;
+    for (int i = 0; i < sel->ntri; i++)
+        if (fabs(b->build_normal[3 * (size_t)sel->tris[i] + ax]) < c) return false;
+    if (axis) *axis = ax;
+    return true;
+}
+
+static void prescribed(Project *proj, const BoundaryCondition *bc, const Selection *sel, bool comp[3], double val[3]) {
     for (int k = 0; k < 3; k++) comp[k] = false, val[k] = 0;
+    int ax;
     if (bc->kind == BC_FIXED) comp[0] = comp[1] = comp[2] = true;
     else if (bc->kind == BC_DISPLACEMENT)
         for (int k = 0; k < 3; k++) comp[k] = bc->component[k], val[k] = bc->component[k] ? bc->vec[k] : 0;
-    else if (bc->kind == BC_FRICTIONLESS && sel) comp[dominant_axis(sel->normal)] = true;
+    else if (bc->kind == BC_FRICTIONLESS && frictionless_on_axis(proj, sel, &ax)) comp[ax] = true;
 }
 
 static int shared_tris(const Selection *a, const Selection *b) {
@@ -313,13 +329,58 @@ static JsonValue *bc_details(Project *proj, const BoundaryCondition *bc) {
     if (bc->kind == BC_FORCE && sel->area > 0)
         json_set_number(o, "mean_traction_mpa", 1e-6 * sqrt(bc->vec[0] * bc->vec[0] + bc->vec[1] * bc->vec[1] + bc->vec[2] * bc->vec[2]) / sel->area);
     Body *b = project_body(proj, sel->body);
-    if (bc->kind == BC_PRESSURE && b) {
+    if (bc->kind == BC_PRESSURE && b && !bc->table[0]) {
         double r[3] = {0, 0, 0};
         for (int i = 0; i < sel->ntri; i++)
             for (int k = 0; k < 3; k++) r[k] -= bc->magnitude * b->build_normal[3 * (size_t)sel->tris[i] + k] * b->build_area[sel->tris[i]];
         json_set(o, "resultant_n", json_vec3(r[0], r[1], r[2]));
     }
+    if (b && bc_is_tabulated(bc)) {
+        /* each table, where the selection lies along it, and the condition's integrals over the STL surface in closed form */
+        JsonValue *tb = json_set_object(o, "tabulated");
+        BcTable t[2];
+        bool has[2];
+        char err[300];
+        if (bc_tables_load(bc, b, t, has, err, sizeof err)) {
+            for (int k = 0; k < 2; k++) {
+                if (!has[k]) continue;
+                JsonValue *tj = bctable_json(&t[k]);
+                double smin, smax;
+                bctable_selection_range(&t[k], b, sel, &smin, &smax);
+                double sr[2] = {1e3 * smin, 1e3 * smax};
+                json_set(tj, "selection_spans_mm", json_numbers(sr, 2));
+                json_set(tb, k ? "ambient" : (bc->kind == BC_CONVECTION ? "coefficient" : bc_kind_name(bc->kind)), tj);
+            }
+            bc_tables_free(t, has);
+        }
+        BcStlIntegrals si;
+        JsonValue *cf = json_set_object(tb, "stl_closed_form");
+        if (bc_stl_integrals(bc, b, sel, &si, err, sizeof err)) {
+            if (bc->kind == BC_CONVECTION) {
+                json_set_number(cf, "integral_h_dA_w_per_k", si.w1);
+                json_set_number(cf, "integral_h_ambient_dA_w", si.w1w2);
+            } else if (bc->kind == BC_HEAT_FLUX) {
+                json_set_number(cf, "integral_q_dA_w", si.w1);
+            } else {
+                json_set(cf, "resultant_n", json_vec3(si.force[0], si.force[1], si.force[2]));
+                json_set(cf, "moment_about_origin_n_m", json_vec3(si.moment[0], si.moment[1], si.moment[2]));
+                json_set(o, "resultant_n", json_vec3(si.force[0], si.force[1], si.force[2]));
+            }
+            if (si.unresolved > 0) json_set_number(cf, "unresolved_area_mm2", 1e6 * si.unresolved);
+            json_set_string(cf, "method", "exact on each piece of the STL triangles between table points (axis or direction); along a polyline, by "
+                                          "subdivision into pieces of one segment's region");
+        } else {
+            json_set_string(cf, "refused", err);
+        }
+    }
     if (bc->kind == BC_TRACTION) json_set(o, "resultant_n", json_vec3(bc->vec[0] * sel->area, bc->vec[1] * sel->area, bc->vec[2] * sel->area));
+    if (bc->kind == BC_CYCLIC) {
+        Selection *ps = project_selection(proj, bc->partner);
+        json_set_string(o, "partner_state", !ps ? "missing" : (ps->stale ? "stale" : (strcmp(ps->set_hash, bc->partner_hash) ? "selection_changed" : "current")));
+        double full = 360.0 / fabs(bc->magnitude * 180 / M_PI);
+        json_set_number(o, "sectors_in_full_turn", full);
+    }
+    if (bc->kind == BC_FRICTIONLESS) json_set_string(o, "held", frictionless_on_axis(proj, sel, NULL) ? "the component normal to the face" : "the normal of each node, in a rotated frame");
     if (proj->mesh.valid) {
         double ma = 0;
         int nf = selection_mesh_faces(proj, sel, NULL, 0, &ma);
@@ -352,7 +413,8 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
     }
     bc.kind = (BcKind)kind;
     static const char *const VALUE_KEYS[] = {"displacement", "force",       "pressure",  "traction",   "acceleration",
-                                             "temperature",  "heat_flux",   "convection", "radiation", "power_density"};
+                                             "temperature",  "heat_flux",   "convection", "radiation", "power_density",
+                                             "cyclic",       "coupled"};
     const char *expected = bc.kind == BC_DISPLACEMENT ? "displacement"
                            : bc.kind == BC_FORCE       ? "force"
                            : bc.kind == BC_PRESSURE    ? "pressure"
@@ -363,6 +425,8 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
                            : bc.kind == BC_CONVECTION  ? "convection"
                            : bc.kind == BC_RADIATION   ? "radiation"
                            : bc.kind == BC_HEAT_SOURCE ? "power_density"
+                           : bc.kind == BC_CYCLIC      ? "cyclic"
+                           : bc.kind == BC_COUPLED     ? "coupled"
                                                        : NULL;
     for (int i = 0; i < (int)(sizeof VALUE_KEYS / sizeof VALUE_KEYS[0]); i++)
         if (json_get(p, VALUE_KEYS[i]) && (!expected || strcmp(VALUE_KEYS[i], expected))) {
@@ -391,6 +455,18 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
             return;
         }
         snprintf(bc.body, sizeof bc.body, "%s", bodyname);
+    } else if (json_get(p, "point")) { /* a point support: the one mesh node nearest to the point */
+        if (bc.kind != BC_FIXED && bc.kind != BC_DISPLACEMENT) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "use a selection", "point applies to fixed and displacement supports only, not to a %s condition",
+                    bc_kind_name(bc.kind));
+            return;
+        }
+        if (selname || bodyname) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give either point or selection", "a point support has no selection or body");
+            return;
+        }
+        if (!vec3_quantity(out, json_get(p, "point"), DIM_LENGTH, "mm", "point", bc.point)) return;
+        bc.at_point = 1;
     } else {
         if (bodyname) {
             op_fail(out, NV_ERR_INVALID_PARAMS, "use selection for surface conditions", "'%s' applies to a selection, not to a whole body", bc_kind_name(bc.kind));
@@ -441,6 +517,7 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
         if (!vec3_quantity(out, json_get(p, "traction"), DIM_PRESSURE, "MPa", "traction", bc.vec)) return;
         break;
     case BC_PRESSURE:
+        if (json_get(p, "pressure")->type == JSON_OBJECT) break; /* a table, read below */
         if (!quantity_from_json(json_get(p, "pressure"), DIM_PRESSURE, "MPa", &bc.magnitude, err, sizeof err)) {
             op_fail(out, NV_ERR_INVALID_UNIT, NULL, "pressure: %s", err);
             return;
@@ -456,14 +533,17 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
         }
         break;
     case BC_HEAT_FLUX:
+        if (json_get(p, "heat_flux")->type == JSON_OBJECT) break; /* a table, read below */
         if (!quantity_from_json(json_get(p, "heat_flux"), DIM_HEAT_FLUX, "W/m^2", &bc.magnitude, err, sizeof err)) {
             op_fail(out, NV_ERR_INVALID_UNIT, NULL, "heat_flux: %s", err);
             return;
         }
         break;
-    case BC_CONVECTION:
-        if (!quantity_from_json(json_get(json_get(p, "convection"), "coefficient"), DIM_HEAT_TRANSFER_COEFFICIENT, "W/(m^2*K)", &bc.magnitude, err, sizeof err) ||
-            !quantity_from_json(json_get(json_get(p, "convection"), "ambient"), DIM_TEMPERATURE, "degC", &bc.ambient, err, sizeof err)) {
+    case BC_CONVECTION: {
+        const JsonValue *cv = json_get(p, "convection"), *hc = json_get(cv, "coefficient"), *ta = json_get(cv, "ambient");
+        if ((hc && hc->type != JSON_OBJECT &&
+             !quantity_from_json(hc, DIM_HEAT_TRANSFER_COEFFICIENT, "W/(m^2*K)", &bc.magnitude, err, sizeof err)) ||
+            (ta && ta->type != JSON_OBJECT && !quantity_from_json(ta, DIM_TEMPERATURE, "degC", &bc.ambient, err, sizeof err))) {
             op_fail(out, NV_ERR_INVALID_UNIT, NULL, "convection: %s", err);
             return;
         }
@@ -472,6 +552,7 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
             return;
         }
         break;
+    }
     case BC_RADIATION:
         bc.magnitude = json_get_num(json_get(p, "radiation"), "emissivity", -1);
         if (!quantity_from_json(json_get(json_get(p, "radiation"), "ambient"), DIM_TEMPERATURE, "degC", &bc.ambient, err, sizeof err)) {
@@ -489,6 +570,95 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
             return;
         }
         break;
+    case BC_COUPLED: {
+        const JsonValue *c = json_get(p, "coupled");
+        double d[3];
+        if (!json_get_numbers(json_get(c, "direction"), d, 3) || !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0)) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "for example {\"direction\": [0, 0, 1]}", "coupled.direction must be a non-zero vector [x, y, z]");
+            return;
+        }
+        double n = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        for (int k = 0; k < 3; k++) bc.vec[k] = d[k] / n;
+        bc.magnitude = 0;
+        if (json_get(c, "force") && !quantity_from_json(json_get(c, "force"), DIM_FORCE, "N", &bc.magnitude, err, sizeof err)) {
+            op_fail(out, NV_ERR_INVALID_UNIT, NULL, "coupled.force: %s", err);
+            return;
+        }
+        break;
+    }
+    case BC_CYCLIC: {
+        const JsonValue *c = json_get(p, "cyclic");
+        const char *pn = json_get_str(c, "partner_selection", NULL);
+        Selection *ps = pn ? project_selection(proj, pn) : NULL;
+        if (!ps) {
+            op_fail(out, NV_ERR_NOT_FOUND, "create both cuts with selection_create: selection is side A, partner_selection side B (A turned by the angle)",
+                    "cyclic.partner_selection '%s' does not exist", pn ? pn : "");
+            return;
+        }
+        if (ps->stale || strcmp(ps->body, sel->body) != 0 || ps == sel) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "use the other cut of the same sector", "cyclic.partner_selection '%s' is stale, on another body or the same selection",
+                    pn);
+            return;
+        }
+        if (!vec3_quantity(out, json_get(c, "axis_origin"), DIM_LENGTH, "mm", "cyclic.axis_origin", bc.origin)) return;
+        double d[3];
+        if (!json_get_numbers(json_get(c, "axis_direction"), d, 3) || !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0)) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "for example [0, 0, 1]", "cyclic.axis_direction must be a non-zero vector [x, y, z]");
+            return;
+        }
+        double n = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        for (int k = 0; k < 3; k++) bc.vec[k] = d[k] / n;
+        double measured = cyclic_angle(bc.origin, bc.vec, sel->centroid, ps->centroid);
+        if (json_get(c, "angle")) {
+            if (!quantity_from_json(json_get(c, "angle"), DIM_ANGLE, "deg", &bc.magnitude, err, sizeof err)) {
+                op_fail(out, NV_ERR_INVALID_UNIT, NULL, "cyclic.angle: %s", err);
+                return;
+            }
+            if (fabs(bc.magnitude - measured) > 2 * M_PI / 180) {
+                op_fail(out, NV_ERR_INVALID_PARAMS, "check the axis and which selection is A; B must be A turned by the angle, right-handed about the axis",
+                        "cyclic.angle %.4g degrees disagrees with the %.4g degrees between the selections' centroids", bc.magnitude * 180 / M_PI,
+                        measured * 180 / M_PI);
+                return;
+            }
+        } else {
+            bc.magnitude = measured;
+        }
+        if (!(fabs(bc.magnitude) > M_PI / 1800) || fabs(bc.magnitude) > M_PI + 1e-9) {
+            op_fail(out, NV_ERR_OUT_OF_RANGE, "the two cuts must be different planes of one sector", "the sector angle %.4g degrees is outside 0.1 to 180",
+                    bc.magnitude * 180 / M_PI);
+            return;
+        }
+        double nsec = 2 * M_PI / fabs(bc.magnitude);
+        if (fabs(nsec - round(nsec)) > 0.01) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "check the axis origin and direction (build frame, after placement) and that the selections are the two cuts",
+                    "a sector of %.4g degrees does not divide a full turn (%.4g sectors); cyclic symmetry needs a whole number of sectors",
+                    bc.magnitude * 180 / M_PI, nsec);
+            return;
+        }
+        {
+            double R[9], d[3], y[3];
+            cyclic_rotation(bc.vec, bc.magnitude, R);
+            for (int k = 0; k < 3; k++) d[k] = ps->centroid[k] - bc.origin[k];
+            for (int k = 0; k < 3; k++) y[k] = R[k] * d[0] + R[3 + k] * d[1] + R[6 + k] * d[2] + bc.origin[k];
+            double off = sqrt((y[0] - sel->centroid[0]) * (y[0] - sel->centroid[0]) + (y[1] - sel->centroid[1]) * (y[1] - sel->centroid[1]) +
+                              (y[2] - sel->centroid[2]) * (y[2] - sel->centroid[2]));
+            if (off > 0.02 * sqrt(fmax(sel->area, 1e-12))) {
+                op_fail(out, NV_ERR_INVALID_PARAMS, "check the axis origin and direction: the build frame is the file frame after placement (geometry_import "
+                                                    "reports the translation)",
+                        "turned back by %.4g degrees about the axis, the partner's centroid lands %.4g mm from the selection's", bc.magnitude * 180 / M_PI,
+                        1e3 * off);
+                return;
+            }
+        }
+        if (fabs(ps->area - sel->area) > 0.05 * fmax(ps->area, sel->area)) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "select the whole of each cut", "the cuts differ in area by more than 5 %% (%.4g and %.4g mm2)", 1e6 * sel->area,
+                    1e6 * ps->area);
+            return;
+        }
+        snprintf(bc.partner, sizeof bc.partner, "%s", pn);
+        snprintf(bc.partner_hash, sizeof bc.partner_hash, "%s", ps->set_hash);
+        break;
+    }
     default: break;
     }
     const JsonValue *sched = json_get(p, "schedule");
@@ -532,17 +702,6 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
         }
         bc.nschedule = (int)n;
     }
-    if (bc.kind == BC_FRICTIONLESS) {
-        Body *b = project_body(proj, sel->body);
-        int ax = dominant_axis(sel->normal);
-        const double c = cos(M_PI / 180.0);
-        for (int i = 0; b && i < sel->ntri; i++)
-            if (fabs(b->build_normal[3 * (size_t)sel->tris[i] + ax]) < c) {
-                op_fail(out, NV_ERR_UNSUPPORTED, "use flat faces normal to x, y or z, or a displacement condition on the normal component",
-                        "frictionless supports need a flat face normal to a build axis; faces of '%s' deviate by more than 1 degree", selname);
-                return;
-            }
-    }
     if (bc.kind == BC_TEMPERATURE && sel) {
         for (int i = 0; i < proj->nbcs; i++) {
             const BoundaryCondition *o = &proj->bcs[i];
@@ -557,17 +716,17 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
             }
         }
     }
-    if (bc_is_constraint(bc.kind)) {
+    if (bc_is_constraint(bc.kind) && sel) {
         bool comp[3], oc[3];
         double val[3], ov[3];
-        prescribed(&bc, sel, comp, val);
+        prescribed(proj, &bc, sel, comp, val);
         for (int i = 0; i < proj->nbcs; i++) {
             const BoundaryCondition *o = &proj->bcs[i];
             if (!bc_is_constraint(o->kind) || !strcmp(o->name, bc.name)) continue;
             Selection *os = project_selection(proj, o->selection);
             int shared = os ? shared_tris(sel, os) : 0;
             if (!shared) continue;
-            prescribed(o, os, oc, ov);
+            prescribed(proj, o, os, oc, ov);
             for (int k = 0; k < 3; k++)
                 if (comp[k] && oc[k] && fabs(val[k] - ov[k]) > 1e-12 + 1e-9 * fabs(val[k])) {
                     op_fail(out, NV_ERR_CONFLICTING_BC, "remove or change one of the two conditions",
@@ -577,13 +736,62 @@ static void op_boundary_apply(Engine *e, JsonValue *p, OpResult *out) {
                 }
         }
     }
+    /* values that vary along the part (bctable.h): parsed and checked here, kept as given, evaluated by the solvers */
+    {
+        const JsonValue *tv[2] = {NULL, NULL};
+        if (bc.kind == BC_PRESSURE || bc.kind == BC_HEAT_FLUX) tv[0] = json_get(p, expected);
+        if (bc.kind == BC_CONVECTION) tv[0] = json_get(json_get(p, "convection"), "coefficient"), tv[1] = json_get(json_get(p, "convection"), "ambient");
+        for (int k = 0; k < 2; k++)
+            if (tv[k] && tv[k]->type == JSON_OBJECT) bc.table[k] = json_clone(tv[k]);
+        if (bc_is_tabulated(&bc)) {
+            Body *b = project_body(proj, sel->body);
+            BcTable t[2];
+            bool has[2];
+            if (!bc_tables_load(&bc, b, t, has, err, sizeof err)) {
+                bc_free_data(&bc);
+                op_fail(out, NV_ERR_INVALID_PARAMS,
+                        "a table is {\"table\": {\"along\": {\"axis\": \"x\"}, \"at_mm\": [0, 50], \"values\": [10, 20]}, \"unit\": \"W/(m^2*K)\"}", "%s", err);
+                return;
+            }
+            const char *bad = NULL;
+            for (int i = 0; has[0] && i < t[0].n && !bad; i++)
+                if (bc.kind == BC_CONVECTION && !(t[0].v[i] >= 0)) bad = "a convection coefficient in the table is negative";
+            for (int i = 0; has[1] && i < t[1].n && !bad; i++)
+                if (!(t[1].v[i] > 0)) bad = "an ambient temperature in the table is at or below absolute zero";
+            /* the selection must lie inside every table's range: a table is never extrapolated */
+            char range[400] = "";
+            for (int k = 0; k < 2 && !bad; k++) {
+                if (!has[k]) continue;
+                double smin, smax, span = t[k].at[t[k].n - 1] - t[k].at[0], tol = 1e-9 * span;
+                bctable_selection_range(&t[k], b, sel, &smin, &smax);
+                if (smin < t[k].at[0] - tol || smax > t[k].at[t[k].n - 1] + tol) {
+                    snprintf(range, sizeof range,
+                             "selection '%s' spans %.6g to %.6g mm along the %s table, which covers %.6g to %.6g mm: a table is not extrapolated", sel->name,
+                             1e3 * smin, 1e3 * smax, k ? "ambient" : "value", 1e3 * t[k].at[0], 1e3 * t[k].at[t[k].n - 1]);
+                    bad = range;
+                }
+            }
+            bc_tables_free(t, has);
+            BcStlIntegrals si;
+            if (!bad && !bc_stl_integrals(&bc, b, sel, &si, err, sizeof err)) bad = err;
+            if (bad) {
+                bool rng = bad == range || bad == err;
+                op_fail(out, NV_ERR_OUT_OF_RANGE, rng ? "extend the table to cover the selection (stating the values there), or narrow the selection" : NULL,
+                        "%s", bad);
+                bc_free_data(&bc);
+                return;
+            }
+        }
+    }
     snprintf(bc.description, sizeof bc.description, "%s", json_get_str(p, "description", ""));
     bc.source = (Provenance)provenance_from_name(json_get_str(p, "source", "user"));
     BoundaryCondition *slot = existing ? existing : project_add_bc(proj);
     if (!slot) {
+        bc_free_data(&bc);
         op_fail(out, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory");
         return;
     }
+    if (existing) bc_free_data(existing); /* the tables of the condition it replaces */
     *slot = bc;
     char subj[96];
     snprintf(subj, sizeof subj, "boundary_conditions/%s", name);

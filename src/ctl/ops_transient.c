@@ -3,6 +3,7 @@
 #include "../fem/hex8.h"
 #include "matlib.h"
 #include "contact.h"
+#include "lpbf_results.h"
 #include "ops_internal.h"
 #include "transient_analysis.h"
 
@@ -14,7 +15,34 @@
 bool op_thermal_settings(OpResult *out, const JsonValue *p, const char *analysis, ThermalSettings *s) {
     memset(s, 0, sizeof *s);
     s->cht = !strcmp(analysis, "conjugate_heat_transfer");
-    s->mechanical = !strcmp(analysis, "thermomechanical") || (s->cht && json_get_bool(p, "structural_response", false));
+    s->steady = steady_analysis_kind(analysis);
+    s->mechanical = !strcmp(analysis, "thermomechanical") || !strcmp(analysis, "steady_thermomechanical") || (s->cht && json_get_bool(p, "structural_response", false));
+    if (s->steady) {
+        /* a steady state has no time: a time setting would be silently meaningless, so it is refused. The schema fills in
+         * its defaults before this runs, so a setting with a default counts as given only when it differs from it. */
+        static const struct {
+            const char *key, *text;
+            double number;
+        } TIMED[] = {{"end_time", NULL, NAN}, {"time_step", NULL, NAN}, {"output_times", NULL, NAN}, {"output_interval", NULL, NAN},
+                     {"checkpoint_interval", NULL, NAN}, {"checkpoint_wall_interval", NULL, NAN}, {"temporal_relative_tolerance", NULL, NAN},
+                     {"temporal_temperature_tolerance", NULL, NAN}, {"temporal_enthalpy_tolerance", NULL, NAN}, {"min_time_step", NULL, NAN},
+                     {"max_time_step", NULL, NAN}, {"theta", NULL, 1}, {"output_every", NULL, 1}, {"step_safety", NULL, 0.9},
+                     {"max_step_growth", NULL, 3}, {"max_step_shrink", NULL, 0.2}, {"max_rejections", NULL, 25}, {"max_steps", NULL, 1000000},
+                     {"capacity", "lumped", 0}, {"capacity_model", "enthalpy_secant", 0}, {"time_stepping", "fixed", 0},
+                     {"temporal_error_measure", "temperature_and_enthalpy", 0}};
+        for (size_t i = 0; i < sizeof TIMED / sizeof TIMED[0]; i++) {
+            const JsonValue *v = json_get(p, TIMED[i].key);
+            bool given = v && (TIMED[i].text ? !json_str(v) || strcmp(json_str(v), TIMED[i].text)
+                                             : isnan(TIMED[i].number) || v->type != JSON_NUMBER || v->u.number != TIMED[i].number);
+            if (given) {
+                op_fail(out, NV_ERR_INVALID_PARAMS, "drop it, or run transient_thermal / thermomechanical to follow the time history",
+                        "%s has no time, so '%s' does not apply", analysis, TIMED[i].key);
+                return false;
+            }
+        }
+    }
+    int solid = 0;
+    if (!op_linear_solver(out, p, &solid, &s->linear_solver)) return false;
     bool present = false;
     if (!op_quantity(out, p, "end_time", DIM_TIME, "s", &s->end_time, &present) ||
         !op_quantity(out, p, "time_step", DIM_TIME, "s", &s->time_step, &present))
@@ -31,8 +59,7 @@ bool op_thermal_settings(OpResult *out, const JsonValue *p, const char *analysis
     if (!op_quantity(out, p, "stress_free_temperature", DIM_TEMPERATURE, "degC", &ref, &present)) return false;
     s->reference_temperature = ref;
     s->formulation = strcmp(json_get_str(p, "formulation", "incompatible_modes"), "full_integration") ? HEX8_INCOMPATIBLE : HEX8_FULL;
-    const char *sv = json_get_str(p, "solver", "auto");
-    s->solver = !strcmp(sv, "direct") ? SOLID_SOLVER_DIRECT : (!strcmp(sv, "iterative") ? SOLID_SOLVER_PCG : SOLID_SOLVER_AUTO);
+    s->solver = (SolidSolver)solid;
     s->pcg_tol = json_get_num(p, "tolerance", 1e-10);
     s->property_eval = strcmp(json_get_str(p, "property_evaluation", "quadrature_point"), "element_mean") ? THERMAL_PROP_QUADRATURE : THERMAL_PROP_ELEMENT;
     s->element_capacity = !strcmp(json_get_str(p, "capacity_model", "enthalpy_secant"), "element_rho_cp");
@@ -94,7 +121,7 @@ bool op_thermal_settings(OpResult *out, const JsonValue *p, const char *analysis
                 "temporal tolerances and step limits apply to adaptive stepping only; this run uses fixed steps");
         return false;
     }
-    if (s->element_capacity && s->phase_change) {
+    if (s->element_capacity && s->phase_change && !s->steady) {
         op_fail(out, NV_ERR_INVALID_PARAMS, "use the default capacity_model 'enthalpy_secant', or set phase_change false",
                 "capacity_model 'element_rho_cp' cannot carry latent heat: rho cp at the element mean temperature has no enthalpy jump to store it in");
         return false;
@@ -170,19 +197,27 @@ static JsonValue *thermal_spec(Engine *e, const ThermalSettings *s, const Therma
     json_set_int(spec, "format_version", 1);
     json_set_string(spec, "analysis", analysis);
     JsonValue *st = json_set_object(spec, "settings");
-    json_set_number(st, "end_time_s", s->end_time);
-    json_set_number(st, "time_step_s", s->time_step);
-    json_set_number(st, "theta", s->theta);
-    json_set_string(st, "capacity", s->consistent_capacity ? "consistent" : "lumped");
-    json_set_number(st, "initial_temperature_c", s->initial_temperature - 273.15);
-    json_set_int(st, "output_every", s->output_every);
+    if (s->steady) { /* no time: the convergence of the steady iteration is what the answer depends on */
+        json_set_bool(st, "steady", true);
+        json_set_number(st, "initial_guess_c", s->initial_temperature - 273.15);
+        json_set_int(st, "max_iterations", s->max_picard);
+    } else {
+        json_set_number(st, "end_time_s", s->end_time);
+        json_set_number(st, "time_step_s", s->time_step);
+        json_set_number(st, "theta", s->theta);
+        json_set_string(st, "capacity", s->consistent_capacity ? "consistent" : "lumped");
+        json_set_number(st, "initial_temperature_c", s->initial_temperature - 273.15);
+        json_set_int(st, "output_every", s->output_every);
+    }
     json_set_number(st, "temperature_tolerance_k", s->picard_tol);
+    if (s->linear_solver != THERMAL_LINEAR_AUTO || (s->mechanical && s->solver != SOLID_SOLVER_AUTO))
+        json_set_string(st, "linear_solver", op_linear_solver_name(s->solver));
     /* the constitutive choices change the answer, so they belong in the hashed specification */
     json_set_string(st, "property_evaluation", s->property_eval == THERMAL_PROP_ELEMENT ? "element_mean" : "quadrature_point");
-    json_set_string(st, "capacity_model", s->element_capacity ? "element_rho_cp" : "enthalpy_secant");
+    if (!s->steady) json_set_string(st, "capacity_model", s->element_capacity ? "element_rho_cp" : "enthalpy_secant");
     json_set_bool(st, "phase_change", s->phase_change);
-    json_set_string(st, "time_stepping", s->stepping == THERMAL_STEPPING_ADAPTIVE ? "adaptive" : "fixed");
-    if (s->stepping == THERMAL_STEPPING_ADAPTIVE) {
+    if (!s->steady) json_set_string(st, "time_stepping", s->stepping == THERMAL_STEPPING_ADAPTIVE ? "adaptive" : "fixed");
+    if (!s->steady && s->stepping == THERMAL_STEPPING_ADAPTIVE) {
         JsonValue *ad = json_set_object(st, "adaptive");
         json_set_number(ad, "temporal_relative_tolerance", s->temporal_relative);
         json_set_number(ad, "temporal_temperature_tolerance_k", s->temporal_temperature);
@@ -330,7 +365,8 @@ void op_thermal_submit(Engine *e, JsonValue *p, OpResult *out, const char *analy
     snprintf(c->job_id, sizeof c->job_id, "%s", id);
     snprintf(c->run_dir, sizeof c->run_dir, "%s", dir);
     c->build_warnings = warnings;
-    JobSpec js = {id, analysis, json_get_str(p, "label", ""), dir, hash, proj->id, proj->name, proj->revision, c, thermal_job_run, thermal_case_free};
+    JobSpec js = {id, analysis, json_get_str(p, "label", ""), dir, hash, proj->id, proj->name, proj->revision, c, s.steady ? steady_job_run : thermal_job_run,
+                  thermal_case_free};
     if (!jobs_submit(e->jobs, &js, err, sizeof err)) {
         json_free(model), json_free(warn_copy);
         op_fail(out, NV_ERR_BUSY, "check job_list and retry when jobs have finished", "%s", err);
@@ -346,8 +382,10 @@ void op_thermal_submit(Engine *e, JsonValue *p, OpResult *out, const char *analy
     json_set(v, "model", model);
     json_set(v, "warnings", warn_copy);
     json_set_string(v, "next_step",
-                    "poll job_status with {\"job_id\": \"...\", \"wait_seconds\": 30}; then results_query, results_probe, results_render and results_export "
-                    "accept a time_s or time_index");
+                    s.steady ? "poll job_status with {\"job_id\": \"...\", \"wait_seconds\": 30}; then results_query, results_probe, results_render and "
+                               "results_export read the steady state; summary.energy_balance_w gives the heat through every condition"
+                             : "poll job_status with {\"job_id\": \"...\", \"wait_seconds\": 30}; then results_query, results_probe, results_render and "
+                               "results_export accept a time_s or time_index");
     op_succeed(out, v);
 }
 
@@ -361,11 +399,10 @@ bool op_thermal_job(Engine *e, const char *id) {
         if (data) jobs_release(e->jobs, id);
         return transient_results_kind(kind); /* print-analysis: a print writes the same result file */
     }
-    /* unknown to this session: a transient run directory holds results.nvt */
-    char path[NV_PATH_MAX];
-    if (!op_project_run_dir(e, id, dir, sizeof dir)) return false;
-    path_join(path, sizeof path, dir, "results.nvt");
-    return path_is_file(path);
+    /* unknown to this session: a transient run directory holds results.nvt, or its record names a transient analysis */
+    RunEntry re;
+    if (!op_find_disk_run(e, id, &re)) return false;
+    return !strcmp(re.results_file, "results.nvt") || transient_results_kind(re.kind);
 }
 
 static ThermalCase *acquire_thermal(Engine *e, const char *id, OpResult *out) {
@@ -382,10 +419,7 @@ static ThermalCase *acquire_thermal(Engine *e, const char *id, OpResult *out) {
                 "job '%s' is %s and has no results", id, job_state_name(st));
         return NULL;
     }
-    if (!known && !op_project_run_dir(e, id, dir, sizeof dir)) {
-        op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' in this session or in the runs folder of the open project", id);
-        return NULL;
-    }
+    if (!known && !op_disk_results_dir(e, id, "results.nvt", dir, sizeof dir, out)) return NULL;
     char path[NV_PATH_MAX], err[700];
     path_join(path, sizeof path, dir, "results.nvt");
     ThermalCase *c = thermal_results_load(path, err, sizeof err);
@@ -393,11 +427,16 @@ static ThermalCase *acquire_thermal(Engine *e, const char *id, OpResult *out) {
         op_fail(out, NV_ERR_IO, NULL, "cannot load the results of '%s': %s", id, err);
         return NULL;
     }
+    /* summary.json is the final summary (with the results file and its hash), the header's copy predates that list */
+    path_join(path, sizeof path, dir, "summary.json");
+    JsonError je;
+    JsonValue *final_summary = json_read_file(path, (size_t)64 << 20, &je);
+    if (final_summary) json_free(c->summary), c->summary = final_summary;
     snprintf(c->run_dir, sizeof c->run_dir, "%s", dir);
     if (!c->job_id[0]) snprintf(c->job_id, sizeof c->job_id, "%s", id);
     ThermalCase *use = jobs_attach(e->jobs, id,
                                    c->elem_birth ? "fff_print" /* print-analysis: element activation marks a print */
-                                                 : (c->settings.cht ? "conjugate_heat_transfer" : (c->settings.mechanical ? "thermomechanical" : "transient_thermal")),
+                                                 : thermal_case_analysis(&c->settings),
                                    dir, c, thermal_case_free,
                                    c->summary ? json_clone(c->summary) : NULL);
     if (!use) op_fail(out, NV_ERR_BUSY, NULL, "cannot register the results of '%s'", id);
@@ -429,11 +468,60 @@ static int pick_time(const ThermalCase *c, const JsonValue *p, OpResult *out) {
 }
 
 typedef struct {
-    int kind; /* 0 temperature, 1 displacement, 2 von Mises */
-    int comp; /* displacement: 0-2 or 3 = magnitude */
+    int kind; /* 0 temperature, 1 displacement, 2 von Mises, 3 stress component, 4 principal stress, 5 equivalent plastic strain */
+    int comp; /* displacement: 0-2 or 3 = magnitude; stress: 0-5 xx yy zz xy yz zx; principal: 0 max, 1 mid, 2 min */
     const char *unit, *label;
     double scale, offset;
+    const double *nodal; /* kinds 3-5: the nodal values at the time asked for (tq_nodal), NAN where no element exists */
 } TQuantity;
+
+static const char *const TQ_TENSOR[6] = {"xx", "yy", "zz", "xy", "yz", "zx"};
+
+/* an element exists at stored time t: born then or before and not yet removed (always, without a birth record) */
+static bool tq_alive(const ThermalCase *c, int e, int t) {
+    if (!c->elem_birth) return true;
+    bool born = c->elem_birth[e] >= 0 && c->elem_birth[e] <= t;
+    bool gone = c->elem_death && c->elem_death[e] >= 0 && c->elem_death[e] <= t;
+    return born && !gone;
+}
+
+/* the element value of a tensor quantity (kinds 3-5) at stored time t, in display units; dir receives the principal
+ * direction for kind 4 (may be NULL) */
+static double tq_elem(const ThermalCase *c, const TQuantity *q, int t, int e, double dir[3]) {
+    if (q->kind == 5) return q->scale * c->mech_peeq[(size_t)t * (size_t)c->nelems + (size_t)e];
+    const double *T = c->mech_estress + 6 * ((size_t)t * (size_t)c->nelems + (size_t)e);
+    if (q->kind == 3) return q->scale * T[q->comp];
+    double sv[3], D[9];
+    lpbf_principal(T, sv, D);
+    if (dir)
+        for (int k = 0; k < 3; k++) dir[k] = D[3 * q->comp + k];
+    return q->scale * sv[q->comp];
+}
+
+/* nodal values of a tensor quantity at stored time t: the mean over the node's existing elements, NAN where none */
+static double *tq_nodal(const ThermalCase *c, const TQuantity *q, int t) {
+    size_t nn = (size_t)c->nnodes;
+    double *v = calloc(nn ? nn : 1, sizeof(double));
+    int *cnt = calloc(nn ? nn : 1, sizeof(int));
+    if (!v || !cnt) {
+        free(v), free(cnt);
+        return NULL;
+    }
+    for (int e = 0; e < c->nelems; e++) {
+        if (!tq_alive(c, e, t)) continue;
+        double x = tq_elem(c, q, t, e, NULL);
+        for (int a = 0; a < 8; a++) {
+            int n = c->conn[8 * (size_t)e + (size_t)a];
+            v[n] += x, cnt[n]++;
+        }
+    }
+    for (size_t n = 0; n < nn; n++) v[n] = cnt[n] ? v[n] / cnt[n] : NAN;
+    free(cnt);
+    return v;
+}
+
+/* an LPBF build's result, by its summary */
+static bool tq_is_lpbf(const ThermalCase *c) { return !strcmp(json_get_str(c->summary, "analysis", ""), "lpbf_build"); }
 
 static bool thermal_quantity(OpResult *out, const JsonValue *p, const ThermalCase *c, TQuantity *q) {
     const char *name = json_get_str(p, "quantity", "temperature"), *comp = json_get_str(p, "component", NULL);
@@ -463,11 +551,45 @@ static bool thermal_quantity(OpResult *out, const JsonValue *p, const ThermalCas
         q->kind = 2, q->unit = "MPa", q->label = "von Mises stress", q->scale = 1e-6;
         return true;
     }
-    op_fail(out, NV_ERR_INVALID_PARAMS, "temperature, displacement or von_mises", "unknown quantity '%s' for a transient analysis", name);
+    /* the element tensor and plastic strain an LPBF build stores (docs/contracts/lpbf-build.md section 15) */
+    if (!strcmp(name, "stress") || !strcmp(name, "principal_stress")) {
+        if (!c->mech_estress) {
+            op_fail(out, NV_ERR_UNSUPPORTED, "ask for displacement or von_mises",
+                    "this result stores no stress tensor (an LPBF build stores one per element since 2026-10-29; rerun an older build)");
+            return false;
+        }
+        bool pr = !strcmp(name, "principal_stress");
+        q->kind = pr ? 4 : 3, q->unit = "MPa", q->scale = 1e-6, q->comp = -1;
+        if (pr) q->comp = !comp || !strcmp(comp, "max") ? 0 : (!strcmp(comp, "mid") ? 1 : (!strcmp(comp, "min") ? 2 : -1));
+        else
+            for (int k = 0; comp && k < 6; k++)
+                if (!strcmp(comp, TQ_TENSOR[k])) q->comp = k;
+        if (q->comp < 0) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, pr ? "component: max, mid or min" : "component: xx, yy, zz, xy, yz or zx",
+                    "%s needs a valid component", name);
+            return false;
+        }
+        static const char *const PL[3] = {"principal stress (max)", "principal stress (mid)", "principal stress (min)"};
+        static const char *const SL[6] = {"stress xx", "stress yy", "stress zz", "stress xy", "stress yz", "stress zx"};
+        q->label = pr ? PL[q->comp] : SL[q->comp];
+        return true;
+    }
+    if (!strcmp(name, "equivalent_plastic_strain")) {
+        if (!c->mech_peeq) {
+            op_fail(out, NV_ERR_UNSUPPORTED, "build with plasticity to get a plastic strain",
+                    "this result stores no plastic strain (the build was elastic, or it predates 2026-10-29)");
+            return false;
+        }
+        q->kind = 5, q->unit = "mm/mm", q->scale = 1, q->label = "equivalent plastic strain";
+        return true;
+    }
+    op_fail(out, NV_ERR_INVALID_PARAMS, "temperature, displacement, von_mises, stress, principal_stress or equivalent_plastic_strain",
+            "unknown quantity '%s' for a transient analysis", name);
     return false;
 }
 
 static double thermal_node_value(const ThermalCase *c, const TQuantity *q, int time, int nd) {
+    if (q->kind >= 3) return q->nodal ? q->nodal[nd] : NAN;
     if (q->kind == 0) return c->T[(size_t)time * (size_t)c->nnodes + (size_t)nd] + q->offset;
     if (q->kind == 2) return q->scale * c->mech_vm[(size_t)time * (size_t)c->nnodes + (size_t)nd];
     const double *u = c->mech_u + (size_t)time * 3 * (size_t)c->nnodes + 3 * (size_t)nd;
@@ -486,48 +608,112 @@ void op_thermal_query(Engine *e, JsonValue *p, OpResult *out) {
     }
     const char *selname = json_get_str(p, "selection", NULL);
     const SaSet *set = NULL;
+    ResultSet rs = {0};
     if (selname) {
-        for (int i = 0; i < c->nsets; i++)
-            if (!strcmp(c->set[i].name, selname)) set = &c->set[i];
-        if (!set) {
+        /* recorded with the run, or made later and mapped onto the job's mesh now (results_select.c) */
+        ResultMesh rm = {c->mesh_hash, c->nelems, c->nfaces, tc_npe(c), c->elem_type, c->conn, c->face_elem, c->face_local, c->set, c->nsets};
+        if (!results_set_find(e, &rm, id, selname, &rs, out)) {
             jobs_release(e->jobs, id);
-            op_fail(out, NV_ERR_NOT_FOUND, "use a selection that was mapped onto the mesh when the analysis ran", "selection '%s' is not part of this analysis",
-                    selname);
             return;
         }
+        set = rs.set;
     }
-    int n = set ? set->nnodes : c->nnodes;
+    double *nodal = q.kind >= 3 ? tq_nodal(c, &q, time) : NULL;
+    if (q.kind >= 3 && !nodal) {
+        jobs_release(e->jobs, id);
+        op_fail(out, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory");
+        return;
+    }
+    q.nodal = nodal;
+    int n = set ? set->nnodes : c->nnodes, counted = 0;
     double lo = INFINITY, hi = -INFINITY, sum = 0;
     int imin = 0, imax = 0;
     for (int i = 0; i < n; i++) {
         int nd = set ? set->nodes[i] : i;
         double v = thermal_node_value(c, &q, time, nd);
-        sum += v;
+        if (isnan(v)) continue; /* a tensor quantity where no element exists at this time */
+        sum += v, counted++;
         if (v < lo) lo = v, imin = nd;
         if (v > hi) hi = v, imax = nd;
     }
+    if (q.kind < 3) counted = n;
     JsonValue *v = json_object();
     json_set_string(v, "job_id", id);
     json_set_string(v, "quantity", q.label);
     json_set_string(v, "unit", q.unit);
     json_set_int(v, "time_index", time);
     json_set_number(v, "time_s", c->times[time]);
+    if (c->settings.steady) json_set_bool(v, "steady_state", true);
     json_set_string(v, "scope", set ? selname : "whole model");
-    json_set_int(v, "count", n);
+    if (set) json_set_string(v, "selection_source", rs.source);
+    json_set_int(v, "count", counted);
     JsonValue *st = json_set_object(v, "statistics");
-    json_set_number(st, "min", lo);
-    json_set_number(st, "max", hi);
-    json_set_number(st, "mean", n ? sum / n : 0);
+    json_set_number(st, "min", counted ? lo : 0);
+    json_set_number(st, "max", counted ? hi : 0);
+    json_set_number(st, "mean", counted ? sum / counted : 0);
     json_set(st, "min_at_mm", json_vec3(1e3 * c->xyz[3 * (size_t)imin], 1e3 * c->xyz[3 * (size_t)imin + 1], 1e3 * c->xyz[3 * (size_t)imin + 2]));
     json_set(st, "max_at_mm", json_vec3(1e3 * c->xyz[3 * (size_t)imax], 1e3 * c->xyz[3 * (size_t)imax + 1], 1e3 * c->xyz[3 * (size_t)imax + 2]));
+    if (q.kind >= 3) { /* the element values themselves, where the nodal average smooths the peaks (section 15) */
+        json_set_string(v, "basis", "nodal: the mean over each node's existing elements of their element values "
+                                                     "(the mean of the eight Gauss-point tensors); element_statistics gives the element values");
+        double emin = INFINITY, emax = -INFINITY, dmin[3] = {0, 0, 0}, dmax[3] = {0, 0, 0};
+        int elo = -1, ehi = -1;
+        for (int el = 0; el < c->nelems; el++) {
+            if (!tq_alive(c, el, time)) continue;
+            if (set) { /* an element counts for a selection when all its nodes are in it */
+                int inside = 0;
+                for (int a = 0; a < 8; a++) {
+                    int nd = c->conn[8 * (size_t)el + (size_t)a], lo2 = 0, hi2 = set->nnodes - 1;
+                    while (lo2 <= hi2) {
+                        int mid = (lo2 + hi2) / 2;
+                        if (set->nodes[mid] == nd) {
+                            inside++;
+                            break;
+                        }
+                        if (set->nodes[mid] < nd) lo2 = mid + 1;
+                        else hi2 = mid - 1;
+                    }
+                }
+                if (inside < 8) continue;
+            }
+            double d[3], x = tq_elem(c, &q, time, el, d);
+            if (x < emin) emin = x, elo = el, memcpy(dmin, d, sizeof d);
+            if (x > emax) emax = x, ehi = el, memcpy(dmax, d, sizeof d);
+        }
+        JsonValue *es = json_set_object(v, "element_statistics");
+        if (elo >= 0) {
+            double cl[3] = {0, 0, 0}, ch[3] = {0, 0, 0};
+            for (int a = 0; a < 8; a++)
+                for (int k = 0; k < 3; k++) {
+                    cl[k] += c->xyz[3 * (size_t)c->conn[8 * (size_t)elo + (size_t)a] + (size_t)k] / 8;
+                    ch[k] += c->xyz[3 * (size_t)c->conn[8 * (size_t)ehi + (size_t)a] + (size_t)k] / 8;
+                }
+            json_set_number(es, "min", emin);
+            json_set_number(es, "max", emax);
+            json_set(es, "min_element_centre_mm", json_vec3(1e3 * cl[0], 1e3 * cl[1], 1e3 * cl[2]));
+            json_set(es, "max_element_centre_mm", json_vec3(1e3 * ch[0], 1e3 * ch[1], 1e3 * ch[2]));
+            if (q.kind == 4) {
+                json_set(es, "direction_at_min", json_vec3(dmin[0], dmin[1], dmin[2]));
+                json_set(es, "direction_at_max", json_vec3(dmax[0], dmax[1], dmax[2]));
+            }
+        }
+        json_set_string(es, "definition", "over the elements that exist at this stored time (all of whose nodes are in the selection, when "
+                                          "one is given): each element's value from the mean of its eight Gauss-point tensors");
+    }
     if (json_get_bool(p, "history", false)) {
         JsonValue *hist = json_set_array(v, "history");
         for (int t = 0; t < c->noutputs; t++) {
             double a = INFINITY, b = -INFINITY;
+            double *nt = q.kind >= 3 ? tq_nodal(c, &q, t) : NULL;
+            if (q.kind >= 3) q.nodal = nt;
             for (int i = 0; i < n; i++) {
                 double val = thermal_node_value(c, &q, t, set ? set->nodes[i] : i);
+                if (isnan(val)) continue;
                 a = fmin(a, val), b = fmax(b, val);
             }
+            free(nt);
+            q.nodal = nodal;
+            if (!(a <= b)) a = b = 0;
             JsonValue *row = json_object();
             json_set_number(row, "time_s", c->times[t]);
             json_set_number(row, "min", a);
@@ -536,11 +722,34 @@ void op_thermal_query(Engine *e, JsonValue *p, OpResult *out) {
         }
     }
     JsonValue *notes = json_set_array(v, "notes");
-    json_push(notes, json_string("Temperatures are nodal values of the conduction solution; the voxel boundary is a staircase, so surface temperatures on "
-                                 "inclined or curved faces depend on the element size."));
-    if (c->has_mech)
-        json_push(notes, json_string("Stresses come from the sequential elastic step at this time; they are not residual stresses (no plasticity, no element "
-                                     "activation)."));
+    if (rs.note[0]) json_push(notes, json_string(rs.note));
+    results_set_free(&rs);
+    if (tq_is_lpbf(c)) { /* what an LPBF build is, from its own summary (docs/contracts/lpbf-build.md section 15) */
+        const JsonValue *sc = json_get(c->summary, "scope");
+        bool plastic = json_get_bool(sc, "plasticity", false);
+        json_push(notes, json_string("An inherent-strain LPBF build: no temperature field. Each stored time is a simulation layer (elements activated "
+                                     "stress-free on the deformed part, then given the inherent strain as an eigenstrain), then the cut and the "
+                                     "support removal where the build had them. Elements that do not exist yet, or any more, are left out."));
+        json_push(notes, json_string(plastic ? "Stresses are the accumulated stresses of the build with J2 plasticity (isothermal, room-temperature "
+                                               "yield): residual stresses of the inherent-strain model, not measured ones."
+                                             : "Stresses are the accumulated elastic stresses of the build: residual stresses of the inherent-strain "
+                                               "model, with no plasticity, so values above yield are not capped (see the summary's checks.yield)."));
+        json_push(notes, json_string("Displacements are from the nominal geometry on a rigid plate; after a support removal that freed the part "
+                                     "they are in its 3-2-1 frame (the summary's distortion states say which)."));
+    } else if (c->T) {
+        if (c->elem_type)
+            json_push(notes, json_string("Temperatures are nodal values of the conduction solution on the tetrahedral mesh, whose faces follow curved surfaces; "
+                                         "confirm values by repeating the run with half the surface_size."));
+        else
+            json_push(notes, json_string("Temperatures are nodal values of the conduction solution; the voxel boundary is a staircase, so surface temperatures on "
+                                         "inclined or curved faces depend on the element size."));
+        if (c->has_mech)
+            json_push(notes, json_string(c->elem_birth ? "Stresses come from the sequential thermo-elastic print model at this time, with element "
+                                                         "activation; the summary states what it models."
+                                                       : "Stresses come from the sequential elastic step at this time; they are not residual stresses "
+                                                         "(no plasticity, no element activation)."));
+    }
+    free(nodal);
     jobs_release(e->jobs, id);
     op_succeed(out, v);
 }
@@ -588,38 +797,44 @@ void op_thermal_render(Engine *e, JsonValue *p, OpResult *out) {
                 bool gone = c->elem_death && c->elem_death[el] >= 0 && c->elem_death[el] <= time;
                 alive[el] = born && !gone && (!c->elem_group || group_shown[c->elem_group[el] < 3 ? c->elem_group[el] : 0]);
                 if (alive[el])
-                    for (int k2 = 0; k2 < 8; k2++) node_alive[c->conn[8 * (size_t)el + k2]] = 1;
+                    for (int k2 = 0; k2 < tc_npe(c); k2++) node_alive[c->conn[(size_t)tc_npe(c) * el + k2]] = 1;
             }
-            nlive = view_faces_of_alive(c->conn, 0, c->nelems, alive, &live_elem, &live_local);
+            nlive = view_faces_of_alive(c->conn, c->elem_type, c->nelems, alive, &live_elem, &live_local);
         }
     }
     double lo = INFINITY, hi = -INFINITY;
     int imax = 0;
+    double *tnodal = q.kind >= 3 ? tq_nodal(c, &q, time) : NULL; /* a tensor quantity, averaged to the nodes */
+    q.nodal = tnodal;
     for (int n = 0; n < c->nnodes; n++) {
         val[n] = thermal_node_value(c, &q, time, n);
+        if (isnan(val[n])) continue;
         if (node_alive && nlive >= 0 && !node_alive[n]) continue;
         if (val[n] > hi) hi = val[n], imax = n;
         lo = fmin(lo, val[n]);
     }
     if (!(hi >= lo)) lo = 0, hi = 1;
+    for (int n = 0; n < c->nnodes; n++) /* nodes no existing element touches are not drawn; keep their value finite */
+        if (isnan(val[n])) val[n] = lo;
     const JsonValue *range = json_get(p, "range");
     double rg[2];
     if (range && json_get_numbers(range, rg, 2) && rg[1] > rg[0]) lo = rg[0], hi = rg[1];
     const char *cm = json_get_str(p, "colormap", q.kind == 0 ? "inferno" : "turbo");
     SwColormap cmap = sw_colormap_find(cm) >= 0 ? (SwColormap)sw_colormap_find(cm) : SW_CMAP_TURBO; /* the renderer's own names */
     char title[256], marker[64];
-    if (!o.title[0]) snprintf(title, sizeof title, "%s at t = %.4g s", q.label, c->times[time]);
+    if (!o.title[0] && c->settings.steady) snprintf(title, sizeof title, "%s, steady state", q.label);
+    else if (!o.title[0]) snprintf(title, sizeof title, "%s at t = %.4g s", q.label, c->times[time]);
     else snprintf(title, sizeof title, "%s", o.title);
     snprintf(marker, sizeof marker, "max %.4g %s", val[imax], q.unit);
     const double *u = c->has_mech && json_get_bool(p, "show_deformation", false) ? c->mech_u + (size_t)time * 3 * (size_t)c->nnodes : NULL;
     double scale = u ? json_get_num(p, "deformation_scale", 1.0) : 0;
     FieldView fv = {c->xyz, u,     c->conn, nlive >= 0 ? live_elem : c->face_elem, nlive >= 0 ? live_local : c->face_local, nlive >= 0 ? nlive : c->nfaces, val,   lo,     hi,
-                    scale,  false, cmap,    title,        q.label,       q.unit,    c->xyz + 3 * (size_t)imax, marker};
+                    scale,  false, cmap,    title,        q.label,       q.unit,    c->xyz + 3 * (size_t)imax, marker, c->elem_type};
     ViewResult vr;
     char err[512];
     bool ok = view_render_field(&fv, &o, &vr, err, sizeof err);
     double vmax = val[imax];
-    free(val), free(alive), free(node_alive), free(live_elem), free(live_local);
+    free(val), free(alive), free(node_alive), free(live_elem), free(live_local), free(tnodal);
     if (!ok) {
         jobs_release(e->jobs, id);
         op_fail(out, NV_ERR_PRECONDITION, NULL, "%s", err);
@@ -644,95 +859,41 @@ void op_thermal_render(Engine *e, JsonValue *p, OpResult *out) {
     op_succeed(out, v);
 }
 
+/* an LPBF build's element tensor at each point returned inline (docs/contracts/lpbf-build.md section 15): the element
+ * the probe found, its tensor at this time, its principal stresses and directions, and with plasticity its plastic strain;
+ * the history rows carry the nodal fields of results_probe.c as for any transient result */
+static void tq_probe_elements(const ThermalCase *c, int time, JsonValue *v) {
+    JsonValue *arr = json_get(v, "probes");
+    for (size_t i = 0; i < json_len(arr); i++) {
+        JsonValue *o = json_at(arr, i);
+        long long el = json_get_int(o, "element", -1);
+        if (!json_get_bool(o, "inside", false) || el < 0 || el >= c->nelems) continue;
+        const double *T = c->mech_estress + 6 * ((size_t)time * (size_t)c->nelems + (size_t)el);
+        json_set_bool(o, "element_exists_at_this_time", tq_alive(c, (int)el, time));
+        JsonValue *so = json_set_object(o, "stress_mpa");
+        for (int k = 0; k < 6; k++) json_set_number(so, TQ_TENSOR[k], 1e-6 * T[k]);
+        double sv[3], D[9];
+        lpbf_principal(T, sv, D);
+        json_set(o, "principal_stress_mpa", json_vec3(1e-6 * sv[0], 1e-6 * sv[1], 1e-6 * sv[2]));
+        JsonValue *dl = json_set_array(o, "principal_directions");
+        for (int k = 0; k < 3; k++) json_push(dl, json_vec3(D[3 * k], D[3 * k + 1], D[3 * k + 2]));
+        json_set_number(o, "von_mises_of_tensor_mpa", 1e-6 * lpbf_von_mises6(T));
+        if (c->mech_peeq) json_set_number(o, "equivalent_plastic_strain", c->mech_peeq[(size_t)time * (size_t)c->nelems + (size_t)el]);
+        json_set_string(o, "stress_definition", "the element's value, the mean of its eight Gauss-point tensors (constant over the element); "
+                                                "principal stresses max, mid, min with unit directions in the same order");
+    }
+}
+
 void op_thermal_probe(Engine *e, JsonValue *p, OpResult *out) {
     const char *id = json_get_str(p, "job_id", "");
     ThermalCase *c = acquire_thermal(e, id, out);
     if (!c) return;
     int time = pick_time(c, p, out);
-    if (time < 0) {
-        jobs_release(e->jobs, id);
-        return;
-    }
-    const JsonValue *pts = json_get(p, "points_mm");
-    bool history = json_get_bool(p, "history", false);
-    JsonValue *v = json_object();
-    json_set_string(v, "job_id", id);
-    json_set_int(v, "time_index", time);
-    json_set_number(v, "time_s", c->times[time]);
-    JsonValue *arr = json_set_array(v, "probes");
-    for (size_t i = 0; i < json_len(pts); i++) {
-        double x[3];
-        json_get_numbers(json_at(pts, i), x, 3);
-        for (int k = 0; k < 3; k++) x[k] *= 1e-3;
-        JsonValue *o = json_object();
-        json_set(o, "point_mm", json_vec3(1e3 * x[0], 1e3 * x[1], 1e3 * x[2]));
-        int found = -1;
-        double N[8];
-        for (int el = 0; el < c->nelems && found < 0; el++) {
-            double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, X[8][3];
-            for (int a = 0; a < 8; a++)
-                for (int k = 0; k < 3; k++) {
-                    X[a][k] = c->xyz[3 * (size_t)c->conn[8 * (size_t)el + a] + k];
-                    lo[k] = fmin(lo[k], X[a][k]), hi[k] = fmax(hi[k], X[a][k]);
-                }
-            double tol = 1e-9 * fmax(hi[0] - lo[0], 1e-12);
-            if (x[0] < lo[0] - tol || x[0] > hi[0] + tol || x[1] < lo[1] - tol || x[1] > hi[1] + tol || x[2] < lo[2] - tol || x[2] > hi[2] + tol) continue;
-            double xi[3];
-            for (int k = 0; k < 3; k++) xi[k] = hi[k] > lo[k] ? 2 * (x[k] - lo[k]) / (hi[k] - lo[k]) - 1 : 0;
-            double dN[8][3];
-            hex8_shape(xi[0], xi[1], xi[2], N, dN);
-            found = el;
-        }
-        if (found < 0) {
-            json_set_bool(o, "inside", false);
-            json_set_string(o, "note", "the point is outside the meshed volume");
-            json_push(arr, o);
-            continue;
-        }
-        json_set_bool(o, "inside", true);
-        json_set_int(o, "element", found);
-        if (c->T) { /* lpbf-build: a build stores no temperature field */
-            double temp = 0;
-            for (int a = 0; a < 8; a++) temp += N[a] * c->T[(size_t)time * (size_t)c->nnodes + (size_t)c->conn[8 * (size_t)found + a]];
-            json_set_number(o, "temperature_c", temp - 273.15);
-        }
-        if (c->has_mech) {
-            double u[3] = {0, 0, 0}, vm = 0;
-            for (int a = 0; a < 8; a++) {
-                int nd = c->conn[8 * (size_t)found + a];
-                const double *un = c->mech_u + (size_t)time * 3 * (size_t)c->nnodes + 3 * (size_t)nd;
-                for (int k = 0; k < 3; k++) u[k] += N[a] * un[k];
-                vm += N[a] * c->mech_vm[(size_t)time * (size_t)c->nnodes + (size_t)nd];
-            }
-            JsonValue *d = json_set_object(o, "displacement_mm");
-            json_set_number(d, "x", 1e3 * u[0]);
-            json_set_number(d, "y", 1e3 * u[1]);
-            json_set_number(d, "z", 1e3 * u[2]);
-            json_set_number(o, "von_mises_mpa", 1e-6 * vm);
-        }
-        if (history) {
-            JsonValue *hs = json_set_array(o, "history");
-            for (int t = 0; t < c->noutputs; t++) {
-                JsonValue *row = json_object();
-                json_set_number(row, "time_s", c->times[t]);
-                if (c->T) { /* lpbf-build: a build stores no temperature field */
-                    double tt = 0;
-                    for (int a = 0; a < 8; a++) tt += N[a] * c->T[(size_t)t * (size_t)c->nnodes + (size_t)c->conn[8 * (size_t)found + a]];
-                    json_set_number(row, "temperature_c", tt - 273.15);
-                }
-                if (c->has_mech) { /* the quantity a build has: the vertical displacement of the point */
-                    double uz = 0;
-                    for (int a = 0; a < 8; a++)
-                        uz += N[a] * c->mech_u[(size_t)t * 3 * (size_t)c->nnodes + 3 * (size_t)c->conn[8 * (size_t)found + a] + 2];
-                    json_set_number(row, "uz_mm", 1e3 * uz);
-                }
-                json_push(hs, row);
-            }
-        }
-        json_push(arr, o);
+    if (time >= 0) {
+        op_probe_transient(e, p, out, id, c, time);
+        if (out->value && c->mech_estress) tq_probe_elements(c, time, out->value);
     }
     jobs_release(e->jobs, id);
-    op_succeed(out, v);
 }
 
 void op_thermal_export(Engine *e, JsonValue *p, OpResult *out) {
@@ -769,6 +930,9 @@ void op_thermal_export(Engine *e, JsonValue *p, OpResult *out) {
         } else if (!strcmp(fmt, "csv")) {
             path_join(path, sizeof path, dir, "history.csv");
             ok = thermal_export_csv(c, path, err, sizeof err);
+        } else if (!strcmp(fmt, "npz")) {
+            path_join(path, sizeof path, dir, "results.npz");
+            ok = thermal_export_npz(c, path, err, sizeof err);
         } else {
             path_join(path, sizeof path, dir, "summary.json");
             ok = c->summary && json_write_file(path, c->summary, JSON_PRETTY | JSON_SORTED);
@@ -790,6 +954,10 @@ void op_thermal_export(Engine *e, JsonValue *p, OpResult *out) {
                         !strcmp(fmt, "vtu") ? "one VTK XML file per stored time (temperature_c, and displacement and von Mises for thermomechanical runs) "
                                               "with a series.pvd collection carrying the times"
                         : !strcmp(fmt, "csv") ? "one row per stored time: temperature range and, when present, the mechanical peaks"
+                        : !strcmp(fmt, "npz") ? "NumPy .npz (numpy.load(path, allow_pickle=False)): nodes, elements, boundary faces with their STL "
+                                                "triangles, the stored times, temperature, displacement, von Mises and the stress tensor at every "
+                                                "stored time and the recorded selections, SI units; the member metadata (uint8 JSON) names every "
+                                                "array with its shape and unit (docs/contracts/results-npz.md)"
                                               : "analysis summary: model, history, energy balance, warnings and interpretation");
         json_push(files, fo);
     }

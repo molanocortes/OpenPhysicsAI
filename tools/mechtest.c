@@ -1,15 +1,21 @@
 /* mechtest.c - numerical verification of the mechanics layer against analytic references.
  * Every case prints the measured error next to its tolerance; convergence orders are measured, not assumed. */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../src/fem/dense.h"
 #include "../src/fem/hex8.h"
 #include "../src/fem/solid.h"
+#include "../src/fem/snchol.h"
+#include "../src/fem/sparse.h"
+#include "../src/geom/hexmesh.h"
 #include "../src/geom/mesh.h"
+#include "../src/geom/stlmorph.h"
 #include "../src/mech/loads.h"
 #include "../src/mech/assembly.h"
 #include "../src/mech/contact.h"
@@ -28,6 +34,9 @@
 #include "../src/mech/support_cell.h"
 #include "../src/ctl/matlib.h"
 #include "../src/ctl/transient_analysis.h"
+#include "../src/ctl/lpbf_build.h"
+#include "../src/ctl/ops.h"
+#include "../src/mech/lpbf_heat.h"
 
 static int g_pass, g_fail;
 #define CHECK(cond, ...)                                                                                                                   \
@@ -4310,6 +4319,1508 @@ static void test_lpbf_build(void) {
     }
 }
 
+/* V12: the release on an adaptive mesh (docs/contracts/lpbf-build.md section 14). A stepped part on supports, the cut
+ * through them, built layer by layer on uniform 1 mm voxels and on their adaptive coarsening, then freed with its
+ * supports and held 3-2-1 at the same three nodes on both meshes. The checks read the stresses themselves: what stays
+ * must be in equilibrium, the holds must carry nothing, the released forces must balance. */
+enum { R12_NX = 28, R12_NY = 12, R12_NZ = 7 };
+
+/* 0 empty, 1 part, 2 support, 3 the cut band (supports in the kerf, 1 to 2 mm above the plate) */
+static int r12_cell(int i, int j, int k) {
+    if (i < 0 || j < 0 || k < 0 || i >= R12_NX || j >= R12_NY || k >= R12_NZ) return 0;
+    int bottom = i < 12 ? 2 : i < 19 ? 4 : 5; /* the underside over this column: the base, the wing, the raised wing */
+    if (k >= bottom && k < bottom + (i < 12 ? 4 : 2)) return 1;
+    if (k < bottom) return k == 1 ? 3 : 2;
+    return 0;
+}
+
+typedef struct R12Mesh {
+    int nn, ne;
+    double *xyz;
+    int *conn;
+    unsigned char *group; /* r12_cell's kinds */
+    int nhang;
+    int *hang_node, *hang_nmaster, *hang_master, *hang_owner;
+    double *hang_weight;
+} R12Mesh;
+
+/* f += the nodal forces of element e's Gauss-point stresses, f_a = sum_g B_a^T sigma_g detJ_g */
+static void r12_force(const R12Mesh *M, int e, const double *sig, double *f) {
+    double X[8][3];
+    for (int a = 0; a < 8; a++)
+        for (int k = 0; k < 3; k++) X[a][k] = M->xyz[3 * (size_t)M->conn[8 * e + a] + k];
+    const double G = 1 / sqrt(3.0);
+    for (int g = 0; g < 8; g++) {
+        double dN[8][3], J[3][3], dNdx[8][3];
+        hex8_shape(HEX8_XI[g][0] * G, HEX8_XI[g][1] * G, HEX8_XI[g][2] * G, NULL, dN);
+        double detJ = hex8_jacobian(X, dN, J, dNdx);
+        const double *s = sig + 6 * g; /* xx yy zz xy yz zx */
+        for (int a = 0; a < 8; a++) {
+            double *fa = f + 3 * (size_t)M->conn[8 * e + a];
+            fa[0] += (dNdx[a][0] * s[0] + dNdx[a][1] * s[3] + dNdx[a][2] * s[5]) * detJ;
+            fa[1] += (dNdx[a][1] * s[1] + dNdx[a][0] * s[3] + dNdx[a][2] * s[4]) * detJ;
+            fa[2] += (dNdx[a][2] * s[2] + dNdx[a][1] * s[4] + dNdx[a][0] * s[5]) * detJ;
+        }
+    }
+}
+
+/* the constraints in force for an active set (adaptive-mesh.md, "In the build"): the owner is active and an active
+ * element uses the node; a node listed under several owners takes the first such entry */
+static void r12_in_force(const R12Mesh *M, const unsigned char *act, unsigned char *used, int *pick) {
+    memset(used, 0, (size_t)M->nn);
+    for (int e = 0; e < M->ne; e++)
+        if (act[e])
+            for (int a = 0; a < 8; a++) used[M->conn[8 * e + a]] = 1;
+    for (int n = 0; n < M->nn; n++) pick[n] = -1;
+    for (int i = 0; i < M->nhang; i++)
+        if (act[M->hang_owner[i]] && used[M->hang_node[i]] && pick[M->hang_node[i]] < 0) pick[M->hang_node[i]] = i;
+}
+
+/* a hanging node's force goes on to its masters through the constraint picked for it, repeated for masters that hang */
+static void r12_push(const R12Mesh *M, const int *pick, double *v) {
+    for (int pass = 0; pass < 16; pass++) {
+        bool any = false;
+        for (int n = 0; n < M->nn; n++) {
+            int i = pick[n];
+            if (i < 0 || (v[3 * n] == 0 && v[3 * n + 1] == 0 && v[3 * n + 2] == 0)) continue;
+            any = true;
+            for (int q = 0; q < M->hang_nmaster[i]; q++)
+                for (int k = 0; k < 3; k++) v[3 * M->hang_master[4 * i + q] + k] += M->hang_weight[4 * i + q] * v[3 * n + k];
+            v[3 * n] = v[3 * n + 1] = v[3 * n + 2] = 0;
+        }
+        if (!any) break;
+    }
+}
+
+typedef struct R12Run {
+    bool ok;
+    char err[300];
+    double *u_before, *u_after;                /* 3 nn, m */
+    double f_rel, imbalance, holds, tear_max; /* N */
+    double tear_res[3];
+    int cfg[3];                                /* V12a's three counts */
+} R12Run;
+
+static int r12_node_at(const R12Mesh *M, double x, double y, double z) {
+    for (int n = 0; n < M->nn; n++)
+        if (fabs(M->xyz[3 * n] - x) < 1e-9 && fabs(M->xyz[3 * n + 1] - y) < 1e-9 && fabs(M->xyz[3 * n + 2] - z) < 1e-9) return n;
+    return -1;
+}
+
+static R12Run r12_run(const R12Mesh *M) {
+    R12Run r;
+    memset(&r, 0, sizeof r);
+    const double E = 70e9, nu = 0.33, eps[3] = {-2.5e-3, -2.5e-3, 0}, h = 1e-3;
+    int nn = M->nn, ne = M->ne;
+    unsigned char *fixed = calloc(3 * (size_t)nn, 1), *act = malloc((size_t)ne), *used = malloc((size_t)nn);
+    unsigned char *part_node = calloc((size_t)nn, 1), *hanging = calloc((size_t)nn, 1);
+    int *pick0 = malloc((size_t)nn * sizeof(int)), *pick1 = malloc((size_t)nn * sizeof(int));
+    int *elems = malloc((size_t)ne * sizeof(int)), *leave = malloc((size_t)ne * sizeof(int));
+    double *scale = malloc((size_t)ne * sizeof(double)), *f = calloc(3 * (size_t)nn, sizeof(double));
+    r.u_before = malloc(3 * (size_t)nn * sizeof(double)), r.u_after = malloc(3 * (size_t)nn * sizeof(double));
+    for (int n = 0; n < nn; n++)
+        if (fabs(M->xyz[3 * n + 2]) < 1e-9) fixed[3 * n] = fixed[3 * n + 1] = fixed[3 * n + 2] = 1; /* the plate */
+    for (int e = 0; e < ne; e++) scale[e] = M->group[e] == 1 ? 1.0 : 0.3; /* supports homogeneous at 0.3 */
+    for (int i = 0; i < M->nhang; i++) hanging[M->hang_node[i]] = 1;
+    LpbfMesh LM = {nn, ne, M->xyz, M->conn};
+    LpbfModel *m = lpbf_new(&LM, E, nu, fixed, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, r.err, sizeof r.err);
+    bool ok = m && lpbf_set_scale(m, scale) &&
+              (!M->nhang || lpbf_set_hanging(m, M->nhang, M->hang_node, M->hang_nmaster, M->hang_master, M->hang_weight, M->hang_owner));
+    for (int k = 0; ok && k < R12_NZ; k++) { /* layer by layer, by element centroid; every layer strained, supports too */
+        int n = 0;
+        for (int e = 0; e < ne; e++) {
+            double zc = 0;
+            for (int a = 0; a < 8; a++) zc += M->xyz[3 * (size_t)M->conn[8 * e + a] + 2] / 8;
+            if ((int)floor(zc / h) == k) elems[n++] = e;
+        }
+        if (!n) continue;
+        lpbf_activate(m, elems, n);
+        ok = lpbf_strain(m, elems, n, eps, r.err, sizeof r.err);
+    }
+    int nleave = 0;
+    for (int e = 0; e < ne; e++) {
+        if (M->group[e] != 1) leave[nleave++] = e;
+        else
+            for (int a = 0; a < 8; a++) part_node[M->conn[8 * e + a]] = 1;
+    }
+    for (int i = 0; i < M->nhang; i++) /* a hanging node on a coarse part element's face moves with it: a node of the part */
+        if (M->group[M->hang_owner[i]] == 1) part_node[M->hang_node[i]] = 1;
+    if (ok) {
+        memcpy(r.u_before, lpbf_u(m), 3 * (size_t)nn * sizeof(double));
+        for (int q = 0; q < nleave; q++) r12_force(M, leave[q], lpbf_stress(m) + 48 * (size_t)leave[q], f);
+        for (int n = 0; n < nn; n++) r.f_rel = fmax(r.f_rel, sqrt(f[3 * n] * f[3 * n] + f[3 * n + 1] * f[3 * n + 1] + f[3 * n + 2] * f[3 * n + 2]));
+        /* V12a: the configurations among the constraints in force before removal */
+        for (int e = 0; e < ne; e++) act[e] = 1;
+        r12_in_force(M, act, used, pick0);
+        for (int e = 0; e < ne; e++) act[e] = M->group[e] == 1;
+        r12_in_force(M, act, used, pick1);
+        for (int n = 0; n < nn; n++) {
+            int i = pick0[n];
+            if (i < 0) continue;
+            bool owner_stays = M->group[M->hang_owner[i]] == 1;
+            if (owner_stays && !used[n]) r.cfg[0]++;
+            if (!owner_stays && used[n] && pick1[n] < 0) {
+                r.cfg[1]++;
+                bool lone = false;
+                for (int q = 0; q < M->hang_nmaster[i]; q++) lone |= !used[M->hang_master[4 * i + q]];
+                r.cfg[2] += lone;
+            }
+        }
+        /* V12d: what the leaving elements, and the constraints that end with them, exert on the part */
+        double *ft = calloc(3 * (size_t)nn, sizeof(double));
+        lpbf_element_forces(m, leave, nleave, ft);
+        for (int n = 0; n < nn; n++) {
+            if (!part_node[n]) continue;
+            for (int k = 0; k < 3; k++) r.tear_res[k] += ft[3 * n + k];
+            r.tear_max = fmax(r.tear_max, sqrt(ft[3 * n] * ft[3 * n] + ft[3 * n + 1] * ft[3 * n + 1] + ft[3 * n + 2] * ft[3 * n + 2]));
+        }
+        free(ft);
+        /* the part, free once the supports are gone, held 3-2-1 at three corners of its lowest plane */
+        int n1 = r12_node_at(M, 0, 0, 2 * h), n2 = r12_node_at(M, 12 * h, 0, 2 * h), n3 = r12_node_at(M, 0, 12 * h, 2 * h);
+        if (n1 < 0 || n2 < 0 || n3 < 0 || hanging[n1] || hanging[n2] || hanging[n3]) {
+            ok = false;
+            snprintf(r.err, sizeof r.err, "the hold points are missing or hanging");
+        } else {
+            memset(fixed, 0, 3 * (size_t)nn);
+            fixed[3 * n1] = fixed[3 * n1 + 1] = fixed[3 * n1 + 2] = 1;
+            fixed[3 * n2 + 1] = fixed[3 * n2 + 2] = 1;
+            fixed[3 * n3 + 2] = 1;
+            lpbf_set_fixed(m, fixed);
+            ok = lpbf_remove(m, leave, nleave, r.err, sizeof r.err);
+        }
+    }
+    if (ok) {
+        double rr[3];
+        r.holds = lpbf_plate_reaction(m, rr);
+        memcpy(r.u_after, lpbf_u(m), 3 * (size_t)nn * sizeof(double));
+        /* V12b: the accumulated stress of what stays, at its free nodes, through the constraints now in force */
+        memset(f, 0, 3 * (size_t)nn * sizeof(double));
+        for (int e = 0; e < ne; e++) act[e] = lpbf_active(m)[e];
+        r12_in_force(M, act, used, pick1);
+        for (int e = 0; e < ne; e++)
+            if (act[e]) r12_force(M, e, lpbf_stress(m) + 48 * (size_t)e, f);
+        r12_push(M, pick1, f);
+        for (int n = 0; n < nn; n++) {
+            if (!used[n] || pick1[n] >= 0) continue;
+            double s2 = 0;
+            for (int k = 0; k < 3; k++)
+                if (!fixed[3 * n + k]) s2 += f[3 * n + k] * f[3 * n + k];
+            r.imbalance = fmax(r.imbalance, sqrt(s2));
+        }
+    }
+    r.ok = ok;
+    lpbf_free(m);
+    free(fixed), free(act), free(used), free(part_node), free(hanging), free(pick0), free(pick1), free(elems), free(leave);
+    free(scale), free(f);
+    return r;
+}
+
+static void test_lpbf_adaptive_release(void) {
+    printf("== LPBF: the release on an adaptive mesh (V12, docs/contracts/lpbf-build.md section 14)\n");
+    const double h = 1e-3;
+    R12Mesh U;
+    memset(&U, 0, sizeof U);
+    int npt = (R12_NX + 1) * (R12_NY + 1) * (R12_NZ + 1), *at = malloc((size_t)npt * sizeof(int));
+    U.xyz = malloc(3 * (size_t)npt * sizeof(double)), U.conn = malloc(8 * (size_t)R12_NX * R12_NY * R12_NZ * sizeof(int));
+    U.group = malloc((size_t)R12_NX * R12_NY * R12_NZ);
+    unsigned char *kind = malloc((size_t)R12_NX * R12_NY * R12_NZ);
+    for (int p = 0; p < npt; p++) at[p] = -1;
+#define R12_PT(i, j, k) ((i) + (R12_NX + 1) * ((j) + (R12_NY + 1) * (k)))
+    const int off[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+    for (int k = 0; k < R12_NZ; k++)
+        for (int j = 0; j < R12_NY; j++)
+            for (int i = 0; i < R12_NX; i++) {
+                int c = r12_cell(i, j, k);
+                if (!c) continue;
+                for (int a = 0; a < 8; a++) {
+                    int p = R12_PT(i + off[a][0], j + off[a][1], k + off[a][2]);
+                    if (at[p] < 0) {
+                        at[p] = U.nn;
+                        U.xyz[3 * U.nn] = h * (i + off[a][0]), U.xyz[3 * U.nn + 1] = h * (j + off[a][1]), U.xyz[3 * U.nn + 2] = h * (k + off[a][2]);
+                        U.nn++;
+                    }
+                    U.conn[8 * U.ne + a] = at[p];
+                }
+                U.group[U.ne] = (unsigned char)c;
+                kind[U.ne] = c == 1 ? 0 : c == 2 ? 1 : 255; /* as coarsen_case: part, support, the cut band never merges */
+                U.ne++;
+            }
+    HexCoarsened H;
+    char err[256] = "";
+    const double hh[3] = {h, h, h};
+    bool meshed = hexmesh_coarsen_xy(U.xyz, U.nn, U.conn, U.ne, hh, kind, 1, 2, &H, err, sizeof err);
+    CHECK(meshed && H.nhang > 0, "V12: the adaptive coarsening of the stepped part has hanging nodes (%s)", err);
+    if (!meshed) {
+        free(at), free(U.xyz), free(U.conn), free(U.group), free(kind);
+        return;
+    }
+    R12Mesh A = {H.nnodes, H.nelems, H.xyz, H.conn, malloc((size_t)H.nelems), H.nhang, H.hang_node, H.hang_nmaster, H.hang_master,
+                 H.hang_owner, H.hang_weight};
+    for (int e = 0; e < A.ne; e++) A.group[e] = U.group[H.parent[e]];
+    R12Run ru = r12_run(&U), ra = r12_run(&A);
+    CHECK(ru.ok && ra.ok, "V12: both builds and releases run (%s%s)", ru.err, ra.err);
+    if (ru.ok && ra.ok) {
+        /* V12e: every node of the adaptive mesh is a grid point of the uniform one */
+        double umax_u = 0, umax_a = 0, dmax = 0, rel_u = 0, rel_a = 0, before = 0, bmax = 0;
+        unsigned char *pu = calloc((size_t)U.nn, 1), *pa = calloc((size_t)A.nn, 1);
+        for (int e = 0; e < U.ne; e++)
+            if (U.group[e] == 1)
+                for (int a = 0; a < 8; a++) pu[U.conn[8 * e + a]] = 1;
+        for (int e = 0; e < A.ne; e++)
+            if (A.group[e] == 1)
+                for (int a = 0; a < 8; a++) pa[A.conn[8 * e + a]] = 1;
+        for (int n = 0; n < U.nn; n++)
+            if (pu[n]) {
+                const double *v = ru.u_after + 3 * n, *w = ru.u_before + 3 * n;
+                umax_u = fmax(umax_u, sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                bmax = fmax(bmax, sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]));
+                rel_u = fmax(rel_u, sqrt((v[0] - w[0]) * (v[0] - w[0]) + (v[1] - w[1]) * (v[1] - w[1]) + (v[2] - w[2]) * (v[2] - w[2])));
+            }
+        bool mapped = true;
+        for (int n = 0; n < A.nn; n++) {
+            if (!pa[n]) continue;
+            const double *x = A.xyz + 3 * n;
+            int q = at[R12_PT((int)lround(x[0] / h), (int)lround(x[1] / h), (int)lround(x[2] / h))];
+            if (q < 0 || !pu[q]) {
+                mapped = false;
+                continue;
+            }
+            const double *v = ra.u_after + 3 * n, *w = ra.u_before + 3 * n, *vu = ru.u_after + 3 * q, *wu = ru.u_before + 3 * q;
+            umax_a = fmax(umax_a, sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+            rel_a = fmax(rel_a, sqrt((v[0] - w[0]) * (v[0] - w[0]) + (v[1] - w[1]) * (v[1] - w[1]) + (v[2] - w[2]) * (v[2] - w[2])));
+            dmax = fmax(dmax, sqrt((v[0] - vu[0]) * (v[0] - vu[0]) + (v[1] - vu[1]) * (v[1] - vu[1]) + (v[2] - vu[2]) * (v[2] - vu[2])));
+            before = fmax(before, sqrt((w[0] - wu[0]) * (w[0] - wu[0]) + (w[1] - wu[1]) * (w[1] - wu[1]) + (w[2] - wu[2]) * (w[2] - wu[2])));
+        }
+#undef R12_PT
+        double sum_u = 0; /* V12f: a digest of the uniform field, compared before and after the change */
+        for (int i = 0; i < 3 * U.nn; i++) sum_u += ru.u_after[i];
+        REPORT("V12 meshes: uniform %d elements, adaptive %d (%d hanging-node entries); in force before removal: %d owned by the part "
+               "on nodes only removed elements use, %d owned by removed elements on nodes the part keeps, %d of them with a master "
+               "only removed elements use", U.ne, A.ne, A.nhang, ra.cfg[0], ra.cfg[1], ra.cfg[2]);
+        REPORT("V12 uniform: F_rel %.17g N, out of balance after the release %.3e N, holds %.3e N, tear-off resultant (%.3e %.3e %.3e) N "
+               "of largest %.17g N; largest displacement before %.17g m, after %.17g m, released %.17g m; digest %.17g m",
+               ru.f_rel, ru.imbalance, ru.holds, ru.tear_res[0], ru.tear_res[1], ru.tear_res[2], ru.tear_max, bmax, umax_u, rel_u, sum_u);
+        REPORT("V12 adaptive: F_rel %.6g N, out of balance after the release %.3e N, holds %.3e N, tear-off resultant (%.3e %.3e %.3e) N "
+               "of largest %.6g N; largest displacement after %.6e m (uniform %.6e, %+.2f %%), released %.6e m (uniform %.6e); field "
+               "difference after the release %.2f %% of the uniform largest (before it %.2f %%)",
+               ra.f_rel, ra.imbalance, ra.holds, ra.tear_res[0], ra.tear_res[1], ra.tear_res[2], ra.tear_max, umax_a, umax_u,
+               100 * (umax_a / umax_u - 1), rel_a, rel_u, 100 * dmax / umax_u, 100 * before / umax_u);
+        double tres_u = sqrt(ru.tear_res[0] * ru.tear_res[0] + ru.tear_res[1] * ru.tear_res[1] + ru.tear_res[2] * ru.tear_res[2]);
+        double tres_a = sqrt(ra.tear_res[0] * ra.tear_res[0] + ra.tear_res[1] * ra.tear_res[1] + ra.tear_res[2] * ra.tear_res[2]);
+        CHECK(ra.cfg[0] >= 1 && ra.cfg[1] >= 1 && ra.cfg[2] >= 1,
+              "V12a: the case holds every configuration at issue (%d, %d, %d)", ra.cfg[0], ra.cfg[1], ra.cfg[2]);
+        CHECK(ru.imbalance <= 1e-9 * ru.f_rel && ra.imbalance <= 1e-9 * ra.f_rel,
+              "V12b: what stays after the release is in equilibrium (uniform %.1e, adaptive %.1e of F_rel)", ru.imbalance / ru.f_rel,
+              ra.imbalance / ra.f_rel);
+        CHECK(ru.holds <= 1e-9 * ru.f_rel && ra.holds <= 1e-9 * ra.f_rel,
+              "V12c: the holds of the freed part carry nothing (uniform %.1e, adaptive %.1e of F_rel)", ru.holds / ru.f_rel, ra.holds / ra.f_rel);
+        CHECK(ru.tear_max > 0 && ra.tear_max > 0 && tres_u <= 1e-9 * ru.tear_max && tres_a <= 1e-9 * ra.tear_max,
+              "V12d: the forces released onto the part balance (uniform %.1e, adaptive %.1e of the largest)", tres_u / ru.tear_max,
+              tres_a / ra.tear_max);
+        CHECK(mapped && umax_u > 0 && dmax <= 0.05 * umax_u && fabs(umax_a / umax_u - 1) <= 0.02,
+              "V12e: the adaptive mesh's part after the release agrees with the uniform mesh's (field %.2f %%, largest %+.2f %%)",
+              100 * dmax / umax_u, 100 * (umax_a / umax_u - 1));
+        free(pu), free(pa);
+    }
+    free(ru.u_before), free(ru.u_after), free(ra.u_before), free(ra.u_after);
+    free(A.group);
+    hexmesh_coarsened_free(&H);
+    free(at), free(U.xyz), free(U.conn), free(U.group), free(kind);
+}
+
+/* ---------------------------------------------------------------- the LPBF process checks (docs/contracts/lpbf-build.md section 16) */
+
+/* A voxel hex mesh of the unit cells cells[i] = (i, j, k) on an nx x ny x nz grid of pitch h, the plate at z = 0. */
+typedef struct VoxMesh {
+    int nn, ne;
+    double *xyz;
+    int *conn;
+} VoxMesh;
+
+static VoxMesh vox_mesh(int nx, int ny, int nz, double h, bool (*in)(int, int, int)) {
+    VoxMesh v = {0, 0, NULL, NULL};
+    int npt = (nx + 1) * (ny + 1) * (nz + 1), *at = malloc((size_t)npt * sizeof(int));
+    v.xyz = malloc(3 * (size_t)npt * sizeof(double)), v.conn = malloc(8 * (size_t)nx * ny * nz * sizeof(int));
+    for (int p = 0; p < npt; p++) at[p] = -1;
+    const int off[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+    for (int k = 0; k < nz; k++)
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++) {
+                if (!in(i, j, k)) continue;
+                for (int a = 0; a < 8; a++) {
+                    int ii = i + off[a][0], jj = j + off[a][1], kk = k + off[a][2], p = ii + (nx + 1) * (jj + (ny + 1) * kk);
+                    if (at[p] < 0) {
+                        at[p] = v.nn;
+                        v.xyz[3 * v.nn] = ii * h, v.xyz[3 * v.nn + 1] = jj * h, v.xyz[3 * v.nn + 2] = kk * h;
+                        v.nn++;
+                    }
+                    v.conn[8 * v.ne + a] = at[p];
+                }
+                v.ne++;
+            }
+    free(at);
+    return v;
+}
+
+/* ---- will the supports fail: a wall-stress index (docs/contracts/supports.md section 6, F1 to F3 and F5) ---- */
+
+static double sn_now(void);
+
+/* the slab of S5b: 12 x 4 x 2 mm standing 4 mm above the plate, voxels of 0.25 mm; g_s5b_walls selects the explicit walls
+ * of block supports 0.5 mm thick on a 2 mm pitch (walls at the cell centres, as support_occupied places them) or, when
+ * false, fills the space under the slab with the homogenised support */
+static bool g_s5b_walls;
+static const char *g_s5b_label = ""; /* the case named in MECHTEST_SUPPORT_FAILURE_OUT */
+static SupportSpec g_s5b_block;
+enum { S5B_NX = 48, S5B_NY = 16, S5B_NZ = 24, S5B_NSUP = 16 };
+static bool s5b_cell(int i, int j, int k) {
+    if (k >= S5B_NSUP || !g_s5b_walls) return true;
+    const double h = 0.25e-3;
+    return support_occupied(&g_s5b_block, (i + 0.5) * h, (j + 0.5) * h, (S5B_NSUP - k - 0.5) * h);
+}
+
+/* builds the slab layer by layer (each voxel layer one layer, the eigenstrain on every element of it, supports included, as
+ * lpbf_build_once applies it), the plate holding z = 0. sup: the homogenised matrix (36, Pa) for the support elements, NULL for
+ * explicit walls of solid. After every layer the largest |sigma_zz| / a_z over the support elements is taken (as the build's
+ * sfail_state takes it) into *peak_wall; at the end sec_t and sec_c receive the largest tensile and compressive section-mean
+ * wall stress over the 2 x 2 mm unit-cell columns and the voxel layers of the support (explicit: the walls' force over their
+ * area; homogenised: the section's mean sigma_zz over a_z) */
+static bool s5b_build(bool walls, const double *sup, double a_z, double E, double nu, const double eps[3], double *peak_wall,
+                      double *sec_t, double *sec_c, double *seconds, char *err, size_t errlen) {
+    const double h = 0.25e-3;
+    g_s5b_walls = walls;
+    VoxMesh v = vox_mesh(S5B_NX, S5B_NY, S5B_NZ, h, s5b_cell);
+    int ne = v.ne, nn = v.nn;
+    int *kz = malloc((size_t)ne * sizeof(int)), *ci = malloc((size_t)ne * sizeof(int)), *cj = malloc((size_t)ne * sizeof(int));
+    int *Dof = malloc((size_t)ne * sizeof(int)), *elems = malloc((size_t)ne * sizeof(int));
+    unsigned char *plate = calloc(3 * (size_t)nn, 1);
+    for (int e = 0; e < ne; e++) {
+        double x[3] = {0, 0, 0};
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) x[k] += v.xyz[3 * (size_t)v.conn[8 * e + a] + (size_t)k] / 8;
+        kz[e] = (int)floor(x[2] / h), ci[e] = (int)floor(x[0] / h), cj[e] = (int)floor(x[1] / h);
+        Dof[e] = sup && kz[e] < S5B_NSUP ? 0 : -1;
+    }
+    for (int n = 0; n < nn; n++)
+        if (fabs(v.xyz[3 * (size_t)n + 2]) < 1e-12) plate[3 * n] = plate[3 * n + 1] = plate[3 * n + 2] = 1;
+    LpbfMesh M = {nn, ne, v.xyz, v.conn};
+    double t0 = sn_now();
+    LpbfModel *m = lpbf_new(&M, E, nu, plate, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, errlen);
+    bool ok = m && (!sup || lpbf_set_elem_D(m, Dof, 1, sup));
+    *peak_wall = 0;
+    for (int k = 0; ok && k < S5B_NZ; k++) {
+        int n = 0;
+        for (int e = 0; e < ne; e++)
+            if (kz[e] == k) elems[n++] = e;
+        lpbf_activate(m, elems, n);
+        ok = lpbf_strain(m, elems, n, eps, err, errlen);
+        for (int e = 0; ok && e < ne; e++) {
+            if (kz[e] >= S5B_NSUP || kz[e] > k) continue;
+            double szz = 0;
+            for (int g = 0; g < 8; g++) szz += lpbf_stress(m)[48 * (size_t)e + 6 * (size_t)g + 2] / 8;
+            *peak_wall = fmax(*peak_wall, fabs(support_wall_stress(szz, sup ? a_z : 1.0)));
+        }
+    }
+    *seconds = sn_now() - t0;
+    *sec_t = 0, *sec_c = 0;
+    if (ok) {
+        enum { NCX = S5B_NX / 8, NCY = S5B_NY / 8 };
+        double F[NCX][NCY][S5B_NSUP], A[NCX][NCY][S5B_NSUP];
+        memset(F, 0, sizeof F), memset(A, 0, sizeof A);
+        for (int e = 0; e < ne; e++) {
+            if (kz[e] >= S5B_NSUP) continue;
+            double szz = 0;
+            for (int g = 0; g < 8; g++) szz += lpbf_stress(m)[48 * (size_t)e + 6 * (size_t)g + 2] / 8;
+            F[ci[e] / 8][cj[e] / 8][kz[e]] += szz * h * h, A[ci[e] / 8][cj[e] / 8][kz[e]] += h * h;
+        }
+        /* MECHTEST_SUPPORT_FAILURE_OUT=FILE: every section-mean wall stress appended as CSV, for a picture (not a check) */
+        const char *outp = getenv("MECHTEST_SUPPORT_FAILURE_OUT");
+        FILE *fo = outp && *outp ? fopen(outp, "a") : NULL;
+        if (fo && fseek(fo, 0, SEEK_END) == 0 && ftell(fo) == 0) fprintf(fo, "case,column_x,column_y,layer,z_mm,section_wall_stress_mpa\n");
+        for (int a = 0; a < NCX; a++)
+            for (int b = 0; b < NCY; b++)
+                for (int k = 0; k < S5B_NSUP; k++) {
+                    double w = sup ? F[a][b][k] / (4e-6 * a_z) : (A[a][b][k] > 0 ? F[a][b][k] / A[a][b][k] : 0);
+                    *sec_t = fmax(*sec_t, w), *sec_c = fmax(*sec_c, -w);
+                    if (fo) fprintf(fo, "%s,%d,%d,%d,%.4f,%.9g\n", g_s5b_label, a, b, k, (k + 0.5) * h * 1e3, w / 1e6);
+                }
+        if (fo) fclose(fo);
+    }
+    lpbf_free(m);
+    free(kz), free(ci), free(cj), free(Dof), free(elems), free(plate), free(v.xyz), free(v.conn);
+    return ok;
+}
+
+static void test_support_failure(void) {
+    printf("== supports: will they fail, a wall-stress index (docs/contracts/supports.md section 6, F1 to F3 and F5)\n");
+    char err[300] = "";
+    const double nu = 0.33;
+    SupportCellProps pr;
+    /* F1: the load-bearing area fraction on voxels that resolve the walls */
+    {
+        SupportSpec blk = {.type = SUPPORT_BLOCK, .wall_thickness = 0.5e-3, .spacing = 2e-3, .relative_density = 1};
+        SupportSpec tw = {.type = SUPPORT_THIN_WALL, .wall_thickness = 0.5e-3, .spacing = 2e-3, .direction = 0, .relative_density = 1};
+        SupportSpec teeth = tw;
+        teeth.tooth_height = 1e-3, teeth.tooth_pitch = 1e-3, teeth.contact_fraction = 0.5;
+        SupportSpec solid = {.type = SUPPORT_THIN_WALL, .wall_thickness = 0.999e-3, .spacing = 1e-3, .relative_density = 1};
+        SupportSpec hom = {.type = SUPPORT_HOMOGENEOUS, .fraction = 0.3, .relative_density = 1};
+        double want_b = 1 - (1 - 0.25) * (1 - 0.25);
+        double ab8 = NAN, ab16 = NAN, at = NAN, ath = NAN, as = NAN, ah = NAN;
+        bool ok = support_cell_solve(&blk, 0, 0, nu, 8, &pr, err, sizeof err) && ((ab8 = pr.area_z), 1) &&
+                  support_cell_solve(&blk, 0, 0, nu, 16, &pr, err, sizeof err) && ((ab16 = pr.area_z), 1) &&
+                  support_cell_solve(&tw, 0, 0, nu, 16, &pr, err, sizeof err) && ((at = pr.area_z), 1) &&
+                  support_cell_solve(&teeth, 0, 1e-3, nu, 16, &pr, err, sizeof err) && ((ath = pr.area_z), 1) &&
+                  support_cell_solve(&solid, 0, 0, nu, 8, &pr, err, sizeof err) && ((as = pr.area_z), 1) &&
+                  support_cell_solve(&hom, 0, 0, nu, 0, &pr, err, sizeof err) && ((ah = pr.area_z), 1);
+        REPORT("F1 a_z: block walls 0.5 on 2 mm %.12f (8 voxels) and %.12f (16) against 1 - (1 - t/s)^2 = %.12f; thin walls %.12f (t/s "
+               "0.25); their tooth band, contact 0.5, %.12f (0.125); all solid %.12f; homogeneous %.1f",
+               ab8, ab16, want_b, at, ath, as, ah);
+        CHECK(ok && fabs(ab8 - want_b) <= 1e-9 && fabs(ab16 - want_b) <= 1e-9 && fabs(at - 0.25) <= 1e-9 && fabs(ath - 0.125) <= 1e-9 &&
+                  fabs(as - 1) <= 1e-12 && ah == 0,
+              "F1: the load-bearing area fractions of the resolved cells (%s)", err);
+    }
+    /* F2: each type's cell under a macroscopic uniaxial sigma_zz: the narrowest section's mean wall stress is sigma_zz / a_z */
+    {
+        struct { const char *name; SupportSpec s; double d0, d1; } cells[] = {
+            {"block", {.type = SUPPORT_BLOCK, .wall_thickness = 0.5e-3, .spacing = 2e-3, .relative_density = 1}, 1e-3, 2e-3},
+            {"thin_wall", {.type = SUPPORT_THIN_WALL, .wall_thickness = 0.5e-3, .spacing = 2e-3, .relative_density = 1}, 1e-3, 2e-3},
+            {"cone slab", {.type = SUPPORT_CONE, .base_radius = 0.8e-3, .top_radius = 0.4e-3, .spacing = 2e-3, .height = 4e-3,
+                           .relative_density = 1}, 1e-3, 2e-3},
+            {"tree slab", {.type = SUPPORT_TREE, .trunk_radius = 0.6e-3, .branch_radius = 0.3e-3, .spacing = 1.5e-3, .trunk_spacing = 3e-3,
+                           .branch_height = 2e-3, .relative_density = 1}, 0.5e-3, 1.5e-3},
+            {"lattice", {.type = SUPPORT_LATTICE, .cell_size = 2e-3, .strut_diameter = 0.5e-3, .relative_density = 1}, 0, 0},
+            {"block tooth band", {.type = SUPPORT_BLOCK, .wall_thickness = 0.5e-3, .spacing = 2e-3, .tooth_height = 1e-3, .tooth_pitch = 1e-3,
+                                  .contact_fraction = 0.5, .relative_density = 1}, 0, 1e-3},
+        };
+        for (size_t q = 0; q < sizeof cells / sizeof cells[0]; q++) {
+            double mean = NAN, sec = NAN, az = NAN;
+            bool ok = support_cell_section_stress(&cells[q].s, cells[q].d0, cells[q].d1, nu, 0, &mean, &sec, &az, err, sizeof err);
+            double want = ok && az > 0 ? mean / az : NAN, rel = fabs(sec / want - 1);
+            REPORT("F2 %-16s macroscopic sigma_zz %.9f (unit), a_z %.6f: narrowest section's mean wall stress %.6f against sigma_zz / a_z "
+                   "%.6f (%+.2e)", cells[q].name, mean, az, sec, want, sec / want - 1);
+            CHECK(ok && az > 0 && rel <= 0.02, "F2: %s, the section's mean wall stress is sigma_zz / a_z within 2 %% (%s)", cells[q].name, err);
+        }
+    }
+    /* F3: the slab of S5b, explicit walls against the homogenised block, eigenstrain (-1e-3, -2e-3, -1e-2), E 70 GPa, nu 0.33 */
+    const double E = 70e9, eps[3] = {-1e-3, -2e-3, -1e-2};
+    g_s5b_block = (SupportSpec){.type = SUPPORT_BLOCK, .wall_thickness = 0.5e-3, .spacing = 2e-3, .relative_density = 1};
+    double D[36], Diso[6][6];
+    bool okc = support_cell_solve(&g_s5b_block, 0, 0.25e-3, nu, 0, &pr, err, sizeof err);
+    isotropic_D(E, nu, Diso);
+    for (int a = 0; a < 36; a++) D[a] = E * pr.C[a] + 1e-6 * Diso[a / 6][a % 6]; /* as support_properties builds it */
+    double a_z = pr.area_z;
+    double pe = 0, te = 0, ce = 0, se = 0, ph = 0, th = 0, chh = 0, sh = 0;
+    g_s5b_label = "explicit";
+    bool oke = okc && s5b_build(true, NULL, 1, E, nu, eps, &pe, &te, &ce, &se, err, sizeof err);
+    g_s5b_label = "homogenised";
+    bool okh = oke && s5b_build(false, D, a_z, E, nu, eps, &ph, &th, &chh, &sh, err, sizeof err);
+    double dt = te > 0 ? th / te - 1 : NAN, dc = ce > 0 ? chh / ce - 1 : NAN;
+    REPORT("F3 the slab of S5b at the end of the build, the largest section-mean wall stress: tension %.2f MPa homogenised against %.2f "
+           "explicit (%+.1f %%), compression %.2f against %.2f (%+.1f %%); element level, the largest |wall stress| during the build: "
+           "%.2f homogenised (a_z %.4f), %.2f in the explicit walls; %.1f s and %.1f s",
+           th / 1e6, te / 1e6, 100 * dt, chh / 1e6, ce / 1e6, 100 * dc, ph / 1e6, a_z, pe / 1e6, se, sh);
+    CHECK(oke && okh && fabs(dt) <= 0.15, "F3: the largest tensile section-mean wall stress, homogenised within 15 %% of the explicit walls (%s)", err);
+    CHECK(oke && okh && fabs(dc) <= 0.15, "F3: the largest compressive section-mean wall stress, homogenised within 15 %% of the explicit walls");
+    /* F5: plausibility, the slab of F3 homogenised in the library's IN718 with the library's calibrated tensor */
+    {
+        MaterialRecord rec;
+        const JsonValue *en = lpbf_strain_entry("in718_ammt_amb2022_bridge");
+        bool ok = material_lookup(NULL, "in718_lpbf", &rec, err, sizeof err) && en;
+        double Ei = ok ? mat_eval(&rec.prop[MATP_E], 293.15) : NAN, nui = ok ? mat_eval(&rec.prop[MATP_NU], 293.15) : NAN;
+        double Sz = ok ? mat_eval(&rec.prop[MATP_YIELD_ACROSS], 293.15) : NAN;
+        double ei[3] = {json_get_num(en, "exx", 0), json_get_num(en, "eyy", 0), json_get_num(en, "ezz", 0)};
+        SupportCellProps pi;
+        ok = ok && isfinite(Sz) && support_cell_solve(&g_s5b_block, 0, 0.25e-3, nui, 0, &pi, err, sizeof err);
+        double Di[36], Dii[6][6], pw = 0, st = 0, sc = 0, secs = 0;
+        isotropic_D(Ei, nui, Dii);
+        for (int a = 0; a < 36; a++) Di[a] = Ei * pi.C[a] + 1e-6 * Dii[a / 6][a % 6];
+        g_s5b_label = "in718_homogenised";
+        ok = ok && s5b_build(false, Di, pi.area_z, Ei, nui, ei, &pw, &st, &sc, &secs, err, sizeof err);
+        double idx = ok ? pw / Sz : NAN;
+        bool below = ok && idx < 1;
+        REPORT("F5 the slab of F3 homogenised in in718_lpbf (E %.4g GPa, nu %.3f, yield across the layers %.0f MPa) with "
+               "in718_ammt_amb2022_bridge (%.4g, %.4g, %.4g): the largest wall stress during the build %.1f MPa, index %.9g; %.1f s; "
+               "F5's first clause (an observation): %s",
+               Ei / 1e9, nui, Sz / 1e6, ei[0], ei[1], ei[2], pw / 1e6, idx, secs,
+               below ? "met, the index below 1"
+                     : "NOT MET, the index above 1: by F5's own clause every result labels the index " LPBF_SUPPORT_INDEX_LABEL);
+        /* F5's criterion has two branches (supports.md section 6): below 1, or else the label in every result, which F4 checks
+         * through the operation; its outcome, not met, is recorded in supports.md. What this line checks, since the review of
+         * 2026-11-07, is a regression guard and not a criterion: the index finite and within 1e-3 of the recorded 11.126 */
+        const double f5_recorded = 11.126;
+        CHECK(ok && isfinite(idx) && fabs(idx / f5_recorded - 1) <= 1e-3,
+              "F5, a regression guard: the index %.9g within 1e-3 relative of the recorded %.3f (%s)", idx, f5_recorded, err);
+    }
+}
+
+/* the bridge of tools/lpbfflow.py: legs x 0-3 and 9-12 mm, span x 0-12 mm at z 4-6 mm, 4 mm wide */
+static bool bridge_cell(int i, int j, int k) { return k >= 4 || i < 3 || i >= 9; }
+
+/* an LpbfCase around a mesh, filled with what the process checks read; the plate is every node at the lowest z, or
+ * the nodes `plate` marks */
+static LpbfCase *process_case(int nn, int ne, double *xyz, int *conn, double h, const unsigned char *plate) {
+    LpbfCase *lc = calloc(1, sizeof *lc);
+    ThermalCase *c = &lc->c;
+    c->nnodes = nn, c->nelems = ne, c->xyz = xyz, c->conn = conn;
+    c->h[0] = c->h[1] = c->h[2] = h;
+    c->fixed = calloc((size_t)nn, 1);
+    c->elem_group = calloc((size_t)ne, 1);
+    double zmin = INFINITY, xmax = -INFINITY;
+    for (int n = 0; n < nn; n++) zmin = fmin(zmin, xyz[3 * n + 2]), xmax = fmax(xmax, xyz[3 * n]);
+    for (int n = 0; n < nn; n++) c->fixed[n] = plate ? plate[n] : fabs(xyz[3 * n + 2] - zmin) < 1e-9;
+    lc->tip_x = xmax;
+    lc->s.E = 70e9, lc->s.nu = 0.33, lc->s.layer_thickness = h;
+    lpbf_process_defaults(&lc->s.process);
+    return lc;
+}
+
+static void process_case_free(LpbfCase *lc) {
+    lpbf_process_free(lc);
+    free(lc->c.fixed), free(lc->c.elem_group), free(lc);
+}
+
+/* builds the case layer by layer (layer = element centroid over h from the lowest z), calling the process hooks as
+ * lpbf_build_once does; fixed_dof holds the model (NULL: every dof of the case's plate nodes) */
+static LpbfModel *process_build(LpbfCase *lc, const unsigned char *fixed_dof, const double eps[3], const double *scale, char *err,
+                                size_t errlen) {
+    ThermalCase *c = &lc->c;
+    int ne = c->nelems, layers = 0;
+    double zmin = INFINITY;
+    for (int n = 0; n < c->nnodes; n++) zmin = fmin(zmin, c->xyz[3 * n + 2]);
+    int *layer_of = malloc((size_t)ne * sizeof(int)), *elems = malloc((size_t)ne * sizeof(int));
+    for (int e = 0; e < ne; e++) {
+        double zc = 0;
+        for (int a = 0; a < 8; a++) zc += c->xyz[3 * (size_t)c->conn[8 * e + a] + 2] / 8;
+        layer_of[e] = (int)floor((zc - zmin) / lc->s.layer_thickness);
+        if (layer_of[e] + 1 > layers) layers = layer_of[e] + 1;
+    }
+    unsigned char *fx = calloc(3 * (size_t)c->nnodes, 1);
+    for (int n = 0; n < c->nnodes; n++)
+        for (int k = 0; k < 3; k++) fx[3 * n + k] = fixed_dof ? fixed_dof[3 * n + k] : c->fixed[n];
+    LpbfMesh M = {c->nnodes, ne, c->xyz, c->conn};
+    LpbfModel *m = lpbf_new(&M, lc->s.E, lc->s.nu, fx, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, errlen);
+    bool ok = m && (!scale || lpbf_set_scale(m, scale)) && lpbf_process_begin(lc, layer_of, layers, true, err, errlen);
+    for (int k = 0; ok && k < layers; k++) {
+        int n = 0;
+        for (int e = 0; e < ne; e++)
+            if (layer_of[e] == k) elems[n++] = e;
+        lpbf_activate(m, elems, n);
+        ok = lpbf_strain(m, elems, n, eps, err, errlen) && lpbf_process_layer(lc, m, k, elems, n, err, errlen);
+    }
+    free(layer_of), free(elems), free(fx);
+    if (!ok) {
+        lpbf_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+/* the summary's process blocks, as lpbf_build_run reports them */
+static JsonValue *process_rows(const LpbfCase *lc, JsonValue **results) {
+    *results = json_object();
+    lpbf_process_json(lc, *results);
+    return json_get(json_get(*results, "layer_report"), "rows");
+}
+
+static void test_lpbf_service(void);
+static void test_lpbf_scan(void);
+
+static void test_lpbf_process(void) {
+    printf("== LPBF process checks: per-layer report, recoater, overheating, stress relief (V13-V17, lpbf-build.md section 16)\n");
+    char err[300] = "";
+    const double E = 70e9, nu = 0.33, h = 1e-3;
+    /* V13: the bridge, per layer. Its legs are two 3 x 4 mm prisms (24 mm^2 of cross-section) to z = 4 mm, the span
+     * 12 x 4 mm (48 mm^2) from 4 to 6 mm; the span's underside between the legs (6 x 4 mm) is the only overhang, in layer 5.
+     * The legs are straight prisms on the plate heated on their top only, so in layers 1 to 4 the conduction length is
+     * the height itself, uniform over the top (index 1); the span's hot spot lies midway between the legs */
+    {
+        VoxMesh v = vox_mesh(12, 4, 6, h, bridge_cell);
+        LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+        lc->s.process.overheating = true;
+        const double eps[3] = {-1e-3, -2e-3, -1e-2};
+        LpbfModel *m = process_build(lc, NULL, eps, NULL, err, sizeof err);
+        JsonValue *res = NULL, *rows = m ? process_rows(lc, &res) : NULL;
+        double worst_area = 0, worst_over = 0, worst_vol = 0, worst_z = 0, worst_cl = 0, worst_idx = 0, vol = 0;
+        for (int k = 0; m && k < 6; k++) {
+            JsonValue *w = json_at(rows, (size_t)k);
+            double area = k < 4 ? 24 : 48, over = k == 4 ? 24 : 0;
+            vol += area;
+            worst_area = fmax(worst_area, fabs(json_get_num(w, "cross_section_area_mm2", -1) - area) / area);
+            worst_over = fmax(worst_over, fabs(json_get_num(w, "overhang_area_mm2", -1) - over) + fabs(json_get_num(w, "overhang_on_support_mm2", -1)));
+            worst_vol = fmax(worst_vol, fabs(json_get_num(w, "part_volume_active_mm3", -1) - vol) / vol);
+            worst_z = fmax(worst_z, fabs(json_get_num(w, "z_bottom_mm", -1) - k) + fabs(json_get_num(w, "z_top_mm", -1) - (k + 1)));
+            if (k < 4) {
+                worst_cl = fmax(worst_cl, fabs(json_get_num(w, "conduction_length_mean_mm", -1) - (k + 1)) / (k + 1));
+                worst_cl = fmax(worst_cl, fabs(json_get_num(w, "conduction_length_max_mm", -1) - (k + 1)) / (k + 1));
+                worst_idx = fmax(worst_idx, fabs(json_get_num(w, "hot_spot_index", -1) - 1));
+            }
+        }
+        JsonValue *span = json_at(rows, 4), *hx = json_get(span, "hot_spot_xyz_mm");
+        double hot5 = json_get_num(span, "hot_spot_index", 0), hotx = hx ? json_at(hx, 0)->u.number : -1;
+        REPORT("V13 bridge, 6 layers: cross-sections within %.1e, overhang within %.1e mm^2, active volumes within %.1e, z ranges within "
+               "%.1e mm; legs' conduction length within %.1e of their height, index within %.1e of 1; span (layer 5) index %.4f, hottest "
+               "at x = %.2f mm (the legs end at 3 and 9 mm)",
+               worst_area, worst_over, worst_vol, worst_z, worst_cl, worst_idx, hot5, hotx);
+        CHECK(m && worst_area <= 1e-9 && worst_vol <= 1e-9 && worst_z <= 1e-9,
+              "V13a: per layer, the cross-section, the active volume and the z range are the bridge's own (%s)", err);
+        CHECK(m && worst_over <= 1e-9, "V13b: the overhang is the span's underside between the legs, 24 mm^2 in layer 5, and nothing else");
+        CHECK(m && worst_cl <= 1e-8 && worst_idx <= 1e-8,
+              "V13c: a straight leg heated on its top has the conduction length k T / q = its height, uniform (index 1)");
+        CHECK(m && hot5 > 1.0 && fabs(hotx - 6.0) <= 0.5 + 1e-9, "V13d: the span heats most midway between the legs (x = 6 mm)");
+        json_free(res);
+        lpbf_free(m);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+    /* V14: the recoater check on the beam of V5 (clamped at x = 0, six 1 mm layers strained -1e-3 in x). The top of each
+     * new layer is laid at its nominal height and rises at the free end by what that layer adds to the closed form of the
+     * summed layer moments, -(kappa(k) - kappa(k - 1)) L^2 / 2; a clearance halfway between the rises of layers 3 and 4
+     * flags exactly layers 2 and 3 (the rise shrinks as the beam stiffens), at the free end */
+    {
+        const double L = 0.04, W = 0.002, Hh = 0.006, e = -1e-3;
+        const int nx = 40, layers = 6;
+        BoxMesh b = box_hex(nx, 1, layers, L, W, Hh, 2680);
+        unsigned char *clamp = calloc((size_t)b.nn, 1);
+        for (int k = 0; k <= layers; k++)
+            for (int j = 0; j <= 1; j++) clamp[bnode(&b, 0, j, k)] = 1;
+        LpbfCase *lc = process_case(b.nn, b.ne, b.xyz, b.conn, 0.001, clamp);
+        double want[6];
+        /* amended 2026-10-29 after the first run (section 16.4): the new top is laid at its nominal height, so its rise is
+         * the increment the layer adds, not the beam's total deflection */
+        for (int k = 0; k < layers; k++)
+            want[k] = -(lpbf_layer_curvature(e, 0.001, k + 1) - lpbf_layer_curvature(e, 0.001, k)) * L * L / 2;
+        lc->s.process.recoater_clearance = 0.5 * (want[2] + want[3]);
+        const double eps[3] = {e, 0, 0};
+        LpbfModel *m = process_build(lc, NULL, eps, NULL, err, sizeof err);
+        JsonValue *res = NULL, *rows = m ? process_rows(lc, &res) : NULL;
+        double worst = 0;
+        char line[400] = "";
+        for (int k = 1; m && k < layers; k++) {
+            double got = json_get_num(json_at(rows, (size_t)k), "top_uplift_mm", 0) / 1e3;
+            worst = fmax(worst, fabs(got - want[k]) / want[k]);
+            snprintf(line + strlen(line), sizeof line - strlen(line), " %d: %.4e/%.4e", k + 1, got, want[k]);
+        }
+        REPORT("V14 per layer, uplift against the closed form (m):%s", line);
+        JsonValue *rc = json_get(res, "recoater"), *fl = json_get(rc, "flagged");
+        int nfl = (int)json_get_int(rc, "flagged_layers_count", -1);
+        int l0 = (int)json_get_int(json_at(fl, 0), "layer", -1), l1 = (int)json_get_int(json_at(fl, 1), "layer", -1);
+        JsonValue *pt = json_get(json_at(json_get(json_at(fl, 0), "highest_points"), 0), "xy_mm");
+        double px = pt ? json_at(pt, 0)->u.number : -1;
+        REPORT("V14 recoater on the V5 beam: top uplift of layers 2-6 within %.2f %% of the closed form (%.4e .. %.4e m); clearance "
+               "%.4e m flags %d layers (%d, %d), the highest point at x = %.2f mm",
+               100 * worst, want[1], want[5], lc->s.process.recoater_clearance, nfl, l0, l1, px);
+        CHECK(m && worst < 0.03, "V14a: the new top surface rises by the summed layer moments, within the 3 percent of V5 (%s)", err);
+        CHECK(m && nfl == 2 && l0 == 2 && l1 == 3 && fabs(px - 40.0) < 1e-6,
+              "V14b: exactly the layers whose rise exceeds the clearance are flagged, at the free end");
+        json_free(res);
+        lpbf_free(m);
+        process_case_free(lc);
+        free(clamp), free(b.xyz), free(b.rho), free(b.conn);
+    }
+    /* V15: the conduction length of a bar on the plate heated on its top is its length L (dT = q L / k), and doubles
+     * with a bar twice as tall; a 2 x 3 mm section shows that the cross-section does not enter */
+    {
+        double got[2] = {0, 0}, spread[2] = {0, 0};
+        bool ok = true;
+        for (int run = 0; run < 2 && ok; run++) {
+            int nz = run ? 12 : 6;
+            BoxMesh b = box_hex(2, 3, nz, 0.002, 0.003, nz * 1e-3, 2680);
+            unsigned char *plate = calloc((size_t)b.nn, 1), *act = malloc((size_t)b.ne);
+            for (int j = 0; j <= 3; j++)
+                for (int i = 0; i <= 2; i++) plate[bnode(&b, i, j, 0)] = 1;
+            memset(act, 1, (size_t)b.ne);
+            int hel[6];
+            unsigned char hf[6];
+            for (int q = 0; q < 6; q++) hel[q] = (nz - 1) * 6 + q, hf[q] = (unsigned char)lpbf_hex_face(b.xyz, b.conn, hel[q], +1);
+            double fT[6];
+            LpbfHeat *H = lpbf_heat_new(b.nn, b.ne, b.xyz, b.conn, NULL, plate, err, sizeof err);
+            ok = H && lpbf_heat_solve(H, act, 6, hel, hf, fT, NULL, err, sizeof err);
+            double lo = INFINITY, hi = -INFINITY;
+            for (int q = 0; ok && q < 6; q++) lo = fmin(lo, fT[q]), hi = fmax(hi, fT[q]);
+            got[run] = ok ? hi : 0, spread[run] = ok ? hi - lo : 1;
+            lpbf_heat_free(H);
+            free(plate), free(act), free(b.xyz), free(b.rho), free(b.conn);
+        }
+        REPORT("V15 bar heated on its top: conduction length %.12f mm for L = 6 mm, %.12f mm for 12 mm (ratio %.12f); spread over the "
+               "top %.1e, %.1e mm",
+               1e3 * got[0], 1e3 * got[1], got[1] / got[0], 1e3 * spread[0], 1e3 * spread[1]);
+        CHECK(ok && fabs(got[0] - 0.006) <= 1e-8 * 0.006 && fabs(got[1] - 0.012) <= 1e-8 * 0.012 && spread[0] <= 1e-12 && spread[1] <= 1e-12,
+              "V15: k dT / q = L for a bar heated on its top, and 2 L for the bar twice as tall (%s)", err);
+    }
+    /* V16: stress relief on a uniform state. (a) A bar held in x at both ends and strained -2e-3 carries sigma_xx = E 2e-3
+     * = 140 MPa, uniaxial; capped at 50 MPa it must end uniaxial at exactly 50 MPa, its equivalent plastic strain
+     * (140 - 50) / E, and its width strained by -nu Y / E - (sigma0 - Y) / (2 E) (plastic flow keeps the volume).
+     * (b) A cap above the stress changes nothing. (c) A cube held at every node keeps its hydrostatic stress and has
+     * its deviator scaled to the cap. (d) The modulus at temperature: E(T) = E / 2 doubles the cap */
+    {
+        const int nx = 6;
+        const double Lb = 0.006, Wb = 0.001, Hb = 0.001, d = 2e-3, s0 = E * d;
+        double sxx[3] = {0, 0, 0}, other[3] = {0, 0, 0}, width[3] = {0, 0, 0}, alpha[3] = {0, 0, 0}, vmafter[3] = {0, 0, 0};
+        double caps[3] = {50e6, 200e6, lpbf_relief_cap(50e6, E, E / 2)};
+        int iters[3] = {0, 0, 0};
+        bool ok = true, same_b = false;
+        for (int run = 0; run < 3 && ok; run++) {
+            BoxMesh b = box_hex(nx, 1, 1, Lb, Wb, Hb, 2680);
+            LpbfMesh M = {b.nn, b.ne, b.xyz, b.conn};
+            unsigned char *ends = calloc(3 * (size_t)b.nn, 1);
+            for (int j = 0; j <= 1; j++)
+                for (int k = 0; k <= 1; k++) ends[3 * bnode(&b, 0, j, k)] = ends[3 * bnode(&b, nx, j, k)] = 1;
+            for (int i = 0; i <= nx; i += nx) {
+                ends[3 * bnode(&b, i, 0, 0) + 1] = ends[3 * bnode(&b, i, 0, 0) + 2] = 1;
+                ends[3 * bnode(&b, i, 1, 0) + 2] = 1;
+                ends[3 * bnode(&b, i, 0, 1) + 1] = 1;
+            }
+            LpbfModel *m = lpbf_new(&M, E, nu, ends, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+            int *all = malloc((size_t)b.ne * sizeof(int));
+            for (int q = 0; q < b.ne; q++) all[q] = q;
+            ok = m != NULL;
+            if (ok) lpbf_activate(m, all, b.ne);
+            if (ok) ok = lpbf_strain(m, all, b.ne, (const double[3]){-d, 0, 0}, err, sizeof err);
+            double *s_before = malloc(48 * (size_t)b.ne * sizeof(double));
+            if (ok) memcpy(s_before, lpbf_stress(m), 48 * (size_t)b.ne * sizeof(double));
+            LpbfReliefStats st;
+            if (ok) ok = lpbf_stress_relief(m, &M, caps[run], 0, 0, 0, 0, 500, 1e-12, NULL, &st, err, sizeof err);
+            if (ok) {
+                const double *s = lpbf_stress(m);
+                double lo = INFINITY, hi = -INFINITY;
+                for (int q = 0; q < 8 * b.ne; q++) {
+                    lo = fmin(lo, s[6 * q]), hi = fmax(hi, s[6 * q]);
+                    for (int k = 1; k < 6; k++) other[run] = fmax(other[run], fabs(s[6 * q + k]));
+                }
+                sxx[run] = fabs(hi - lo) > 1e-6 * hi ? NAN : hi;
+                width[run] = lpbf_u(m)[3 * bnode(&b, nx / 2, 1, 0) + 1] - lpbf_u(m)[3 * bnode(&b, nx / 2, 0, 0) + 1];
+                alpha[run] = st.peak_relaxation_strain, vmafter[run] = st.peak_vm_after, iters[run] = st.newton_iterations;
+                if (run == 1) {
+                    same_b = true;
+                    for (int q = 0; q < 48 * b.ne; q++) same_b &= fabs(s[q] - s_before[q]) <= 1e-12 * s0;
+                }
+            }
+            free(s_before), free(all), free(ends);
+            lpbf_free(m);
+            free(b.xyz), free(b.rho), free(b.conn);
+        }
+        double wa = (-nu * caps[0] / E - (s0 - caps[0]) / (2 * E)) * Wb, wd = (-nu * caps[2] / E - (s0 - caps[2]) / (2 * E)) * Wb;
+        REPORT("V16 bar at %.0f MPa capped at %.0f MPa: sigma_xx %.9e Pa (others below %.1e Pa), width change %.9e m against %.9e m, "
+               "plastic strain %.9e against %.9e, peak von Mises after %.6e Pa, %d Newton iterations; cap %.0f MPa leaves it unchanged "
+               "(%s); E(T) = E/2 gives the cap %.0f MPa and sigma_xx %.9e Pa",
+               s0 / 1e6, caps[0] / 1e6, sxx[0], other[0], width[0], wa, alpha[0], (s0 - caps[0]) / E, vmafter[0], iters[0], caps[1] / 1e6,
+               same_b ? "bit for bit within 1e-12" : "CHANGED", caps[2] / 1e6, sxx[2]);
+        CHECK(ok && fabs(sxx[0] - caps[0]) <= 1e-9 * caps[0] && other[0] <= 1e-9 * caps[0] && fabs(vmafter[0] - caps[0]) <= 1e-9 * caps[0],
+              "V16a: the relieved bar is uniaxial at exactly the cap (%s)", err);
+        CHECK(ok && fabs(width[0] - wa) <= 1e-8 * fabs(wa) && fabs(alpha[0] - (s0 - caps[0]) / E) <= 1e-8 * (s0 - caps[0]) / E,
+              "V16a: its width and its plastic strain follow the closed form of volume-preserving flow");
+        CHECK(ok && same_b && alpha[1] == 0, "V16b: a cap above every stress changes nothing");
+        CHECK(ok && fabs(caps[2] - 100e6) <= 1e-6 && fabs(sxx[2] - 100e6) <= 1e-9 * 100e6 && fabs(width[2] - wd) <= 1e-8 * fabs(wd),
+              "V16d: E(T) = E / 2 caps at twice the yield at temperature");
+        /* (c) the held cube */
+        BoxMesh b = box_hex(1, 1, 1, 0.001, 0.001, 0.001, 2680);
+        LpbfMesh M = {b.nn, b.ne, b.xyz, b.conn};
+        unsigned char *all = malloc(3 * (size_t)b.nn);
+        memset(all, 1, 3 * (size_t)b.nn);
+        LpbfModel *m = lpbf_new(&M, E, nu, all, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+        int one = 0;
+        bool okc = m != NULL;
+        if (okc) lpbf_activate(m, &one, 1);
+        if (okc) okc = lpbf_strain(m, &one, 1, (const double[3]){-2e-3, 0, 0}, err, sizeof err);
+        double sig0[6], want[6], worst = 0;
+        if (okc) memcpy(sig0, lpbf_stress(m), sizeof sig0);
+        double p = (sig0[0] + sig0[1] + sig0[2]) / 3, q = von_mises(sig0), Y = 0.4 * q;
+        for (int k = 0; k < 6; k++) want[k] = (k < 3 ? p : 0) + (Y / q) * (sig0[k] - (k < 3 ? p : 0));
+        LpbfReliefStats st;
+        if (okc) okc = lpbf_stress_relief(m, &M, Y, 0, 0, 0, 0, 50, 1e-12, NULL, &st, err, sizeof err);
+        for (int g = 0; okc && g < 8; g++)
+            for (int k = 0; k < 6; k++) worst = fmax(worst, fabs(lpbf_stress(m)[6 * g + k] - want[k]) / q);
+        REPORT("V16c held cube, (%.4e, %.4e, %.4e) Pa, von Mises %.4e Pa capped at %.4e Pa: worst component error %.1e of the von Mises",
+               sig0[0], sig0[1], sig0[2], q, Y, worst);
+        CHECK(okc && worst <= 1e-12, "V16c: a held body keeps its hydrostatic stress and has its deviator scaled to the cap");
+        lpbf_free(m);
+        free(all), free(b.xyz), free(b.rho), free(b.conn);
+    }
+    /* V17 (amended 2026-10-29 after its first run, lpbf-build.md section 16.4): a strip bonded to the plate whose upper
+     * half was strained -1e-3 and lower half +1e-3 in x, so that away from its ends it carries sigma_xx = +-E 1e-3 = +-70 MPa,
+     * uniaxial and of one magnitude. It stands on a 1 mm attachment layer that the cut removes beyond x = 5 mm; freed, the
+     * strip curls up by the bimetal curvature 3 (2 eps) / (2 H). A cap Y below 70 MPa scales that stress by Y / 70 MPa
+     * wherever it is uniform, so the springback must scale by the same ratio. (a) as built the strip springs up by the
+     * closed form kappa (L - 5 mm)^2 / 2 within 15 % (the root's rotation and the shear-lag zones of about one depth at each
+     * end are not in it); (b) a cap above every stress changes the springback by less than 1e-9 of it; (c) a cap at half the
+     * stress gives the ratio 0.5 within 0.05, and (d) a cap at a tenth gives 0.1 within 0.05 */
+    {
+        const int nx = 60, nz = 5, ic = 5;
+        const double L = 0.06, W = 0.002, Hb = 0.005, Hp = 0.004, e0 = 1e-3, s0 = E * e0;
+        const double kappa = 3 * (2 * e0) / (2 * Hp), want = kappa * (L - ic * 1e-3) * (L - ic * 1e-3) / 2;
+        double sb[4] = {0, 0, 0, 0}, caps[4] = {0, 0, 0.5 * s0, 0.1 * s0};
+        int iters[4] = {0, 0, 0, 0};
+        bool ok = true;
+        for (int run = 0; run < 4 && ok; run++) {
+            BoxMesh b = box_hex(nx, 1, nz, L, W, Hb, 2680);
+            LpbfMesh M = {b.nn, b.ne, b.xyz, b.conn};
+            unsigned char *plate = calloc(3 * (size_t)b.nn, 1);
+            for (int j = 0; j <= 1; j++)
+                for (int i = 0; i <= nx; i++)
+                    for (int k = 0; k < 3; k++) plate[3 * bnode(&b, i, j, 0) + k] = 1;
+            int *low = malloc((size_t)b.ne * sizeof(int)), *high = malloc((size_t)b.ne * sizeof(int)), *kerf = malloc((size_t)b.ne * sizeof(int));
+            int nl = 0, nh = 0, nk = 0;
+            for (int e2 = 0; e2 < b.ne; e2++) {
+                int i = e2 % nx, k = e2 / nx;
+                if (k >= 1 && k <= 2) low[nl++] = e2;
+                if (k >= 3) high[nh++] = e2;
+                if (k == 0 && i >= ic) kerf[nk++] = e2;
+            }
+            LpbfModel *m = lpbf_new(&M, E, nu, plate, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+            ok = m != NULL;
+            int *all = malloc((size_t)b.ne * sizeof(int));
+            for (int q = 0; q < b.ne; q++) all[q] = q;
+            if (ok) lpbf_activate(m, all, b.ne);
+            if (ok) ok = lpbf_strain(m, low, nl, (const double[3]){e0, 0, 0}, err, sizeof err);
+            if (ok) ok = lpbf_strain(m, high, nh, (const double[3]){-e0, 0, 0}, err, sizeof err);
+            if (ok && run == 0) { /* the largest Gauss-point stress as built: a cap above it must change nothing */
+                double peak = 0;
+                for (int q = 0; q < 8 * b.ne; q++) peak = fmax(peak, von_mises(lpbf_stress(m) + 6 * q));
+                caps[1] = 1.01 * peak;
+            }
+            LpbfReliefStats st;
+            if (ok && run > 0) ok = lpbf_stress_relief(m, &M, caps[run], 0, 0, 0, 0, 2000, 1e-10, NULL, &st, err, sizeof err);
+            if (ok && run > 0) iters[run] = st.newton_iterations;
+            double tip0 = -INFINITY, tip1 = -INFINITY;
+            for (int k = 1; ok && k <= nz; k++)
+                for (int j = 0; j <= 1; j++) tip0 = fmax(tip0, lpbf_u(m)[3 * bnode(&b, nx, j, k) + 2]);
+            if (ok) ok = lpbf_remove(m, kerf, nk, err, sizeof err);
+            for (int k = 1; ok && k <= nz; k++)
+                for (int j = 0; j <= 1; j++) tip1 = fmax(tip1, lpbf_u(m)[3 * bnode(&b, nx, j, k) + 2]);
+            sb[run] = tip1 - tip0;
+            lpbf_free(m);
+            free(plate), free(low), free(high), free(kerf), free(all), free(b.xyz), free(b.rho), free(b.conn);
+        }
+        REPORT("V17 strip at +-%.0f MPa bonded to the plate, cut beyond x = 5 mm: springback %.6e m against the bimetal closed form %.6e m "
+               "(%+.2f %%); cap %.0f MPa %.6e m (%.1e); cap %.0f MPa ratio %.4f (%d iterations); cap %.0f MPa ratio %.4f (%d iterations)",
+               s0 / 1e6, sb[0], want, 100 * (sb[0] / want - 1), caps[1] / 1e6, sb[1], fabs(sb[1] / sb[0] - 1), caps[2] / 1e6, sb[2] / sb[0],
+               iters[2], caps[3] / 1e6, sb[3] / sb[0], iters[3]);
+        CHECK(ok && sb[0] > 0 && fabs(sb[0] / want - 1) <= 0.15,
+              "V17a: the freed strip springs up by the bimetal curvature over its free length, within 15 percent (%s)", err);
+        CHECK(ok && fabs(sb[1] / sb[0] - 1) <= 1e-9, "V17b: a cap above every stress leaves the springback as it was");
+        CHECK(ok && fabs(sb[2] / sb[0] - 0.5) <= 0.05, "V17c: a cap at half the stress halves the springback (within 0.05)");
+        CHECK(ok && fabs(sb[3] / sb[0] - 0.1) <= 0.05, "V17d: a cap at a tenth of the stress leaves a tenth of the springback (within 0.05)");
+    }
+    test_lpbf_service(); /* section 19 */
+    test_lpbf_scan();    /* section 21 */
+}
+
+/* ---------------------------------------------------------------- the service stage (docs/contracts/lpbf-build.md section 19) */
+
+static bool all_cells(int i, int j, int k) {
+    (void)i, (void)j, (void)k;
+    return true;
+}
+
+/* the conditions of a block x in [0, L] for the service stage, as static_model_build would leave them in c->mech: every
+ * node of the face x = 0 held in x, y and z; the consistent nodal forces of a uniform traction of resultant (0, 0, Fz) on
+ * the face x = L (area A); gravity g with density rho */
+static void service_conditions(LpbfCase *lc, double L, double A, double Fz, double gz, double rho) {
+    ThermalCase *c = &lc->c;
+    StaticModel *m = &c->mech;
+    memset(m, 0, sizeof *m);
+    m->nnodes = c->nnodes, m->nelems = c->nelems;
+    m->fixed = calloc(3 * (size_t)c->nnodes, 1);
+    m->fixed_value = calloc(3 * (size_t)c->nnodes, sizeof(double));
+    m->nodal_force = calloc(3 * (size_t)c->nnodes, sizeof(double));
+    m->nmat = 1, m->mat[0] = (SolidMaterial){lc->s.E, lc->s.nu, rho};
+    m->gravity[2] = gz;
+    for (int n = 0; n < c->nnodes; n++)
+        if (fabs(c->xyz[3 * n]) < 1e-12) m->fixed[3 * n] = m->fixed[3 * n + 1] = m->fixed[3 * n + 2] = 1;
+    for (int e = 0; Fz != 0 && e < c->nelems; e++) {
+        double X[8][3], xmax = -INFINITY;
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) X[a][k] = c->xyz[3 * (size_t)c->conn[8 * e + a] + (size_t)k], xmax = k == 0 ? fmax(xmax, X[a][0]) : xmax;
+        if (fabs(xmax - L) > 1e-12) continue;
+        double t[3] = {0, 0, Fz / A}, fe[24], area, nrm[3];
+        hex8_face_load((const double (*)[3])X, 3, t, fe, &area, nrm);
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) m->nodal_force[3 * (size_t)c->conn[8 * e + a] + (size_t)k] += fe[3 * a + k];
+    }
+}
+
+static void service_conditions_free(LpbfCase *lc) {
+    free(lc->c.mech.fixed), free(lc->c.mech.fixed_value), free(lc->c.mech.nodal_force);
+    memset(&lc->c.mech, 0, sizeof lc->c.mech);
+}
+
+/* the block of V19a and V19b built on the plate with eps, then the service stage; du and ds receive the largest difference
+ * of the service-only displacement and Gauss-point stress from solid_solve's, over its largest */
+static bool service_block(const double eps[3], double Fz, double gz, double *du, double *ds, LpbfService *out, char *err, size_t errlen) {
+    const double h = 1e-3;
+    VoxMesh v = vox_mesh(10, 3, 4, h, all_cells);
+    LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+    lc->s.formulation = HEX8_INCOMPATIBLE, lc->s.solver = SOLID_SOLVER_DIRECT, lc->s.pcg_tol = 1e-12;
+    lc->material_yield = NAN;
+    service_conditions(lc, 10 * h, 3 * h * 4 * h, Fz, gz, 2680);
+    char code[64] = "";
+    LpbfModel *m = process_build(lc, NULL, eps, NULL, err, errlen);
+    bool ok = m && lpbf_service_release(lc, m, code, sizeof code, err, errlen);
+    size_t nn = (size_t)v.nn, ne = (size_t)v.ne;
+    double *u0 = malloc(3 * nn * sizeof(double)), *s0 = malloc(48 * ne * sizeof(double));
+    if (ok) memcpy(u0, lpbf_u(m), 3 * nn * sizeof(double)), memcpy(s0, lpbf_stress(m), 48 * ne * sizeof(double));
+    ok = ok && lpbf_service_load(lc, m, false, NULL, 0, code, sizeof code, err, errlen);
+    SolidResult res;
+    memset(&res, 0, sizeof res);
+    SolidMaterial mat = {lc->s.E, lc->s.nu, 2680};
+    HexModel hm = {v.nn, v.ne, v.xyz, v.conn, NULL, 1, &mat, HEX8_INCOMPATIBLE, NULL};
+    SolidLoads L = {lc->c.mech.fixed, NULL, lc->c.mech.nodal_force, NULL, {0, 0, gz}};
+    SolidOptions opt = {SOLID_SOLVER_DIRECT, 1e-12, 20000, 0, NULL, NULL, NULL};
+    ok = ok && solid_solve(&hm, &L, &opt, &res, err, errlen);
+    double umax = 0, dumax = 0, smax = 0, dsmax = 0;
+    for (size_t n = 0; ok && n < nn; n++) {
+        double d2 = 0, u2 = 0;
+        for (int k = 0; k < 3; k++) {
+            double s = lpbf_u(m)[3 * n + (size_t)k] - u0[3 * n + (size_t)k], r = res.u[3 * n + (size_t)k];
+            d2 += (s - r) * (s - r), u2 += r * r;
+        }
+        dumax = fmax(dumax, sqrt(d2)), umax = fmax(umax, sqrt(u2));
+    }
+    for (size_t q = 0; ok && q < 48 * ne; q++) {
+        double s = lpbf_stress(m)[q] - s0[q];
+        dsmax = fmax(dsmax, fabs(s - res.gp_stress[q])), smax = fmax(smax, fabs(res.gp_stress[q]));
+    }
+    *du = umax > 0 ? dumax / umax : NAN, *ds = smax > 0 ? dsmax / smax : NAN;
+    if (ok) *out = lc->service;
+    if (!ok && code[0] && !err[0]) snprintf(err, errlen, "%s", code);
+    solid_result_free(&res);
+    lpbf_free(m);
+    free(u0), free(s0);
+    service_conditions_free(lc);
+    process_case_free(lc);
+    free(v.xyz), free(v.conn);
+    return ok;
+}
+
+static void test_lpbf_service(void) {
+    printf("== LPBF service stage: the as-built part under its service loads (V19a-V19c, V19e, lpbf-build.md section 19)\n");
+    char err[512] = "";
+    const double E = 70e9, nu = 0.33;
+    /* V19a: zero inherent strain, the service stage against solid_solve on the same mesh and conditions: (i) a 100 N
+     * load on the face x = 10 mm, gravity off; (ii) gravity alone; (iii) both */
+    {
+        const double zero[3] = {0, 0, 0};
+        const double Fz[3] = {-100, 0, -100}, gz[3] = {0, -9.81, -9.81};
+        const char *name[3] = {"(i) end load, gravity off", "(ii) gravity alone", "(iii) end load and gravity"};
+        for (int run = 0; run < 3; run++) {
+            double du = NAN, ds = NAN;
+            LpbfService sv;
+            memset(&sv, 0, sizeof sv);
+            err[0] = 0;
+            bool ok = service_block(zero, Fz[run], gz[run], &du, &ds, &sv, err, sizeof err);
+            REPORT("V19a %s: displacement %.2e and Gauss-point stress %.2e of solid_solve's largest; peak von Mises %.6e Pa (nominal %.6e Pa, "
+                   "difference %.2e), applied (%.4g, %.4g, %.4g) N, reactions (%.4g, %.4g, %.4g) N, weight %.4e N, %d solves",
+                   name[run], du, ds, sv.peak_total, sv.nominal_peak, sv.nominal_diff, sv.applied[0], sv.applied[1], sv.applied[2], sv.reaction[0],
+                   sv.reaction[1], sv.reaction[2], sv.weight[2], sv.solves);
+            CHECK(ok && du <= 1e-8 && ds <= 1e-8, "V19a %s: the service stage equals solid_solve within 1e-8 (%s)", name[run], err);
+        }
+    }
+    /* V19b: elastic superposition on the block built with an inherent strain: total minus residual is solid_solve's field */
+    {
+        const double eps[3] = {-1e-3, -1e-3, -2e-3};
+        double du = NAN, ds = NAN;
+        LpbfService sv;
+        memset(&sv, 0, sizeof sv);
+        err[0] = 0;
+        bool ok = service_block(eps, -100, -9.81, &du, &ds, &sv, err, sizeof err);
+        REPORT("V19b built with (%.0e, %.0e, %.0e), released from the plate (largest released force %.4e N, resultant (%.2e, %.2e, %.2e) N, hold "
+               "after %.2e N): total minus residual against solid_solve, displacement %.2e and stress %.2e of its largest; the stage's nominal "
+               "difference %.2e; peak von Mises %.6e Pa total, %.6e Pa load and %.6e Pa residual at its Gauss point",
+               eps[0], eps[1], eps[2], sv.release_max, sv.release_resultant[0], sv.release_resultant[1], sv.release_resultant[2],
+               sv.hold_after_release, du, ds, sv.nominal_diff, sv.peak_total, sv.peak_service_at, sv.peak_residual_at);
+        CHECK(ok && sv.released && du <= 1e-8 && ds <= 1e-8 && sv.nominal_diff <= 1e-8,
+              "V19b: elastic superposition, total minus residual equals the static solve within 1e-8 (%s)", err);
+    }
+    /* V19c: the bar of V16 carrying a uniform sigma_r = 40 MPa below its 100 MPa yield, its end x = L freed by lpbf_set_fixed (the
+     * anchor force stays as a dead load) and pulled by F: sigma_xx = sigma_r + F / A, yield at F_y = (sigma_y - sigma_r) A */
+    {
+        const int nx = 6;
+        const double Lb = 0.006, A = 1e-6, sr = 40e6, Y = 100e6, H = 5e9, d = sr / E, Fy = (Y - sr) * A;
+        const double fac[3] = {1 - 1e-6, 1 + 1e-6, 1.5};
+        double sxx_err[3] = {0, 0, 0}, other[3] = {0, 0, 0}, amin[3] = {INFINITY, INFINITY, INFINITY}, amax[3] = {0, 0, 0}, aerr = 0, abuilt = 0;
+        int iters[3] = {0, 0, 0};
+        bool ok = true;
+        for (int run = 0; run < 3 && ok; run++) {
+            BoxMesh b = box_hex(nx, 1, 1, Lb, 0.001, 0.001, 2680);
+            LpbfMesh M = {b.nn, b.ne, b.xyz, b.conn};
+            unsigned char *ends = calloc(3 * (size_t)b.nn, 1);
+            for (int j = 0; j <= 1; j++)
+                for (int k = 0; k <= 1; k++) ends[3 * bnode(&b, 0, j, k)] = ends[3 * bnode(&b, nx, j, k)] = 1;
+            for (int i = 0; i <= nx; i += nx) {
+                ends[3 * bnode(&b, i, 0, 0) + 1] = ends[3 * bnode(&b, i, 0, 0) + 2] = 1;
+                ends[3 * bnode(&b, i, 1, 0) + 2] = 1;
+                ends[3 * bnode(&b, i, 0, 1) + 1] = 1;
+            }
+            LpbfModel *m = lpbf_new(&M, E, nu, ends, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+            int *all = malloc((size_t)b.ne * sizeof(int));
+            for (int q = 0; q < b.ne; q++) all[q] = q;
+            ok = m != NULL;
+            if (ok) lpbf_set_plasticity(m, Y, H, 5000, 1e-12), lpbf_activate(m, all, b.ne);
+            if (ok) ok = lpbf_strain(m, all, b.ne, (const double[3]){-d, 0, 0}, err, sizeof err);
+            if (ok) abuilt = fmax(abuilt, lpbf_peak_plastic_strain(m));
+            int it0 = ok ? lpbf_newton_iterations(m) : 0;
+            double *f = calloc(3 * (size_t)b.nn, sizeof(double)), F = fac[run] * Fy;
+            for (int j = 0; j <= 1; j++)
+                for (int k = 0; k <= 1; k++) ends[3 * bnode(&b, nx, j, k)] = 0, f[3 * bnode(&b, nx, j, k)] = F / 4;
+            if (ok) lpbf_set_fixed(m, ends), ok = lpbf_load(m, f, err, sizeof err);
+            double want = sr + F / A;
+            for (int q = 0; ok && q < 8 * b.ne; q++) {
+                const double *s = lpbf_stress(m) + 6 * q;
+                sxx_err[run] = fmax(sxx_err[run], fabs(s[0] - want) / want);
+                for (int k = 1; k < 6; k++) other[run] = fmax(other[run], fabs(s[k]) / want);
+                double a = lpbf_plastic_strain_gp(m)[q];
+                amin[run] = fmin(amin[run], a), amax[run] = fmax(amax[run], a);
+                if (run == 2) aerr = fmax(aerr, fabs(a - (want - Y) / H) / ((want - Y) / H));
+            }
+            if (ok) iters[run] = lpbf_newton_iterations(m) - it0;
+            lpbf_free(m);
+            free(f), free(all), free(ends), free(b.xyz), free(b.rho), free(b.conn);
+        }
+        REPORT("V19c bar at sigma_r %.0f MPa, yield %.0f MPa, H %.0f GPa, F_y %.6g N: at (1 - 1e-6) F_y plastic strain %.3e (sigma_xx %.2e, others %.2e, "
+               "%d iterations); at (1 + 1e-6) F_y the smallest %.3e (%d iterations); at 1.5 F_y sigma_xx %.2e, plastic strain %.9e against %.9e "
+               "(%.2e, %d iterations); the build added %.1e",
+               sr / 1e6, Y / 1e6, H / 1e9, Fy, amax[0], sxx_err[0], other[0], iters[0], amin[1], iters[1], sxx_err[2],
+               amin[2], (sr + 1.5 * Fy / A - Y) / H, aerr, iters[2], abuilt);
+        CHECK(ok && amax[0] == 0 && sxx_err[0] <= 1e-9 && other[0] <= 1e-9,
+              "V19c (i): just below F_y = (sigma_y - sigma_r) A nothing yields, sigma_xx = sigma_r + F / A (%s)", err);
+        CHECK(ok && amin[1] > 0, "V19c (ii): just above F_y every Gauss point has yielded: the onset within 1e-6");
+        CHECK(ok && sxx_err[2] <= 1e-9 && aerr <= 1e-8 && abuilt == 0,
+              "V19c (iii): at 1.5 F_y the plastic strain is the linear-hardening closed form within 1e-8, all of it from the load");
+    }
+    /* V19e: a bimetal strip on the plate taken off it by the stage curls with 3 (2 eps) / (2 H) */
+    {
+        const double h = 1e-3, e0 = 1e-3, Hs = 4e-3, kappa = 3 * (2 * e0) / (2 * Hs);
+        VoxMesh v = vox_mesh(60, 2, 4, h, all_cells);
+        LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+        lc->s.formulation = HEX8_INCOMPATIBLE, lc->s.solver = SOLID_SOLVER_DIRECT, lc->s.pcg_tol = 1e-12;
+        lc->material_yield = NAN;
+        memset(&lc->c.mech, 0, sizeof lc->c.mech);
+        unsigned char *plate = calloc(3 * (size_t)v.nn, 1);
+        for (int n = 0; n < v.nn; n++)
+            for (int k = 0; k < 3; k++) plate[3 * n + k] = lc->c.fixed[n];
+        LpbfMesh M = {v.nn, v.ne, v.xyz, v.conn};
+        LpbfModel *m = lpbf_new(&M, E, nu, plate, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+        int *low = malloc((size_t)v.ne * sizeof(int)), *high = malloc((size_t)v.ne * sizeof(int)), *all = malloc((size_t)v.ne * sizeof(int));
+        int nl = 0, nh = 0;
+        for (int e = 0; e < v.ne; e++) {
+            double zc = 0;
+            for (int a = 0; a < 8; a++) zc += v.xyz[3 * (size_t)v.conn[8 * e + a] + 2] / 8;
+            all[e] = e;
+            if (zc < 2e-3) low[nl++] = e;
+            else high[nh++] = e;
+        }
+        char code[64] = "";
+        bool ok = m != NULL;
+        if (ok) lpbf_activate(m, all, v.ne);
+        if (ok) ok = lpbf_strain(m, low, nl, (const double[3]){e0, 0, 0}, err, sizeof err);
+        if (ok) ok = lpbf_strain(m, high, nh, (const double[3]){-e0, 0, 0}, err, sizeof err);
+        if (ok) ok = lpbf_service_release(lc, m, code, sizeof code, err, sizeof err);
+        /* the least-squares parabola u_z = a + b s + c s^2 through the top's nodes, s = x - 30 mm, 20 <= x <= 40 mm */
+        double S[5] = {0, 0, 0, 0, 0}, T[3] = {0, 0, 0};
+        for (int n = 0; ok && n < v.nn; n++) {
+            const double *x = v.xyz + 3 * n;
+            if (fabs(x[2] - Hs) > 1e-12 || x[0] < 0.020 - 1e-12 || x[0] > 0.040 + 1e-12) continue;
+            double s = x[0] - 0.030, uz = lpbf_u(m)[3 * n + 2], p = 1;
+            for (int q = 0; q < 5; q++) S[q] += p, p *= s;
+            T[0] += uz, T[1] += uz * s, T[2] += uz * s * s;
+        }
+        double A3[3][3] = {{S[0], S[1], S[2]}, {S[1], S[2], S[3]}, {S[2], S[3], S[4]}};
+        double det = A3[0][0] * (A3[1][1] * A3[2][2] - A3[1][2] * A3[2][1]) - A3[0][1] * (A3[1][0] * A3[2][2] - A3[1][2] * A3[2][0]) +
+                     A3[0][2] * (A3[1][0] * A3[2][1] - A3[1][1] * A3[2][0]);
+        double detc = A3[0][0] * (A3[1][1] * T[2] - T[1] * A3[2][1]) - A3[0][1] * (A3[1][0] * T[2] - T[1] * A3[2][0]) +
+                      T[0] * (A3[1][0] * A3[2][1] - A3[1][1] * A3[2][0]);
+        double got = det != 0 ? 2 * detc / det : NAN;
+        const LpbfService *sv = &lc->service;
+        double res = sqrt(sv->release_resultant[0] * sv->release_resultant[0] + sv->release_resultant[1] * sv->release_resultant[1] +
+                          sv->release_resultant[2] * sv->release_resultant[2]);
+        REPORT("V19e strip 60 x 2 x 4 mm at +-%.0e, taken off the plate: curvature %.9f per m over the middle third against %.9f (%+.2e relative); "
+               "largest released nodal force %.4e N, their resultant %.2e N, the 3-2-1 hold after it %.2e N; displacement change %.4e m",
+               e0, got, kappa, got / kappa - 1, sv->release_max, res, sv->hold_after_release, sv->release_umax_change);
+        CHECK(ok && sv->released && fabs(got / kappa - 1) <= 0.01, "V19e: the strip released by the stage curls with the bimetal curvature within 1 %% (%s %s)",
+              code, err);
+        CHECK(ok && sv->release_max > 0 && sv->hold_after_release <= 1e-9 * sv->release_max && res <= 1e-9 * sv->release_max,
+              "V19e: after the release the 3-2-1 hold carries nothing and the released forces balance (1e-9)");
+        lpbf_free(m);
+        free(plate), free(low), free(high), free(all);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+    /* V22c (section 22.3): a release that does not converge keeps the build. The strip of V19e is built elastic; then, as a
+     * stated test device, J2 plasticity is switched on with a yield of 20 MPa (the built strip carries about 70 MPa) and
+     * three Newton iterations, so that the release's return mapping cannot converge */
+    {
+        const double h = 1e-3, e0 = 1e-3;
+        VoxMesh v = vox_mesh(60, 2, 4, h, all_cells);
+        LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+        lc->s.formulation = HEX8_INCOMPATIBLE, lc->s.solver = SOLID_SOLVER_DIRECT, lc->s.pcg_tol = 1e-12;
+        lc->material_yield = NAN;
+        memset(&lc->c.mech, 0, sizeof lc->c.mech);
+        unsigned char *plate = calloc(3 * (size_t)v.nn, 1);
+        for (int n = 0; n < v.nn; n++)
+            for (int k = 0; k < 3; k++) plate[3 * n + k] = lc->c.fixed[n];
+        LpbfMesh M = {v.nn, v.ne, v.xyz, v.conn};
+        LpbfModel *m = lpbf_new(&M, E, nu, plate, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err);
+        int *low = malloc((size_t)v.ne * sizeof(int)), *high = malloc((size_t)v.ne * sizeof(int)), *all = malloc((size_t)v.ne * sizeof(int));
+        int nl = 0, nh = 0;
+        for (int e = 0; e < v.ne; e++) {
+            double zc = 0;
+            for (int a = 0; a < 8; a++) zc += v.xyz[3 * (size_t)v.conn[8 * e + a] + 2] / 8;
+            all[e] = e;
+            if (zc < 2e-3) low[nl++] = e;
+            else high[nh++] = e;
+        }
+        bool ok = m != NULL;
+        if (ok) lpbf_activate(m, all, v.ne);
+        if (ok) ok = lpbf_strain(m, low, nl, (const double[3]){e0, 0, 0}, err, sizeof err);
+        if (ok) ok = lpbf_strain(m, high, nh, (const double[3]){-e0, 0, 0}, err, sizeof err);
+        double built_vm = 0;
+        if (ok)
+            for (size_t q = 0; q < 8 * (size_t)v.ne; q++) {
+                const double *s = lpbf_stress(m) + 6 * q;
+                double vm = sqrt(0.5 * ((s[0] - s[1]) * (s[0] - s[1]) + (s[1] - s[2]) * (s[1] - s[2]) + (s[2] - s[0]) * (s[2] - s[0])) +
+                                 3 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]));
+                built_vm = fmax(built_vm, vm);
+            }
+        size_t nn = (size_t)v.nn, ne = (size_t)v.ne;
+        double *u0 = malloc(3 * nn * sizeof(double)), *s0 = malloc(48 * ne * sizeof(double));
+        if (ok) {
+            lpbf_set_plasticity(m, 20e6, 0, 3, 1e-6); /* the device */
+            lc->s.yield_stress = 20e6, lc->s.max_newton = 3, lc->s.newton_tol = 1e-6;
+            memcpy(u0, lpbf_u(m), 3 * nn * sizeof(double)), memcpy(s0, lpbf_stress(m), 48 * ne * sizeof(double));
+        }
+        char code[64] = "", err2[512] = "";
+        bool kept = ok && lpbf_service_run(lc, m, false, NULL, 0, -1, code, sizeof code, err2, sizeof err2);
+        const LpbfService *sv = &lc->service;
+        bool same = ok && !memcmp(u0, lpbf_u(m), 3 * nn * sizeof(double)) && !memcmp(s0, lpbf_stress(m), 48 * ne * sizeof(double));
+        REPORT("V22c the strip of V19e built elastic (largest Gauss-point von Mises %.2f MPa), then a yield of 20 MPa and 3 iterations: "
+               "kept %s, failed %s, stopped in '%s', %d Newton iterations, residual %.3e N, state unchanged %s; '%s'",
+               built_vm / 1e6, kept ? "yes" : "no", sv->failed ? "yes" : "no", sv->stopped_in, sv->newton_iterations, sv->newton_residual,
+               same ? "yes" : "no", sv->error);
+        CHECK(kept && sv->failed && !strcmp(sv->stopped_in, "release") && sv->newton_iterations == 3 && sv->newton_residual > 0 &&
+                  strstr(sv->error, "did not converge") && !code[0] && !err2[0],
+              "V22c: the release that does not converge keeps the build and records where it stopped (%s %s)", code, err2);
+        CHECK(same, "V22c: the displacements and stresses after the failed release equal those before it, bit for bit");
+        JsonValue *r = json_object(), *w = json_array();
+        lpbf_service_json(lc, r, w);
+        const JsonValue *o = json_get(r, "service");
+        static const char *const ABSENT[] = {"release", "peak_von_mises", "yield", "plastic_strain", "max_displacement_mm",
+                                             "reaction_resultant_n", "nominal_static", "stored_time_index", NULL};
+        int present = 0;
+        for (int i = 0; ABSENT[i]; i++) present += json_get(o, ABSENT[i]) != NULL;
+        present += json_get(json_get(o, "fixture"), "held_components") != NULL;
+        present += json_get(json_get(o, "loads"), "nodal_resultant_n") != NULL;
+        int nwarn = 0;
+        bool named = false;
+        for (size_t i = 0; i < json_len(w); i++)
+            if (!strcmp(json_get_str(json_at(w, i), "code", ""), "SERVICE_NOT_CONVERGED")) {
+                nwarn++;
+                const char *msg = json_get_str(json_at(w, i), "message", "");
+                named = strstr(msg, "release step") && strstr(msg, "plasticity.max_iterations");
+            }
+        size_t jl = 0;
+        char *js = json_dump(o, 0, &jl, NULL);
+        REPORT("V22c results.service: %.400s", js ? js : "");
+        free(js);
+        CHECK(o && json_get(o, "converged") && !json_get(o, "converged")->u.boolean && !strcmp(json_get_str(o, "stopped_in", ""), "release") &&
+                  json_get_num(o, "max_iterations", 0) == 3 && present == 0 && nwarn == 1 && named,
+              "V22c: the record says converged false, stopped in the release, 3 iterations allowed, nothing measured (%d keys present), "
+              "one SERVICE_NOT_CONVERGED naming the release step and plasticity.max_iterations (%d)", present, nwarn);
+        json_free(r), json_free(w);
+        lpbf_free(m);
+        free(u0), free(s0), free(plate), free(low), free(high), free(all);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+}
+
+/* ------------------------------------------------------ the scan strategy (docs/contracts/lpbf-build.md section 21, V18a-V18d) */
+
+/* a reference sine and cosine in degrees for the closed forms, independent of lpbf_sincosd */
+static void ref_sincosd(double deg, double *s, double *c) {
+    double r = fmod(deg, 360.0) * (M_PI / 180.0);
+    *s = sin(r), *c = cos(r);
+}
+
+/* section 21, item 5: the lump of n printed layers of the constant rotation delta from theta0 at plate angle phi (degrees) */
+static void scan_closed_form(double p, double q, double zz, double theta0, double delta, int n, double phi, double out[6]) {
+    double m = (p + q) / 2, d = (p - q) / 2, sN, cN, s1, c1, sA, cA;
+    ref_sincosd(n * delta, &sN, &cN);
+    ref_sincosd(delta, &s1, &c1);
+    ref_sincosd(2 * (theta0 - phi) + (n - 1) * delta, &sA, &cA);
+    double g = sN / (s1 * n), C = g * cA, S = g * sA;
+    out[0] = m + d * C, out[1] = m - d * C, out[2] = zz, out[3] = d * S, out[4] = 0, out[5] = 0;
+}
+
+static double tensor_diff(const double a[6], const double b[6]) {
+    double w = 0;
+    for (int k = 0; k < 6; k++) w = fmax(w, fabs(a[k] - b[k]));
+    return w;
+}
+
+static int vox_node_at(const VoxMesh *v, double x, double y, double z) {
+    for (int n = 0; n < v->nn; n++)
+        if (fabs(v->xyz[3 * n] - x) < 1e-12 && fabs(v->xyz[3 * n + 1] - y) < 1e-12 && fabs(v->xyz[3 * n + 2] - z) < 1e-12) return n;
+    return -1;
+}
+
+/* the free block of V18a under eps (tensor shear) given to lpbf_strain6 as `applied`: the largest Gauss-point stress
+ * component, and the largest nodal miss of the closed form of eps under the hold, over the largest |u| */
+static bool v18a_block(const double eps[6], const double applied[6], double *smax, double *umiss, char *err, size_t errlen) {
+    const double h = 1e-3;
+    VoxMesh v = vox_mesh(3, 2, 2, h, all_cells);
+    int a = vox_node_at(&v, 0, 0, 0), b = vox_node_at(&v, 3 * h, 0, 0), c = vox_node_at(&v, 0, 2 * h, 0);
+    unsigned char *iso = calloc(3 * (size_t)v.nn, 1);
+    iso[3 * a] = iso[3 * a + 1] = iso[3 * a + 2] = 1, iso[3 * b + 1] = iso[3 * b + 2] = 1, iso[3 * c + 2] = 1;
+    LpbfMesh M = {v.nn, v.ne, v.xyz, v.conn};
+    LpbfModel *m = lpbf_new(&M, 70000e6, 0.33, iso, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, errlen);
+    int *all = malloc((size_t)v.ne * sizeof(int));
+    for (int e = 0; e < v.ne; e++) all[e] = e;
+    bool ok = m && a >= 0 && b >= 0 && c >= 0;
+    if (ok) {
+        lpbf_activate(m, all, v.ne);
+        ok = lpbf_strain6(m, all, v.ne, applied, err, errlen);
+    }
+    double s = 0, miss = 0, umax = 0;
+    for (int i = 0; ok && i < 48 * v.ne; i++) s = fmax(s, fabs(lpbf_stress(m)[i]));
+    for (int n = 0; ok && n < v.nn; n++) {
+        const double *x = v.xyz + 3 * n, *u = lpbf_u(m) + 3 * n;
+        double want[3] = {eps[0] * x[0] + 2 * eps[3] * x[1] + 2 * eps[5] * x[2], eps[1] * x[1] + 2 * eps[4] * x[2], eps[2] * x[2]};
+        for (int k = 0; k < 3; k++) miss = fmax(miss, fabs(u[k] - want[k])), umax = fmax(umax, fabs(want[k]));
+    }
+    *smax = s, *umiss = umax > 0 ? miss / umax : NAN;
+    lpbf_free(m);
+    free(iso), free(all), free(v.xyz), free(v.conn);
+    return ok;
+}
+
+static void test_lpbf_scan(void) {
+    printf("== LPBF scan strategy: the hatch angle of every printed layer, shear, any angle on the plate (V18a-V18d, lpbf-build.md section 21)\n");
+    char err[300] = "";
+    const double E = 70000e6;
+    /* V18a: a free uniform strain with shear under a 3-2-1 hold */
+    {
+        const double EM[6] = {-1e-3, -2e-3, -3e-3, 4e-4, -3e-4, 2e-4};
+        double e1[6], e2[6], back[6], half[6];
+        lpbf_rotate_z(EM, -30, e1); /* the machine tensor of a part at plate angle 30 */
+        const double th = 30;
+        lpbf_scan_mean(-1e-3, -3e-3, -2e-3, &th, 1, 0, e2); /* one printed layer hatched at 30 degrees */
+        double s1, m1, s2, m2, sh, mh;
+        bool ok1 = v18a_block(e1, e1, &s1, &m1, err, sizeof err), ok2 = v18a_block(e2, e2, &s2, &m2, err, sizeof err);
+        memcpy(half, e1, sizeof half);
+        for (int k = 3; k < 6; k++) half[k] /= 2;
+        bool okh = v18a_block(e1, half, &sh, &mh, err, sizeof err);
+        double n1 = 0, n2 = 0;
+        for (int k = 0; k < 6; k++) n1 = fmax(n1, fabs(e1[k])), n2 = fmax(n2, fabs(e2[k]));
+        double r30[6];
+        lpbf_rotate_z(EM, 30, r30);
+        lpbf_rotate_z(r30, -30, back);
+        double tr0 = EM[0] + EM[1] + EM[2], tr1 = r30[0] + r30[1] + r30[2];
+        double f0 = 0, f1 = 0;
+        for (int k = 0; k < 6; k++) f0 += (k < 3 ? 1 : 2) * EM[k] * EM[k], f1 += (k < 3 ? 1 : 2) * r30[k] * r30[k];
+        f0 = sqrt(f0), f1 = sqrt(f1);
+        double emax = 0;
+        for (int k = 0; k < 6; k++) emax = fmax(emax, fabs(EM[k]));
+        double dtr = fabs(tr1 - tr0) / fabs(tr0), dfr = fabs(f1 - f0) / f0, dback = tensor_diff(back, EM) / emax;
+        REPORT("V18a (i) machine tensor at plate angle 30: model axes (%.6e %.6e %.6e %.6e %.6e %.6e); largest stress %.2e Pa (%.1e of E|eps|), "
+               "displacement miss %.2e of the largest |u|", e1[0], e1[1], e1[2], e1[3], e1[4], e1[5], s1, s1 / (E * n1), m1);
+        REPORT("V18a (ii) scan frame, one layer hatched at 30: (%.6e %.6e %.6e %.6e %.6e %.6e); largest stress %.2e Pa (%.1e of E|eps|), miss %.2e",
+               e2[0], e2[1], e2[2], e2[3], e2[4], e2[5], s2, s2 / (E * n2), m2);
+        REPORT("V18a shears halved before lpbf_strain6: stress %.2e Pa, miss %.3e of the largest |u| (the check catches it); rotation by 30: "
+               "trace %.1e, Frobenius norm %.1e, back by -30 %.1e", sh, mh, dtr, dfr, dback);
+        CHECK(ok1 && s1 <= 1e-9 * E * n1 && m1 <= 1e-12, "V18a (i): a free block takes the rotated machine tensor with shear stress free and "
+              "as the closed form (%s)", err);
+        CHECK(ok2 && s2 <= 1e-9 * E * n2 && m2 <= 1e-12, "V18a (ii): and the scan-frame layer hatched at 30 degrees (%s)", err);
+        CHECK(okh && mh > 1e-6, "V18a: halved shears miss the closed form by more than 1e-6 of the largest |u|");
+        CHECK(dtr <= 1e-15 && dfr <= 1e-15 && dback <= 1e-15, "V18a: lpbf_rotate_z keeps the invariants and rotates back within 1e-15");
+    }
+    /* V18b (i): the schedule 0 at plate angle 0 is the machine tensor bit for bit, and -90 degrees is the Y swap */
+    {
+        const double T[3][3] = {{-1e-3, -2e-3, -3e-3}, {-1e-3, 0, 0}, {-1e-3, -2e-3, -1e-2}};
+        bool same = true, swap = true;
+        for (int i = 0; i < 3; i++) {
+            const double *e = T[i];
+            double zero[34], out1[6], outn[6], rot[6];
+            for (int k = 0; k < 34; k++) zero[k] = 0;
+            lpbf_scan_mean(e[0], e[1], e[2], zero, 1, 0, out1);
+            lpbf_scan_mean(e[0], e[1], e[2], zero, 34, 0, outn);
+            const double want[6] = {e[0], e[1], e[2], 0, 0, 0}, want_y[6] = {e[1], e[0], e[2], 0, 0, 0};
+            const double diag[6] = {e[0], e[1], e[2], 0, 0, 0};
+            lpbf_rotate_z(diag, -90, rot);
+            same = same && !memcmp(out1, want, sizeof want) && !memcmp(outn, want, sizeof want);
+            swap = swap && !memcmp(rot, want_y, sizeof want_y);
+        }
+        REPORT("V18b (i) the schedule 0 at plate angle 0 (1 and 34 printed layers) %s the machine tensor bit for bit; turned by -90 degrees "
+               "it %s the swap of Y", same ? "is" : "is NOT", swap ? "is" : "is NOT");
+        CHECK(same, "V18b (i): lpbf_scan_mean with the schedule 0 at plate angle 0 returns (e_parallel, e_perpendicular, e_zz, 0, 0, 0) exactly");
+        CHECK(swap, "V18b (i): lpbf_rotate_z of diag(exx, eyy, ezz) by -90 degrees is diag(eyy, exx, ezz) exactly");
+    }
+    /* V18c: the lump against the closed form of item 5 */
+    {
+        const double p = -1e-3, q = -3e-3, zz = -2e-3, scale = 3e-3, phis[3] = {0, 30, 90};
+        double w090 = 0, w67 = 0, wlist = 0;
+        double th[64];
+        for (int f = 0; f < 3; f++) {
+            const int N090[3] = {2, 4, 34};
+            for (int i = 0; i < 3; i++) {
+                for (int k = 0; k < N090[i]; k++) th[k] = 90.0 * (k % 4);
+                double got[6], want[6] = {(p + q) / 2, (p + q) / 2, zz, 0, 0, 0};
+                lpbf_scan_mean(p, q, zz, th, N090[i], phis[f], got);
+                w090 = fmax(w090, tensor_diff(got, want) / scale);
+            }
+            const int N67[5] = {1, 3, 4, 33, 34};
+            const double starts[2] = {0, 15};
+            for (int s0 = 0; s0 < 2; s0++)
+                for (int i = 0; i < 5; i++) {
+                    LpbfScan sc = {starts[s0], 67, 0, {0}, 3e-5};
+                    for (int k = 0; k < N67[i]; k++) th[k] = lpbf_scan_angle(&sc, k);
+                    double got[6], want[6];
+                    lpbf_scan_mean(p, q, zz, th, N67[i], phis[f], got);
+                    scan_closed_form(p, q, zz, starts[s0], 67, N67[i], phis[f], want);
+                    w67 = fmax(w67, tensor_diff(got, want) / scale);
+                }
+            const double list[4] = {0, 45, 90, 135};
+            double got[6], want[6] = {(p + q) / 2, (p + q) / 2, zz, 0, 0, 0};
+            lpbf_scan_mean(p, q, zz, list, 4, phis[f], got);
+            wlist = fmax(wlist, tensor_diff(got, want) / scale);
+        }
+        REPORT("V18c lpbf_scan_mean against item 5, of max(|e_parallel|, |e_perpendicular|): 0/90 with N 2, 4, 34 %.2e; 67 degrees with N 1, 3, "
+               "4, 33, 34 from 0 and 15 %.2e; the list (0, 45, 90, 135) %.2e; at plate angles 0, 30, 90", w090, w67, wlist);
+        CHECK(w090 <= 1e-15 && w67 <= 1e-15 && wlist <= 1e-15, "V18c: the lump of N printed layers is the closed form within 1e-15");
+        /* the build's own lump on a column of six 1 mm voxels */
+        const double h = 1e-3;
+        VoxMesh v = vox_mesh(1, 1, 6, h, all_cells);
+        int *layer_of = malloc((size_t)v.ne * sizeof(int)), count[8];
+        long first[8];
+        double eps6[48];
+        double wb[3] = {0, 0, 0};
+        bool okb[3] = {false, false, false};
+        int cnt[3][8];
+        for (int run = 0; run < 3; run++) {
+            LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+            const double tp = run == 1 ? 0.3e-3 : 0.25e-3, tsim = run == 2 ? 2e-3 : 1e-3;
+            lc->s.layer_thickness = tsim;
+            lc->s.scan_frame = true, lc->s.eps[0] = p, lc->s.eps[1] = q, lc->s.eps[2] = zz;
+            lc->s.scan = (LpbfScan){0, 67, 0, {0}, tp};
+            lc->s.angle_given = run == 1, lc->s.plate_angle = 30; /* one run at plate angle 30 */
+            double phi = run == 1 ? 30 : 0;
+            int layers = lpbf_layer_assign(lc, layer_of);
+            bool ok = layers == (run == 2 ? 3 : 6) && lpbf_strain_layers(lc, layer_of, layers, eps6, first, count, err, sizeof err);
+            for (int k = 0; ok && k < layers; k++) {
+                /* the printed layers whose mid-height (j + 1/2) tp lies in [k tsim, (k + 1) tsim), in units of 0.05 mm */
+                long u = run == 1 ? 6 : 5, lo = (long)llround(k * tsim / 5e-5), hi = (long)llround((k + 1) * tsim / 5e-5), j0 = 0, j1 = 0;
+                while ((2 * j0 + 1) * u < 2 * lo) j0++;
+                j1 = j0;
+                while ((2 * j1 + 1) * u < 2 * hi) j1++;
+                cnt[run][k] = count[k];
+                double want[6];
+                scan_closed_form(p, q, zz, 67.0 * (double)j0, 67, (int)(j1 - j0), phi, want);
+                ok = first[k] == j0 && count[k] == (int)(j1 - j0);
+                wb[run] = fmax(wb[run], tensor_diff(eps6 + 6 * k, want) / scale);
+            }
+            okb[run] = ok;
+            process_case_free(lc);
+        }
+        REPORT("V18c the build's lump (lpbf_strain_layers), 67 degrees: 0.25 mm printed in 1 mm layers %d per layer (%.2e); 0.3 mm at plate "
+               "angle 30: %d %d %d %d %d %d (%.2e); 0.25 mm in 2 mm layers on 1 mm voxels: %d %d %d (%.2e)", cnt[0][0], wb[0], cnt[1][0], cnt[1][1],
+               cnt[1][2], cnt[1][3], cnt[1][4], cnt[1][5], wb[1], cnt[2][0], cnt[2][1], cnt[2][2], wb[2]);
+        CHECK(okb[0] && okb[1] && okb[2] && wb[0] <= 1e-15 && wb[1] <= 1e-15 && wb[2] <= 1e-15,
+              "V18c: each simulation layer lumps the printed layers of item 4 and takes their closed form (%s)", err);
+        /* section 21 (e), added at the review: the bound of 1 000 000 printed layers on the same 6 mm column */
+        {
+            bool okc[2] = {false, false};
+            long sum = 0;
+            char e2[256] = "";
+            for (int run = 0; run < 2; run++) {
+                LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+                lc->s.layer_thickness = 1e-3;
+                lc->s.scan_frame = true, lc->s.eps[0] = p, lc->s.eps[1] = q, lc->s.eps[2] = zz;
+                lc->s.scan = (LpbfScan){0, 67, 0, {0}, run == 0 ? 6e-9 : 5e-9};
+                int layers = lpbf_layer_assign(lc, layer_of);
+                err[0] = 0;
+                bool r = layers == 6 && lpbf_strain_layers(lc, layer_of, layers, eps6, first, count, err, sizeof err);
+                if (run == 0) {
+                    bool contiguous = r && first[0] == 0;
+                    for (int k = 0; r && k < layers; k++) {
+                        if (k > 0) contiguous = contiguous && first[k] == first[k - 1] + count[k - 1];
+                        sum += count[k];
+                    }
+                    okc[0] = r && contiguous && sum == LPBF_SCAN_MAX_PRINTED_LAYERS;
+                } else {
+                    okc[1] = layers == 6 && !r && strstr(err, "1000000") != NULL;
+                    snprintf(e2, sizeof e2, "%s", err);
+                }
+                process_case_free(lc);
+            }
+            REPORT("V18c the bound on the 6 mm column: printed 6e-9 m lumps %ld printed layers in all (%s); printed 5e-9 m: %s", sum,
+                   okc[0] ? "contiguous from 0" : "not as asked", e2);
+            CHECK(okc[0] && okc[1], "V18c: lpbf_strain_layers lumps 1 000 000 printed layers and refuses 1 200 000, naming the bound");
+        }
+        free(layer_of), free(v.xyz), free(v.conn);
+    }
+    /* V18d: the beam of V5, two elements across, built in 0/90 lumps against the isotropic mean */
+    {
+        const double L = 0.04, W = 0.002, H = 0.006, p = -1e-3, q = -3e-3, zz = -2e-3;
+        const int nx = 40, ny = 2, nz = 6;
+        BoxMesh b = box_hex(nx, ny, nz, L, W, H, 2680);
+        double *u[3] = {NULL, NULL, NULL}, tip[3] = {-INFINITY, -INFINITY, -INFINITY};
+        bool ok = true;
+        for (int run = 0; run < 3 && ok; run++) { /* 0 isotropic, 1 printed 0.5 mm, 2 printed 1 mm */
+            LpbfCase *lc = process_case(b.nn, b.ne, b.xyz, b.conn, 1e-3, NULL);
+            lc->s.layer_thickness = 1e-3;
+            lc->s.scan_frame = true, lc->s.eps[0] = p, lc->s.eps[1] = q, lc->s.eps[2] = zz;
+            lc->s.scan = (LpbfScan){0, 90, 0, {0}, run == 2 ? 1e-3 : 0.5e-3};
+            int *layer_of = malloc((size_t)b.ne * sizeof(int)), *elems = malloc((size_t)b.ne * sizeof(int)), count[8];
+            long first[8];
+            double eps6[48], *each = malloc(6 * (size_t)b.ne * sizeof(double));
+            int layers = lpbf_layer_assign(lc, layer_of);
+            ok = layers == nz && lpbf_strain_layers(lc, layer_of, layers, eps6, first, count, err, sizeof err);
+            unsigned char *sup = calloc(3 * (size_t)b.nn, 1);
+            for (int k = 0; k <= nz; k++)
+                for (int j = 0; j <= ny; j++)
+                    for (int c = 0; c < 3; c++) sup[3 * bnode(&b, 0, j, k) + c] = 1;
+            LpbfMesh M = {b.nn, b.ne, b.xyz, b.conn};
+            LpbfModel *m = ok ? lpbf_new(&M, E, 0.33, sup, HEX8_INCOMPATIBLE, SOLID_SOLVER_DIRECT, 1e-12, err, sizeof err) : NULL;
+            ok = m != NULL;
+            const double iso[3] = {(p + q) / 2, (p + q) / 2, zz};
+            for (int k = 0; ok && k < layers; k++) {
+                int n = 0;
+                for (int e = 0; e < b.ne; e++)
+                    if (layer_of[e] == k) elems[n++] = e;
+                lpbf_activate(m, elems, n);
+                if (run == 0) {
+                    ok = lpbf_strain(m, elems, n, iso, err, sizeof err);
+                } else {
+                    for (int i = 0; i < n; i++) memcpy(each + 6 * i, eps6 + 6 * layer_of[elems[i]], 6 * sizeof(double));
+                    ok = lpbf_strain6_each(m, elems, n, each, err, sizeof err);
+                }
+            }
+            if (ok) {
+                u[run] = malloc(3 * (size_t)b.nn * sizeof(double));
+                memcpy(u[run], lpbf_u(m), 3 * (size_t)b.nn * sizeof(double));
+                for (int k = 0; k <= nz; k++)
+                    for (int j = 0; j <= ny; j++) tip[run] = fmax(tip[run], u[run][3 * bnode(&b, nx, j, k) + 2]);
+            }
+            lpbf_free(m);
+            free(sup), free(layer_of), free(elems), free(each);
+            process_case_free(lc);
+        }
+        double umax = 0, d1 = 0, d2 = 0, umax2 = 0;
+        for (int i = 0; ok && i < 3 * b.nn; i++) {
+            umax = fmax(umax, fabs(u[0][i])), d1 = fmax(d1, fabs(u[1][i] - u[0][i])), d2 = fmax(d2, fabs(u[2][i] - u[0][i]));
+            umax2 = fmax(umax2, fabs(u[2][i]));
+        }
+        REPORT("V18d beam 40 x 2 x 6 mm in six 1 mm layers, scan frame (%.0e, %.0e, %.0e), 0/90: printed 0.5 mm against the isotropic mean %.2e of "
+               "the largest |u| %.6e m; tip %.9e m against %.9e m", p, q, zz, ok ? d1 / umax : NAN, umax, tip[1], tip[0]);
+        REPORT("V18d the cost of lumping (section 21 (f)): printed 1 mm, one per layer, the alternation resolved: tip %.9e m against the isotropic "
+               "lump's %.9e m (%+.3f %%), largest |u| %.6e m (%+.3f %%), largest nodal difference %.2e of the isotropic largest |u| (reported, not "
+               "judged)", tip[2], tip[0], 100 * (tip[2] / tip[0] - 1),
+               umax2, 100 * (umax2 / umax - 1), ok ? d2 / umax : NAN);
+        CHECK(ok && d1 <= 1e-12 * umax, "V18d: a cantilever built in even 0/90 lumps equals the isotropic build at the mean within 1e-12 (%s)", err);
+        for (int r = 0; r < 3; r++) free(u[r]);
+        free(b.xyz), free(b.rho), free(b.conn);
+    }
+}
+
 static void test_print_results(void) {
     printf("== printing: the stored times of a print in results.nvt (element birth, format versions)\n");
     char err[300], path[256];
@@ -4878,6 +6389,117 @@ static void test_fff_print(void) {
     }
 }
 
+/* G26 step 1: path-ordered deposition (FffProcess.path_chunks with FffMesh.path_time), criteria in GOALS.md G26 step 1,
+ * fixed before the first run. A single-layer bar printed along its length by a straight path at speed v, and the PLA wall
+ * of test_fff_print printed with a path along x in every layer. */
+typedef struct PathCapture {
+    int ne, nn;
+    const int *conn;
+    double *first_seen; /* nelems: the time of the first thermal step after which the element is printed */
+    double T_first, T_last, end_time; /* at the end of the layer: mean temperature of the elements laid first and last */
+    int laid_first, laid_last;
+} PathCapture;
+
+static void path_step(double time, const double *T, const unsigned char *active, void *ctx) {
+    PathCapture *c = ctx;
+    for (int e = 0; e < c->ne; e++)
+        if (active[e] && c->first_seen[e] < 0) c->first_seen[e] = time;
+    (void)T;
+}
+
+static bool path_frame(const FffFrame *f, void *ctx) {
+    PathCapture *c = ctx;
+    if (!strcmp(f->stage, "layer cooled") && c->end_time < 0) {
+        double a = 0, b = 0;
+        for (int k = 0; k < 8; k++) a += f->T[c->conn[8 * c->laid_first + k]] / 8, b += f->T[c->conn[8 * c->laid_last + k]] / 8;
+        c->T_first = a, c->T_last = b, c->end_time = f->time;
+    }
+    return true;
+}
+
+static bool pla_material(FffMaterial *mat, char *err, size_t errlen) {
+    MaterialRecord rec;
+    memset(mat, 0, sizeof *mat);
+    if (!material_lookup(NULL, "pla_generic_demo", &rec, err, errlen)) return false;
+    mat->rho = rec.prop[MATP_DENSITY], mat->cp = rec.prop[MATP_CP], mat->k = rec.prop[MATP_K], mat->E = rec.prop[MATP_E];
+    mat->alpha = rec.prop[MATP_ALPHA], mat->emissivity = rec.prop[MATP_EMISSIVITY];
+    mat->nu = mat_eval(&rec.prop[MATP_NU], 293.15), mat->T_relax = rec.glass_transition_k + 10, mat->E_floor = 1e6;
+    return true;
+}
+
+static void test_fff_path(void) {
+    printf("== printing: path-ordered deposition (G26 step 1: the slicer's path inside a layer)\n");
+    char err[300] = "";
+    FffMaterial mat;
+    bool have = pla_material(&mat, err, sizeof err);
+    CHECK(have, "the library's PLA for the path cases (%s)", err);
+    if (!have) return;
+    /* P-2, P-3, P-4: one layer, 20 elements along x, 60 x 3 x 1 mm, laid by a path at v = 20 mm/s */
+    {
+        const int nx = 20;
+        const double L = 0.06, W = 0.003, H = 0.001, v = 0.02;
+        BoxMesh b = box_hex(nx, 1, 1, L, W, H, 1240);
+        for (int n = 0; n < b.nn; n++) b.xyz[3 * n + 2] += H / 2; /* the bed at z = 0 */
+        double *pt = malloc((size_t)b.ne * sizeof(double)), *seen = malloc((size_t)b.ne * sizeof(double));
+        for (int e = 0; e < b.ne; e++) {
+            double xc = 0;
+            for (int k = 0; k < 8; k++) xc += b.xyz[3 * b.conn[8 * e + k]] / 8;
+            pt[e] = xc / v, seen[e] = -1;
+        }
+        FffMesh M = {b.nn, b.ne, b.xyz, b.conn};
+        M.path_time = pt;
+        FffProcess P = {H, 483.15, 333.15, 303.15, 15.0, true, W * H * v, 0.0, 60.0, 60.0, 3};
+        P.path_chunks = nx;
+        PathCapture cap = {b.ne, b.nn, b.conn, seen, 0, 0, -1, 0, nx - 1};
+        FffCallbacks cb = {path_frame, path_step, &cap};
+        FffSummary S;
+        bool ok = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err);
+        double dchunk = L / nx / v, worst_t = 0;
+        for (int e = 0; ok && e < b.ne; e++) worst_t = fmax(worst_t, fabs(seen[e] - pt[e]));
+        REPORT("P-2 a bar laid in %d chunks by a path at %.0f mm/s: each element printed within %.4f s of x / v (one chunk lasts %.4f s); "
+               "layer time %.3f s (L / v = %.3f s)", nx, 1e3 * v, worst_t, dchunk, cap.end_time, L / v);
+        CHECK(ok && worst_t <= dchunk, "P-2: the path lays each element when it reaches it, within one chunk's duration (%s)", err);
+        REPORT("P-3 its heat: deposition identity %.2e, worst step balance %.2e, whole-print balance %.2e", S.deposition_balance,
+               S.worst_energy_balance, S.global_heat_balance);
+        CHECK(ok && S.deposition_balance <= 1e-9 && S.worst_energy_balance < 1e-6 && S.global_heat_balance < 1e-6,
+              "P-3: a path-ordered print conserves the nozzle's enthalpy as the layer laid at once does");
+        REPORT("P-4 at the end of the layer: the element laid first at %.2f K, the one laid last at %.2f K", cap.T_first, cap.T_last);
+        CHECK(ok && cap.end_time > 0 && cap.T_first < cap.T_last, "P-4: the element the path laid first has cooled more than the one it laid last");
+        free(pt), free(seen), free(b.xyz), free(b.rho), free(b.conn);
+    }
+    /* P-1 and P-3 on the PLA wall: the path along x in every layer; one chunk is the lumped print, number for number */
+    {
+        BoxMesh b = box_hex(20, 2, 8, 0.06, 0.006, 0.024, 1240);
+        for (int n = 0; n < b.nn; n++) b.xyz[3 * n + 2] += 0.012;
+        double *pt = malloc((size_t)b.ne * sizeof(double));
+        for (int e = 0; e < b.ne; e++) {
+            double xc = 0;
+            for (int k = 0; k < 8; k++) xc += b.xyz[3 * b.conn[8 * e + k]] / 8;
+            pt[e] = xc / 0.02;
+        }
+        FffMesh M0 = {b.nn, b.ne, b.xyz, b.conn}, M1 = M0;
+        M1.path_time = pt;
+        FffProcess P0 = {0.003, 483.15, 333.15, 303.15, 15.0, true, 4.8e-9, 20.0, 1200.0, 3600.0, 5}, P1 = P0, P4 = P0;
+        P1.path_chunks = 1, P4.path_chunks = 4;
+        FffSummary S0, S1, S4;
+        bool ok = fff_simulate(&M0, &mat, &P0, NULL, &S0, err, sizeof err) && fff_simulate(&M1, &mat, &P1, NULL, &S1, err, sizeof err) &&
+                  fff_simulate(&M1, &mat, &P4, NULL, &S4, err, sizeof err);
+        bool same = ok && S0.print_time == S1.print_time && S0.peak_vm_bed == S1.peak_vm_bed && S0.peak_vm_released == S1.peak_vm_released &&
+                    S0.warp_z_min == S1.warp_z_min && S0.warp_z_max == S1.warp_z_max && S0.frames == S1.frames && S0.thermal_steps == S1.thermal_steps;
+        REPORT("P-1 PLA wall with path times and one chunk a layer: print time %.17g s against %.17g, peak on the bed %.17g Pa against %.17g, "
+               "released %.17g Pa against %.17g, frames %d against %d", S1.print_time, S0.print_time, S1.peak_vm_bed, S0.peak_vm_bed,
+               S1.peak_vm_released, S0.peak_vm_released, S1.frames, S0.frames);
+        CHECK(same, "P-1: one chunk a layer is the lumped print, number for number");
+        REPORT("P-3 the wall in 4 chunks a layer: %d layers, %d frames, print time %.1f s (lumped %.1f s); deposition identity %.2e, worst step "
+               "balance %.2e, whole-print balance %.2e; peak released %.2f MPa (lumped %.2f), warp %.3f to %.3f mm (lumped %.3f to %.3f)",
+               S4.nlayers, S4.frames, S4.print_time, S0.print_time, S4.deposition_balance, S4.worst_energy_balance, S4.global_heat_balance,
+               S4.peak_vm_released / 1e6, S0.peak_vm_released / 1e6, 1e3 * S4.warp_z_min, 1e3 * S4.warp_z_max, 1e3 * S0.warp_z_min, 1e3 * S0.warp_z_max);
+        CHECK(ok && S4.nlayers == S0.nlayers && S4.deposition_balance <= 1e-9 && S4.worst_energy_balance < 1e-6 && S4.global_heat_balance < 1e-6,
+              "P-3: the wall laid in chunks along its path conserves energy in every step and over the print (%s)", err);
+        free(pt), free(b.xyz), free(b.rho), free(b.conn);
+    }
+}
+
 typedef struct PrintHeatCapture {
     double T[16], low, high;
     const FffMesh *mesh;
@@ -5126,6 +6748,976 @@ static void test_printing_numerics(void) {
     }
 }
 
+/* ------------------------------------------------------------------- the STL morph of the distortion compensation */
+
+/* A voxel hex grid of nx x ny x nz boxes of size h from lo, nodes in hex8 order (the order of src/fem/hex8.c) */
+static void morph_box_grid(int nx, int ny, int nz, const double lo[3], const double h[3], double **xyz, int **conn, int *nn, int *ne) {
+    *nn = (nx + 1) * (ny + 1) * (nz + 1), *ne = nx * ny * nz;
+    *xyz = malloc(3 * (size_t)*nn * sizeof(double)), *conn = malloc(8 * (size_t)*ne * sizeof(int));
+    for (int k = 0; k <= nz; k++)
+        for (int j = 0; j <= ny; j++)
+            for (int i = 0; i <= nx; i++) {
+                int n = (k * (ny + 1) + j) * (nx + 1) + i;
+                (*xyz)[3 * n] = lo[0] + i * h[0], (*xyz)[3 * n + 1] = lo[1] + j * h[1], (*xyz)[3 * n + 2] = lo[2] + k * h[2];
+            }
+    int e = 0;
+    for (int k = 0; k < nz; k++)
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++, e++)
+                for (int a = 0; a < 8; a++) {
+                    int di = HEX8_XI[a][0] > 0, dj = HEX8_XI[a][1] > 0, dk = HEX8_XI[a][2] > 0;
+                    (*conn)[8 * e + a] = ((k + dk) * (ny + 1) + (j + dj)) * (nx + 1) + (i + di);
+                }
+}
+
+/* docs/contracts/lpbf-build.md section 17, case M (the morph helper, src/geom/stlmorph.c). Criteria written before the
+ * first run:
+ *   M1 a linear vector field is interpolated exactly: largest error over 400 points inside the grid <= 1e-12 of the field
+ *   M2 the trilinear field x y z (in the element space) likewise <= 1e-12
+ *   M3 the quadratic field x^2: the interpolation error equals the closed form (x - x0)(x1 - x) of its element within
+ *      1e-12 h^2, and its largest value over the element midpoints is h^2 / 4 within 1e-12
+ *   M4 a point 0.3 mm outside the grid takes the value at its projection onto the nearest element (a linear field, 1e-12)
+ *      and reports the distance 0.3 mm (1e-12)
+ *   M5 a point on a face shared by two elements goes to the preferred one, whichever that is
+ *   M6 the weld of a closed box soup (12 triangles) gives its 8 vertices
+ *   M7 placement round trip: a build-frame displacement taken back to the file frame and placed again gives the same
+ *      moved point (1e-15 m); a box morphed by a linear field, written as binary STL and read back, has every corner where
+ *      the field put it within float32 rounding (1e-6 of the box size) and is still watertight
+ *   M8 the box refined to edges of at most 1.5 mm: every edge at most that, the area and the enclosed volume unchanged
+ *      (1e-12 relative), and still watertight once written */
+static void test_lpbf_compensate_morph(void) {
+    printf("\n== LPBF compensation: the STL morph helper against closed forms\n");
+    const double lo[3] = {-2e-3, 1e-3, 0}, h[3] = {1e-3, 2e-3, 0.5e-3};
+    double *xyz;
+    int *conn, nn, ne;
+    morph_box_grid(4, 3, 2, lo, h, &xyz, &conn, &nn, &ne);
+    MorphGrid g;
+    bool init = morph_grid_init(&g, nn, ne, xyz, conn, NULL, NULL);
+    CHECK(init, "M0 the grid indexes its %d elements", ne);
+    if (!init) {
+        free(xyz), free(conn);
+        return;
+    }
+    const double A[9] = {1e-3, -2e-3, 0.5e-3, 3e-3, 0.7e-3, -1e-3, -0.4e-3, 2e-3, 1.5e-3}, b0[3] = {1e-5, -2e-5, 3e-5};
+    double *lin = malloc(3 * (size_t)nn * sizeof(double)), *tri = malloc((size_t)nn * sizeof(double)), *quad = malloc((size_t)nn * sizeof(double));
+    for (int n = 0; n < nn; n++) {
+        const double *x = xyz + 3 * n;
+        for (int k = 0; k < 3; k++) lin[3 * n + k] = A[3 * k] * x[0] + A[3 * k + 1] * x[1] + A[3 * k + 2] * x[2] + b0[k];
+        tri[n] = x[0] * x[1] * x[2];
+        quad[n] = x[0] * x[0];
+    }
+    unsigned seed = 12345u;
+    double e1 = 0, e2 = 0, e3 = 0, umax = 0, tmax = 0;
+    for (int i = 0; i < 400; i++) {
+        double p[3];
+        for (int k = 0; k < 3; k++) {
+            seed = seed * 1103515245u + 12345u;
+            double r = (double)((seed >> 8) & 0xffff) / 65535.0;
+            p[k] = lo[k] + r * (k == 0 ? 4 : k == 1 ? 3 : 2) * h[k];
+        }
+        MorphPoint mp;
+        if (!morph_locate(&g, p, 2, &mp)) {
+            e1 = INFINITY;
+            continue;
+        }
+        double v[3], t, q;
+        morph_eval(&g, &mp, lin, 3, v);
+        for (int k = 0; k < 3; k++) {
+            double ex = A[3 * k] * p[0] + A[3 * k + 1] * p[1] + A[3 * k + 2] * p[2] + b0[k];
+            e1 = fmax(e1, fabs(v[k] - ex)), umax = fmax(umax, fabs(ex));
+        }
+        morph_eval(&g, &mp, tri, 1, &t);
+        e2 = fmax(e2, fabs(t - p[0] * p[1] * p[2])), tmax = fmax(tmax, fabs(p[0] * p[1] * p[2]));
+        morph_eval(&g, &mp, quad, 1, &q);
+        double x0 = g.box[6 * mp.elem], x1 = g.box[6 * mp.elem + 3];
+        e3 = fmax(e3, fabs((q - p[0] * p[0]) - (p[0] - x0) * (x1 - p[0])));
+    }
+    CHECK(e1 <= 1e-12 * umax, "M1 linear field: largest error %.3g of %.3g", e1, umax);
+    CHECK(e2 <= 1e-12 * tmax, "M2 trilinear field: largest error %.3g of %.3g", e2, tmax);
+    CHECK(e3 <= 1e-12 * h[0] * h[0], "M3 quadratic field: error minus its closed form %.3g (h^2 = %.3g)", e3, h[0] * h[0]);
+    double mid_err = 0;
+    for (int i = 0; i < 4; i++) {
+        double p[3] = {lo[0] + (i + 0.5) * h[0], lo[1] + 1.3 * h[1], lo[2] + 0.7 * h[2]}, q;
+        MorphPoint mp;
+        morph_locate(&g, p, 2, &mp);
+        morph_eval(&g, &mp, quad, 1, &q);
+        mid_err = fmax(mid_err, fabs((q - p[0] * p[0]) - h[0] * h[0] / 4));
+    }
+    CHECK(mid_err <= 1e-12 * h[0] * h[0], "M3 at the midpoints the error is h^2/4 (%.3g off)", mid_err);
+    REPORT("M1 %.2e, M2 %.2e, M3 %.2e (relative to the field, the field, h^2)", e1 / umax, e2 / tmax, e3 / (h[0] * h[0]));
+    {
+        double p[3] = {lo[0] + 4 * h[0] + 0.3e-3, lo[1] + 1.5 * h[1], lo[2] + 0.5 * h[2]}, v[3];
+        MorphPoint mp;
+        bool f = morph_locate(&g, p, 2, &mp);
+        double pp[3] = {lo[0] + 4 * h[0], p[1], p[2]}, err = 0;
+        if (f) morph_eval(&g, &mp, lin, 3, v);
+        for (int k = 0; f && k < 3; k++)
+            err = fmax(err, fabs(v[k] - (A[3 * k] * pp[0] + A[3 * k + 1] * pp[1] + A[3 * k + 2] * pp[2] + b0[k])));
+        CHECK(f && err <= 1e-12 * umax && fabs(mp.dist - 0.3e-3) <= 1e-12,
+              "M4 outside the grid: value at the projection (error %.3g), distance %.6g mm", err, 1e3 * mp.dist);
+    }
+    morph_grid_free(&g);
+    {   /* M5: the lower layer against the upper one, on the face z = lo + h between them */
+        unsigned char *pref = calloc((size_t)ne, 1);
+        for (int e = 0; e < ne; e++) pref[e] = e >= ne / 2; /* the upper layer (k = 1) */
+        double p[3] = {lo[0] + 1.5 * h[0], lo[1] + 1.5 * h[1], lo[2] + h[2]};
+        MorphPoint mp;
+        bool ok = morph_grid_init(&g, nn, ne, xyz, conn, NULL, pref) && morph_locate(&g, p, 2, &mp) && mp.elem >= ne / 2 && mp.dist == 0;
+        morph_grid_free(&g);
+        for (int e = 0; e < ne; e++) pref[e] = e < ne / 2;
+        ok = ok && morph_grid_init(&g, nn, ne, xyz, conn, NULL, pref) && morph_locate(&g, p, 2, &mp) && mp.elem < ne / 2 && mp.dist == 0;
+        morph_grid_free(&g);
+        CHECK(ok, "M5 a point on a shared face goes to the preferred element, either way");
+        free(pref);
+    }
+    free(lin), free(tri), free(quad), free(xyz), free(conn);
+    /* M6, M7: a box in a file frame (mm, rotated 90 degrees about z), placed in a build frame in metres */
+    Mesh box;
+    mesh_init(&box);
+    vec3 c8[8];
+    for (int i = 0; i < 8; i++) c8[i] = (vec3){(i & 1) ? 20.0f : 0.0f, (i & 2) ? 6.0f : 0.0f, (i & 4) ? 4.0f : 0.0f};
+    mesh_add_quad(&box, c8[0], c8[2], c8[3], c8[1]);
+    mesh_add_quad(&box, c8[4], c8[5], c8[7], c8[6]);
+    mesh_add_quad(&box, c8[0], c8[1], c8[5], c8[4]);
+    mesh_add_quad(&box, c8[2], c8[6], c8[7], c8[3]);
+    mesh_add_quad(&box, c8[0], c8[4], c8[6], c8[2]);
+    mesh_add_quad(&box, c8[1], c8[3], c8[7], c8[5]);
+    StlSoup soup = {0};
+    double *V = NULL;
+    int *corner = NULL;
+    bool ok = stl_soup_from_mesh(&box, &soup);
+    int nv = ok ? stl_soup_weld(&soup, &V, &corner) : -1;
+    bool weld_ok = nv == 8;
+    for (size_t i = 0; weld_ok && i < 3 * soup.ntri; i++)
+        for (int k = 0; k < 3; k++) weld_ok &= V[3 * (size_t)corner[i] + (size_t)k] == soup.v[3 * i + (size_t)k];
+    CHECK(soup.ntri == 12 && weld_ok, "M6 the weld of the box gives %d vertices (8), every corner on its vertex", nv);
+    const double R[9] = {0, -1, 0, 1, 0, 0, 0, 0, 1}, t[3] = {0.01, -0.02, 0.0}, scale = 1e-3;
+    /* the linear build-frame field m(b) = G b + c, in metres */
+    const double G[9] = {2e-3, 0, -1e-3, 0, -3e-3, 0, 4e-3, 1e-3, 0}, cc[3] = {1e-4, -2e-4, 5e-5};
+    double rt = 0;
+    StlSoup moved = {soup.ntri, malloc(9 * soup.ntri * sizeof(double))};
+    double *expect = malloc(9 * soup.ntri * sizeof(double));
+    for (size_t i = 0; i < 3 * soup.ntri; i++) {
+        double bpt[3], m[3], mf[3], back[3], xf[3];
+        stl_point_to_build(R, t, scale, soup.v + 3 * i, bpt);
+        for (int k = 0; k < 3; k++) m[k] = G[3 * k] * bpt[0] + G[3 * k + 1] * bpt[1] + G[3 * k + 2] * bpt[2] + cc[k];
+        stl_vector_to_file(R, scale, m, mf);
+        for (int k = 0; k < 3; k++) xf[k] = soup.v[3 * i + (size_t)k] + mf[k], moved.v[3 * i + (size_t)k] = xf[k], expect[3 * i + (size_t)k] = xf[k];
+        stl_point_to_build(R, t, scale, xf, back);
+        for (int k = 0; k < 3; k++) rt = fmax(rt, fabs(back[k] - (bpt[k] + m[k])));
+    }
+    CHECK(rt <= 1e-15, "M7 placement round trip: the moved point placed again is off by %.3g m", rt);
+    char path[600], err[256];
+    tmpdir_path("morph_box.stl", path, sizeof path);
+    bool w = stl_soup_write(path, &moved, "mechtest morph", err, sizeof err);
+    Mesh back;
+    mesh_init(&back);
+    bool r = w && mesh_load_stl(path, &back, err, sizeof err);
+    double werr = 0;
+    for (size_t i = 0; r && i < 3 * soup.ntri && i < 3 * (size_t)back.tri_count; i++) {
+        werr = fmax(werr, fabs(back.pos[i].x - expect[3 * i]));
+        werr = fmax(werr, fabs(back.pos[i].y - expect[3 * i + 1]));
+        werr = fmax(werr, fabs(back.pos[i].z - expect[3 * i + 2]));
+    }
+    MeshStats ms;
+    memset(&ms, 0, sizeof ms);
+    if (r) mesh_compute_stats(&back, &ms);
+    CHECK(r && back.tri_count == soup.ntri && werr <= 1e-6 * 20.0 && ms.watertight,
+          "M7 the morphed box written and read back: %u triangles, largest corner error %.3g mm, watertight %d", back.tri_count, werr, ms.watertight);
+    REPORT("M7 round trip %.2e m, STL corners within %.2e mm, volume %.4f mm3 (the box 480 mm3, the field changes it)", rt, werr, ms.volume);
+    remove(path);
+    {
+        double a0 = 0, v0 = 0, a1 = 0, v1 = 0, emax = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1 && !stl_soup_refine(&soup, 1.5, 100000)) break;
+            double A2 = 0, V6 = 0;
+            for (size_t i = 0; i < soup.ntri; i++) {
+                const double *P = soup.v + 9 * i, *Q = P + 3, *S = P + 6;
+                double u[3] = {Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]}, w2[3] = {S[0] - P[0], S[1] - P[1], S[2] - P[2]};
+                double cr[3] = {u[1] * w2[2] - u[2] * w2[1], u[2] * w2[0] - u[0] * w2[2], u[0] * w2[1] - u[1] * w2[0]};
+                A2 += sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+                V6 += P[0] * (Q[1] * S[2] - Q[2] * S[1]) - P[1] * (Q[0] * S[2] - Q[2] * S[0]) + P[2] * (Q[0] * S[1] - Q[1] * S[0]);
+                if (pass == 1)
+                    for (int e = 0; e < 3; e++) {
+                        const double *x = P + 3 * e, *y = P + 3 * ((e + 1) % 3);
+                        emax = fmax(emax, sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])));
+                    }
+            }
+            if (pass == 0) a0 = A2 / 2, v0 = V6 / 6;
+            else a1 = A2 / 2, v1 = V6 / 6;
+        }
+        tmpdir_path("refined_box.stl", path, sizeof path);
+        Mesh rb;
+        mesh_init(&rb);
+        bool rw = stl_soup_write(path, &soup, "mechtest refine", err, sizeof err) && mesh_load_stl(path, &rb, err, sizeof err);
+        MeshStats rs;
+        memset(&rs, 0, sizeof rs);
+        if (rw) mesh_compute_stats(&rb, &rs);
+        CHECK(soup.ntri > 12 && emax <= 1.5 && fabs(a1 - a0) <= 1e-12 * a0 && fabs(v1 - v0) <= 1e-12 * fabs(v0) && rw && rs.watertight,
+              "M8 refined to %zu triangles: longest edge %.4f mm (<= 1.5), area %.12g against %.12g, volume %.12g against %.12g, watertight %d",
+              soup.ntri, emax, a1, a0, v1, v0, rs.watertight);
+        REPORT("M8 %zu triangles, longest edge %.4f mm, area and volume kept to %.1e and %.1e", soup.ntri, emax, fabs(a1 - a0) / a0,
+               fabs(v1 - v0) / fabs(v0));
+        remove(path);
+        mesh_free(&rb);
+    }
+    mesh_free(&back), mesh_free(&box);
+    stl_soup_free(&soup), stl_soup_free(&moved);
+    free(V), free(corner), free(expect);
+}
+
+/* ---------------------------------------------------------------- the build's supernodal Cholesky (docs/contracts/lpbf-build.md section 18, C1)
+ * Against chol_factor, a separate implementation, on the assembled stiffness of a voxel box on its plate: the solutions
+ * agree within 1e-10 relative in the largest component, the residual is at most 1e-12 of the right-hand side, the two
+ * count the same nonzeros of L, one thread and eight give the same bits, and a box held nowhere is refused. */
+static double sn_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+typedef struct {
+    CsrMatrix K;
+    int neq, *perm, *perm2; /* solid.c's ordering, and the plane-cut dissection of snchol_nd_nodes */
+    double *b;
+} SnSystem;
+
+static bool sn_box_system(int nx, int ny, int nz, bool held, SnSystem *S) {
+    memset(S, 0, sizeof *S);
+    BoxMesh b = box_hex(nx, ny, nz, 0.02, 0.012, 0.016, 7800);
+    int *eq = malloc(3 * (size_t)b.nn * sizeof(int)), *dofs = malloc(24 * (size_t)b.ne * sizeof(int));
+    char err[256];
+    bool ok = eq && dofs;
+    for (int n = 0; ok && n < b.nn; n++)
+        for (int k = 0; k < 3; k++) eq[3 * n + k] = held && n <= bnode(&b, b.nx, b.ny, 0) ? -1 : S->neq++;
+    for (int e = 0; ok && e < b.ne; e++)
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) dofs[24 * e + 3 * a + k] = eq[3 * b.conn[8 * e + a] + k];
+    ok = ok && csr_from_elements(&S->K, S->neq, b.ne, 24, dofs, err, sizeof err);
+    double D[6][6], X[8][3], Ke[576];
+    isotropic_D(200e9, 0.3, D);
+    for (int e = 0; ok && e < b.ne; e++) {
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) X[a][k] = b.xyz[3 * b.conn[8 * e + a] + k];
+        ok = hex8_stiffness(X, D, HEX8_INCOMPATIBLE, Ke, NULL);
+        csr_add_element(&S->K, 24, dofs + 24 * e, Ke);
+    }
+    /* the node graph of the matrix, and solid.c's ordering on it */
+    int64_t *adjp = calloc((size_t)b.nn + 1, sizeof(int64_t));
+    int *adj = malloc(27 * (size_t)b.nn * sizeof(int));
+    S->perm = malloc((size_t)(S->neq ? S->neq : 1) * sizeof(int));
+    S->b = malloc((size_t)(S->neq ? S->neq : 1) * sizeof(double));
+    ok = ok && adjp && adj && S->perm && S->b;
+    for (int n = 0; ok && n < b.nn; n++) {
+        int i = n % (nx + 1), j = (n / (nx + 1)) % (ny + 1), k = n / ((nx + 1) * (ny + 1));
+        int64_t w = adjp[n];
+        for (int dk = -1; dk <= 1; dk++)
+            for (int dj = -1; dj <= 1; dj++)
+                for (int di = -1; di <= 1; di++) {
+                    int ii = i + di, jj = j + dj, kk = k + dk;
+                    if ((di || dj || dk) && ii >= 0 && ii <= nx && jj >= 0 && jj <= ny && kk >= 0 && kk <= nz) adj[w++] = bnode(&b, ii, jj, kk);
+                }
+        adjp[n + 1] = w;
+    }
+    ok = ok && nested_dissection_order(b.nn, b.xyz, adjp, adj, eq, S->neq, S->perm, err, sizeof err);
+    int *order = malloc((size_t)b.nn * sizeof(int)), cnt = 0, w = 0;
+    S->perm2 = malloc((size_t)(S->neq ? S->neq : 1) * sizeof(int));
+    ok = ok && order && S->perm2 && snchol_nd_nodes(b.nn, b.xyz, adjp, adj, NULL, order, &cnt, err, sizeof err) && cnt == b.nn;
+    for (int i = 0; ok && i < cnt; i++)
+        for (int k = 0; k < 3; k++)
+            if (eq[3 * order[i] + k] >= 0) S->perm2[w++] = eq[3 * order[i] + k];
+    ok = ok && w == S->neq;
+    free(order);
+    for (int q = 0; ok && q < S->neq; q++) S->b[q] = sin(0.7 * q) + 0.3 * cos(1.3 * q);
+    free(adjp), free(adj), free(eq), free(dofs), free(b.xyz), free(b.rho), free(b.conn);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------------------------------ the thermal history */
+/* lpbf-build.md section 23: the layer-lumped thermal history, the FFF engine's thermal half with its mechanics off
+ * (V23a to V23d drive fff_simulate, V23e the LPBF adapter). The material values are test values, not material data. */
+
+static bool th_all(int i, int j, int k) { return true; }
+
+static FffMaterial th_material(double k, double rho, double cp) {
+    FffMaterial m;
+    memset(&m, 0, sizeof m);
+    m.k = const_table(k), m.rho = const_table(rho), m.cp = const_table(cp);
+    return m;
+}
+
+static FffProcess th_process(double layer, double T0, double Tp, double Tg, double h, double dwell, int S) {
+    FffProcess P;
+    memset(&P, 0, sizeof P);
+    P.layer_height = layer, P.T_nozzle = T0, P.T_bed = Tp, P.T_ambient = Tg, P.h_conv = h, P.radiation = false;
+    P.deposition_rate = INFINITY, P.min_layer_time = 0, P.thermal_substeps = S, P.thermal_only = true, P.layer_dwell = dwell;
+    return P;
+}
+
+/* V23a: the block's volume mean at every thermal step against the lumped closed form */
+typedef struct ThLumped {
+    const FffMesh *M;
+    const int *band;
+    double t_birth, tau, T0, Tg, worst, tmin, tmax;
+    int checked;
+} ThLumped;
+
+static void th_lumped_step(double time, const double *T, const unsigned char *active, void *ctx) {
+    ThLumped *q = ctx;
+    double t = time - q->t_birth;
+    if (t < q->tmin * q->tau - 1e-12 || t > q->tmax * q->tau + 1e-9) return;
+    double s = 0;
+    int n = 0;
+    for (int e = 0; e < q->M->nelems; e++) {
+        if (q->band[e] >= 0 || !active[e]) continue;
+        for (int a = 0; a < 8; a++) s += T[q->M->conn[8 * e + a]] / 8;
+        n++;
+    }
+    double mean = s / n, closed = q->Tg + (q->T0 - q->Tg) * exp(-t / q->tau);
+    q->worst = fmax(q->worst, fabs(mean - closed) / (q->T0 - q->Tg));
+    q->checked++;
+}
+
+/* V23b: the top and the volume mean of a column deposited at once, against the slab's Fourier series */
+typedef struct ThSlab {
+    const FffMesh *M;
+    double L, alpha, tau1, T0, Tp, worst_top, worst_mean;
+    int checked;
+} ThSlab;
+
+static void th_slab_series(double L, double alpha, double t, double *top, double *mean) {
+    *top = *mean = 0;
+    for (int m = 0; m < 2000; m++) {
+        double lm = (2 * m + 1) * M_PI / (2 * L), d = exp(-lm * lm * alpha * t);
+        *top += 4 / ((2 * m + 1) * M_PI) * (m % 2 ? -1 : 1) * d;
+        *mean += 8 / ((2 * m + 1) * (2 * m + 1) * M_PI * M_PI) * d;
+    }
+}
+
+static void th_slab_step(double time, const double *T, const unsigned char *active, void *ctx) {
+    ThSlab *q = ctx;
+    if (time < 0.05 * q->tau1 - 1e-12) return;
+    const FffMesh *M = q->M;
+    double top = 0, s = 0;
+    int nt = 0;
+    for (int n = 0; n < M->nnodes; n++)
+        if (fabs(M->xyz[3 * n + 2] - q->L) < 1e-12) top += T[n], nt++;
+    for (int e = 0; e < M->nelems; e++)
+        for (int a = 0; a < 8; a++) s += T[M->conn[8 * e + a]] / 8;
+    top /= nt, s /= M->nelems;
+    double ct, cm;
+    th_slab_series(q->L, q->alpha, time, &ct, &cm);
+    double dT = q->T0 - q->Tp;
+    q->worst_top = fmax(q->worst_top, fabs(top - (q->Tp + dT * ct)) / dT);
+    q->worst_mean = fmax(q->worst_mean, fabs(s - (q->Tp + dT * cm)) / dT);
+    q->checked++;
+}
+
+/* V23c and V23d: at the end of each layer (the next one arrives), the column's top and the ledger */
+typedef struct ThColumn {
+    const FffMesh *M;
+    double rho, cp, T0, Tref, Vlayer;
+    int layers;
+    double top[64];
+    double worst_dep, worst_bal; /* V23d */
+} ThColumn;
+
+static bool th_column_frame(const FffFrame *fr, void *ctx) {
+    ThColumn *q = ctx;
+    if (strcmp(fr->stage, "layer cooled") || fr->layer < 0 || fr->layer >= 64) return true;
+    const FffMesh *M = q->M;
+    double zt = -INFINITY, top = 0, stored = 0;
+    int nt = 0;
+    for (int e = 0; e < M->nelems; e++) {
+        if (!fr->active[e]) continue;
+        double X[8][3], mean = 0;
+        for (int a = 0; a < 8; a++) {
+            int n = M->conn[8 * e + a];
+            for (int k = 0; k < 3; k++) X[a][k] = M->xyz[3 * n + k];
+            zt = fmax(zt, M->xyz[3 * n + 2]);
+            mean += fr->T[n] / 8;
+        }
+        stored += q->rho * q->cp * hex8_volume(X) * (mean - q->Tref);
+    }
+    for (int n = 0; n < M->nnodes; n++)
+        if (fabs(M->xyz[3 * n + 2] - zt) < 1e-12) top += fr->T[n], nt++;
+    q->top[fr->layer] = top / nt;
+    q->layers = fr->layer + 1;
+    double closed = (fr->layer + 1) * q->rho * q->cp * q->Vlayer * (q->T0 - q->Tref), dep = fr->sum->deposition_heat;
+    q->worst_dep = fmax(q->worst_dep, fabs(dep - closed) / closed);
+    q->worst_bal = fmax(q->worst_bal, fabs(stored + fr->sum->bed_heat + fr->sum->air_heat - dep) / dep);
+    return true;
+}
+
+/* the reference of V23c: the growing column in 1D, finite differences on `cpl` cells per layer (node weights h, h/2 at the
+ * ends), backward Euler in the enthalpy form with Picard iterations on the secant capacity, `steps` uniform steps per layer;
+ * k(T) = k0 + k1 x and cp(T) = c0 + c1 x with x = T - Tlo (per volume: rho cp). A new layer's nodes start at T0 and the node
+ * it shares takes the mean of its old enthalpy and the new material's (its weight doubles) */
+typedef struct ThProps {
+    double rho, k0, k1, c0, c1, Tlo;
+} ThProps;
+static double th_H(const ThProps *p, double T) { double x = T - p->Tlo; return p->rho * (p->c0 * x + 0.5 * p->c1 * x * x); }
+static double th_k(const ThProps *p, double T) { return p->k0 + p->k1 * (T - p->Tlo); }
+static double th_Hinv(const ThProps *p, double H) {
+    double h = H / p->rho;
+    if (p->c1 == 0) return p->Tlo + h / p->c0;
+    return p->Tlo + (-p->c0 + sqrt(p->c0 * p->c0 + 2 * p->c1 * h)) / p->c1;
+}
+
+static void th_fd_column(const ThProps *p, int N, int cpl, double Ls, double tl, int steps, double T0, double Tp, double *tops) {
+    int nmax = N * cpl + 1;
+    double *T = malloc((size_t)nmax * sizeof(double)), *T1 = malloc((size_t)nmax * sizeof(double)), *H0 = malloc((size_t)nmax * sizeof(double));
+    double *a = malloc((size_t)nmax * sizeof(double)), *b = malloc((size_t)nmax * sizeof(double)), *c = malloc((size_t)nmax * sizeof(double));
+    double *r = malloc((size_t)nmax * sizeof(double)), *w = malloc((size_t)nmax * sizeof(double)), *kf = malloc((size_t)nmax * sizeof(double));
+    double h = Ls / cpl, dt = tl / steps;
+    int n = 1;
+    T[0] = Tp;
+    for (int l = 0; l < N; l++) {
+        if (n > 1) T[n - 1] = th_Hinv(p, 0.5 * (th_H(p, T[n - 1]) + th_H(p, T0))); /* the shared node */
+        for (int i = n; i < n + cpl; i++) T[i] = T0;
+        n += cpl;
+        for (int i = 0; i < n; i++) w[i] = (i == n - 1) ? h / 2 : h;
+        for (int s = 0; s < steps; s++) {
+            for (int i = 0; i < n; i++) H0[i] = th_H(p, T[i]), T1[i] = T[i];
+            for (int it = 0; it < 200; it++) {
+                for (int i = 0; i + 1 < n; i++) kf[i] = th_k(p, 0.5 * (T1[i] + T1[i + 1])) / h;
+                for (int i = 1; i < n; i++) { /* node 0 is held */
+                    double d = T1[i] - T[i];
+                    double cs = fabs(d) > 1e-9 ? (th_H(p, T1[i]) - H0[i]) / d : p->rho * (p->c0 + p->c1 * (T1[i] - p->Tlo));
+                    double m = cs * w[i] / dt;
+                    a[i] = -kf[i - 1], b[i] = m + kf[i - 1] + (i + 1 < n ? kf[i] : 0), c[i] = i + 1 < n ? -kf[i] : 0;
+                    r[i] = m * T[i];
+                }
+                a[1] = 0, r[1] += kf[0] * Tp;
+                for (int i = 2; i < n; i++) { /* Thomas */
+                    double f = a[i] / b[i - 1];
+                    b[i] -= f * c[i - 1], r[i] -= f * r[i - 1];
+                }
+                double change = 0, x = r[n - 1] / b[n - 1];
+                change = fabs(x - T1[n - 1]), T1[n - 1] = x;
+                for (int i = n - 2; i >= 1; i--) {
+                    x = (r[i] - c[i] * T1[i + 1]) / b[i];
+                    change = fmax(change, fabs(x - T1[i])), T1[i] = x;
+                }
+                if (change < 1e-10) break;
+            }
+            for (int i = 1; i < n; i++) T[i] = T1[i];
+        }
+        tops[l] = T[n - 1];
+    }
+    free(T), free(T1), free(H0), free(a), free(b), free(c), free(r), free(w), free(kf);
+}
+
+/* V23e: the per-layer rows of a run, as the adapter computes them, from fff_simulate driven directly */
+typedef struct ThRows {
+    const FffMesh *M;
+    const int *dep;
+    double top_mean[16], top_max[16], top_spread[16], top_x[16], part_max[16], deposited[16], plate[16];
+    int layers;
+} ThRows;
+
+static bool th_rows_frame(const FffFrame *fr, void *ctx) {
+    ThRows *q = ctx;
+    if (strcmp(fr->stage, "layer cooled") || fr->layer < 0 || fr->layer >= 16) return true;
+    const FffMesh *M = q->M;
+    int *nbr = fff_face_neighbours(M);
+    double area = 0, ts = 0, tmax = -INFINITY, tmin = INFINITY, pmax = -INFINITY, tx = NAN;
+    for (int e = 0; e < M->nelems; e++) {
+        if (!fr->active[e]) continue;
+        for (int a = 0; a < 8; a++) pmax = fmax(pmax, fr->T[M->conn[8 * e + a]]);
+        if (q->dep[e] != fr->layer) continue;
+        int f = lpbf_hex_face(M->xyz, M->conn, e, +1), o = nbr[6 * e + f];
+        if (o >= 0 && fr->active[o]) continue;
+        double X[8][3], zero[3] = {0, 0, 0}, fe[24], ar = 0, nrm[3], fm = 0;
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) X[a][k] = M->xyz[3 * M->conn[8 * e + a] + k];
+        hex8_face_load(X, f, zero, fe, &ar, nrm);
+        for (int i = 0; i < 4; i++) {
+            int n = M->conn[8 * e + HEX8_FACE_NODES[f][i]];
+            fm += fr->T[n] / 4, tmin = fmin(tmin, fr->T[n]);
+            if (fr->T[n] > tmax) tmax = fr->T[n], tx = M->xyz[3 * n];
+        }
+        area += ar, ts += ar * fm;
+    }
+    free(nbr);
+    int k = fr->layer;
+    q->top_mean[k] = ts / area, q->top_max[k] = tmax, q->top_spread[k] = tmax - tmin, q->top_x[k] = tx, q->part_max[k] = pmax;
+    q->deposited[k] = fr->sum->deposition_heat, q->plate[k] = fr->sum->bed_heat;
+    q->layers = k + 1;
+    return true;
+}
+
+/* ---- V23h: the review of the thermal history (lpbf-build.md section 23.8) ---- */
+
+/* the bridge of V23e as the adapter takes it, with its values */
+static LpbfCase *th_bridge_case(VoxMesh *v) {
+    const double h = 1e-3;
+    *v = vox_mesh(12, 4, 6, h, bridge_cell);
+    LpbfCase *lc = process_case(v->nn, v->ne, v->xyz, v->conn, h, NULL);
+    LpbfThermalSettings *ts = &lc->s.thermal;
+    ts->on = true, ts->T_dep = 1500, ts->T_plate = 300, ts->film = 0, ts->T_gas = NAN, ts->layer_time = 5, ts->printed_layer = h;
+    ts->substeps = 16, ts->report_above = NAN;
+    snprintf(ts->prov, sizeof ts->prov, "user"), snprintf(ts->source, sizeof ts->source, "V23h test values");
+    LpbfThermal *th = &lc->thermal;
+    th->k = const_table(20), th->rho = const_table(8000), th->cp = const_table(500), th->n_printed = 1, th->T_ref = 300, th->solidus_k = NAN;
+    return lc;
+}
+
+static int th_rows_done(const LpbfThermal *th) {
+    int n = 0;
+    for (int k = 0; th->rows && k < th->layers; k++) n += th->rows[k].done;
+    return n;
+}
+
+static int th_node_at(const VoxMesh *v, double x, double y, double z) {
+    for (int n = 0; n < v->nn; n++)
+        if (fabs(v->xyz[3 * n] - x) < 1e-9 && fabs(v->xyz[3 * n + 1] - y) < 1e-9 && fabs(v->xyz[3 * n + 2] - z) < 1e-9) return n;
+    return -1;
+}
+
+/* V23h (i): a job that waits for its cancel, then runs the history with it and returns as lpbf_job_run does */
+typedef struct ThCancel {
+    LpbfCase *lc;
+    atomic_int started;
+    bool ok;
+    char err[320];
+} ThCancel;
+
+static bool th_cancel_run(Job *job, void *data, char *code, size_t codelen, char *err, size_t errlen) {
+    ThCancel *q = data;
+    atomic_store(&q->started, 1);
+    for (int i = 0; i < 60000 && !job_cancel_requested(job); i++) usleep(1000);
+    q->ok = lpbf_thermal_run(q->lc, job, q->err, sizeof q->err);
+    if (!q->ok && job_cancel_requested(job)) {
+        snprintf(code, codelen, "CANCELLED");
+        snprintf(err, errlen, "cancelled during the thermal history");
+        return false;
+    }
+    if (!q->ok) {
+        snprintf(code, codelen, "SOLVER_FAILED");
+        snprintf(err, errlen, "%s", q->err);
+    }
+    return q->ok;
+}
+
+/* V23h (iii): lpbf_thermal_parse on params; true when accepted, else the error message in msg */
+static bool th_parse(const char *json, char *msg, size_t cap) {
+    JsonError je;
+    memset(&je, 0, sizeof je);
+    JsonValue *p = json_parse(json, strlen(json), NULL, &je);
+    OpResult out;
+    memset(&out, 0, sizeof out);
+    LpbfThermalSettings ts;
+    bool ok = p && lpbf_thermal_parse(p, &out, &ts, 1e-3, 0);
+    snprintf(msg, cap, "%s", p ? json_get_str(out.error, "message", "") : je.message);
+    op_result_free(&out);
+    json_free(p);
+    return ok;
+}
+
+static void test_lpbf_thermal_review(void) {
+    char err[320] = "";
+    /* (i) a cancel requested before the run: it stops at the engine's first frame, and the job ends cancelled */
+    {
+        VoxMesh v;
+        LpbfCase *lc = th_bridge_case(&v);
+        JobManager *jm = jobs_create();
+        char id[64] = "";
+        if (jm) jobs_new_id(jm, id, sizeof id);
+        ThCancel q;
+        memset(&q, 0, sizeof q);
+        q.lc = lc;
+        atomic_init(&q.started, 0);
+        JobSpec js = {id, "lpbf_build", "V23h cancel", "", "v23h-cancel", "", "", 0, &q, th_cancel_run, NULL};
+        bool sub = jm && jobs_submit(jm, &js, err, sizeof err);
+        for (int i = 0; sub && i < 60000 && !atomic_load(&q.started); i++) usleep(1000);
+        JobState jst = JOB_QUEUED;
+        bool canc = sub && jobs_cancel(jm, id, &jst);
+        JsonValue *st = sub ? jobs_status_json(jm, id, 60) : NULL;
+        char state[32];
+        snprintf(state, sizeof state, "%s", json_get_str(st, "state", "none"));
+        const LpbfThermal *th = &lc->thermal;
+        REPORT("V23h (i) a job cancelled before its run calls lpbf_thermal_run: run returned %s, %d of %d layers done, ran %s, failed %s, "
+               "error \"%s\"; the job %s", q.ok ? "true" : "false", th_rows_done(th), th->layers, th->ran ? "true" : "false",
+               th->failed ? "true" : "false", th->error, state);
+        CHECK(sub && canc && !q.ok && th_rows_done(th) == 0 && !th->ran && th->failed && strstr(th->error, "cancelled") &&
+              strstr(th->error, "layer 1 of 6") && !strcmp(state, "cancelled"),
+              "V23h (i): the cancel stops the history at the engine's first frame (no layer done, ran false, the error naming the cancel) and "
+              "the job ends cancelled (%s, %s)", state, th->error);
+        json_free(st);
+        if (jm) jobs_destroy(jm);
+        lpbf_thermal_free(lc);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+    /* (ii) the plan's layers against the build's */
+    {
+        VoxMesh v;
+        LpbfCase *lc = th_bridge_case(&v);
+        LpbfThermal *th = &lc->thermal;
+        bool ok0 = lpbf_thermal_run(lc, NULL, err, sizeof err);
+        int L0 = th->layers;
+        LpbfThermalRow ref[8];
+        memset(ref, 0, sizeof ref);
+        if (ok0 && L0 <= 8) memcpy(ref, th->rows, (size_t)L0 * sizeof *ref);
+        double dep0 = th->deposition_heat, plate0 = th->plate_heat, stored0 = th->stored_heat;
+        double *lx = malloc(3 * (size_t)v.nn * sizeof(double));
+        /* (a) layer positions equal to the nodes */
+        memcpy(lx, v.xyz, 3 * (size_t)v.nn * sizeof(double));
+        lc->layer_xyz = lx;
+        bool oka = lpbf_thermal_run(lc, NULL, err, sizeof err);
+        bool same = oka && ok0 && th->layers == L0 && L0 == 6 && memcmp(th->rows, ref, (size_t)L0 * sizeof *ref) == 0 &&
+                    th->deposition_heat == dep0 && th->plate_heat == plate0 && th->stored_heat == stored0;
+        CHECK(same, "V23h (ii)(a): with layer positions equal to the nodes the history runs, its rows and ledger equal to the last bit (%s)", err);
+        /* (b) every z doubled: twelve build layers */
+        for (int n = 0; n < v.nn; n++) lx[3 * n + 2] = 2 * v.xyz[3 * n + 2];
+        bool okb = lpbf_thermal_run(lc, NULL, err, sizeof err);
+        REPORT("V23h (ii)(b) layer positions with z doubled: %s", err);
+        CHECK(!okb && strstr(err, "6 simulation layers") && strstr(err, "build 12") && !th->ran && th->failed && th_rows_done(th) == 0,
+              "V23h (ii)(b): refused, naming the plan's 6 layers and the build's 12, ran false (%s)", err);
+        /* (c) the node at (1, 1, 3) mm raised by 4.8 mm: its elements built a layer later than the plan deposits them */
+        memcpy(lx, v.xyz, 3 * (size_t)v.nn * sizeof(double));
+        int nc = th_node_at(&v, 1e-3, 1e-3, 3e-3);
+        if (nc >= 0) lx[3 * nc + 2] += 4.8e-3;
+        bool okc = nc >= 0 && lpbf_thermal_run(lc, NULL, err, sizeof err);
+        REPORT("V23h (ii)(c) node %d at (1, 1, 3) mm raised by 4.8 mm: %s", nc, err);
+        CHECK(nc >= 0 && !okc && strstr(err, "before its build layer") && !th->ran && th->failed && th_rows_done(th) == 0,
+              "V23h (ii)(c): refused, naming an element deposited before its build layer, ran false (%s)", err);
+        /* (d) the node at (6, 1, 5) mm lowered by 4.8 mm: its elements built a layer earlier */
+        memcpy(lx, v.xyz, 3 * (size_t)v.nn * sizeof(double));
+        int nd = th_node_at(&v, 6e-3, 1e-3, 5e-3);
+        if (nd >= 0) lx[3 * nd + 2] -= 4.8e-3;
+        bool okd = nd >= 0 && lpbf_thermal_run(lc, NULL, err, sizeof err);
+        REPORT("V23h (ii)(d) node %d at (6, 1, 5) mm lowered by 4.8 mm: %s", nd, err);
+        CHECK(nd >= 0 && !okd && strstr(err, "after their build layer") && strstr(err, "counts 0 late") && !th->ran && th->failed &&
+                  th_rows_done(th) == 0,
+              "V23h (ii)(d): refused, naming the elements deposited after their build layer against the plan's 0 late, ran false (%s)", err);
+        lc->layer_xyz = NULL;
+        free(lx);
+        lpbf_thermal_free(lc);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+    /* (iii) a temperature without its unit */
+    {
+        static const char *const KEY[4] = {"plate_temperature", "deposition_temperature", "gas_temperature", "report_above"};
+        static const char *const BARE[4] = {"80", "1533.15", "313.15", "500"};
+        char msg[600], js[1200];
+        int refused = 0;
+        for (int i = 0; i < 4; i++) {
+            snprintf(js, sizeof js,
+                     "{\"thermal_history\": {\"deposition_temperature\": %s, \"plate_temperature\": %s, \"layer_time\": \"0.2 s\", "
+                     "\"printed_layer_thickness\": \"0.04 mm\", \"film_coefficient\": \"20 W/(m^2 K)\", \"gas_temperature\": %s, "
+                     "\"report_above\": %s, \"provenance\": \"user\", \"source\": \"V23h test values\"}}",
+                     i == 1 ? BARE[1] : "\"1260 degC\"", i == 0 ? BARE[0] : "\"80 degC\"", i == 2 ? BARE[2] : "\"40 degC\"",
+                     i == 3 ? BARE[3] : "\"300 degC\"");
+            bool ok = th_parse(js, msg, sizeof msg);
+            REPORT("V23h (iii) %s as the bare number %s: %s", KEY[i], BARE[i], ok ? "accepted" : msg);
+            refused += !ok && strstr(msg, KEY[i]) && strstr(msg, "unit");
+        }
+        snprintf(js, sizeof js,
+                 "{\"thermal_history\": {\"deposition_temperature\": \"1260 degC\", \"plate_temperature\": \"353.15 K\", \"layer_time\": "
+                 "\"0.2 s\", \"printed_layer_thickness\": \"0.04 mm\", \"film_coefficient\": \"20 W/(m^2 K)\", \"gas_temperature\": "
+                 "\"40 degC\", \"report_above\": \"300 degC\", \"provenance\": \"user\", \"source\": \"V23h test values\"}}");
+        bool okall = th_parse(js, msg, sizeof msg);
+        CHECK(refused == 4 && okall, "V23h (iii): each of the four temperatures as a bare number refused naming its key and the unit (%d of 4), "
+              "the same request with units accepted (%s)", refused, okall ? "accepted" : msg);
+    }
+    /* (iv) a plate node released: refused at case build; the run fails and the summary's warnings say so */
+    {
+        VoxMesh v;
+        LpbfCase *lc = th_bridge_case(&v);
+        int n0 = -1;
+        for (int n = 0; n < v.nn && n0 < 0; n++)
+            if (lc->c.fixed[n]) n0 = n;
+        if (n0 >= 0) lc->c.fixed[n0] = 0;
+        JsonValue *errors = json_array(), *warnings = json_array(), *sw = json_array(), *res = json_object();
+        bool chk = lpbf_thermal_check(lc, NULL, errors, warnings);
+        char *etxt = json_dump(errors, 0, NULL, NULL);
+        bool okr = lpbf_thermal_run(lc, NULL, err, sizeof err);
+        lpbf_thermal_json(lc, res, sw);
+        JsonValue *tj = json_get(res, "thermal_history"), *w0 = json_at(sw, 0);
+        REPORT("V23h (iv) plate node %d released: lpbf_thermal_check %s (%s); run %s: %s; summary warnings %zu, the first %s",
+               n0, chk ? "accepted" : "refused", etxt ? etxt : "", okr ? "ran" : "failed", err, json_len(sw), json_get_str(w0, "code", "none"));
+        CHECK(n0 >= 0 && !chk && etxt && strstr(etxt, "plate") && strstr(etxt, "PRECONDITION"),
+              "V23h (iv): lpbf_thermal_check refuses a released plate node, naming the plate (%s)", etxt ? etxt : "");
+        CHECK(!okr && lc->thermal.failed && !lc->thermal.ran && json_len(sw) == 1 && !strcmp(json_get_str(w0, "code", ""), "THERMAL_HISTORY_FAILED") &&
+                  strstr(json_get_str(w0, "message", ""), lc->thermal.error) && json_get_bool(tj, "ran", true) == false &&
+                  !strcmp(json_get_str(tj, "error", ""), lc->thermal.error),
+              "V23h (iv): the run fails, THERMAL_HISTORY_FAILED carries its error into the summary's warnings, results.thermal_history says "
+              "ran false with it");
+        free(etxt);
+        json_free(errors), json_free(warnings), json_free(sw), json_free(res);
+        lpbf_thermal_free(lc);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+}
+
+static void test_lpbf_thermal(void) {
+    printf("== LPBF layer-lumped thermal history (V23a-V23e, V23h, lpbf-build.md section 23)\n");
+    char err[300] = "";
+    /* V23a: lumped cooling of a 2 mm block on a 2 mm support column, 0.5 mm voxels, a simulation layer of 2 mm */
+    for (int variant = 0; variant < 2; variant++) {
+        const double hv = 0.5e-3, k = 400, rho = 8000, cp = 500, T0 = 1500, Tg = 300;
+        VoxMesh v = vox_mesh(4, 4, 8, hv, th_all);
+        int *band = malloc((size_t)v.ne * sizeof(int));
+        for (int e = 0; e < v.ne; e++) {
+            double zc = 0;
+            for (int a = 0; a < 8; a++) zc += v.xyz[3 * v.conn[8 * e + a] + 2] / 8;
+            band[e] = zc < 2e-3 ? 0 : -1;
+        }
+        double props[6] = {1e-6, 1e-6, variant ? 1e-3 : 1e-6, 1e-6, 1, 0};
+        FffMesh M = {v.nn, v.ne, v.xyz, v.conn, band, 1, props};
+        FffMaterial mat = th_material(k, rho, cp);
+        double h = variant ? 0 : 100, dwell = variant ? 120 : 48;
+        FffProcess P = th_process(2e-3, T0, Tg, Tg, h, dwell, 200);
+        double V = 8e-9, A = 20e-6, Ac = 4e-6, Hs = 2e-3;
+        double tau = variant ? rho * cp * V * Hs / (k * 1e-3 * Ac) : rho * cp * V / (h * A);
+        ThLumped q = {&M, band, dwell, tau, T0, Tg, 0, 0.05, 3.0, 0};
+        FffCallbacks cb = {NULL, th_lumped_step, &q};
+        FffSummary S;
+        bool ok = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err);
+        REPORT("V23a (%s) block %s: tau %.4g s, %d substeps from 0.05 to 3 tau checked, worst |mean - closed form| %.3e of T0 - Tg; "
+               "global heat balance %.2e, %d layers, %d thermal steps",
+               variant ? "ii" : "i", variant ? "through a support band conducting 1e-3 along z" : "under a film of 100 W/(m^2 K)", tau,
+               q.checked, q.worst, S.global_heat_balance, S.nlayers, S.thermal_steps);
+        CHECK(ok && q.checked > 100 && q.worst <= 5e-3, "V23a (%s): the block cools as a lumped body, within 0.5 %% of T0 - Tg (%s)",
+              variant ? "ii" : "i", err);
+        free(band), free(v.xyz), free(v.conn);
+    }
+    /* V23b: a 10 mm column of 0.25 mm voxels deposited at once on the plate, against the slab's Fourier series */
+    {
+        const double hv = 0.25e-3, L = 10e-3, k = 20, rho = 8000, cp = 500, T0 = 1500, Tp = 300, alpha = k / (rho * cp);
+        const double tau1 = 4 * L * L / (M_PI * M_PI * alpha);
+        VoxMesh v = vox_mesh(1, 1, 40, hv, th_all);
+        FffMesh M = {v.nn, v.ne, v.xyz, v.conn};
+        FffMaterial mat = th_material(k, rho, cp);
+        double worst[2] = {0, 0};
+        int checked[2] = {0, 0};
+        bool ok = true;
+        for (int r = 0; r < 2 && ok; r++) {
+            FffProcess P = th_process(L, T0, Tp, Tp, 0, 2 * tau1, r ? 200 : 400);
+            ThSlab q = {&M, L, alpha, tau1, T0, Tp, 0, 0, 0};
+            FffCallbacks cb = {NULL, th_slab_step, &q};
+            FffSummary S;
+            ok = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err) && S.nlayers == 1;
+            worst[r] = fmax(q.worst_top, q.worst_mean), checked[r] = q.checked;
+            REPORT("V23b slab of 40 voxels, %d substeps over 2 tau_1 (tau_1 %.4f s): from 0.05 tau_1, %d substeps checked, worst top %.3e and "
+                   "mean %.3e of T0 - Tp",
+                   r ? 200 : 400, tau1, q.checked, q.worst_top, q.worst_mean);
+        }
+        CHECK(ok && checked[0] > 300 && worst[0] <= 5e-3, "V23b (i): with 400 substeps the top and the mean within 0.5 %% of the Fourier series (%s)", err);
+        CHECK(ok && worst[1] >= 1.6 * worst[0], "V23b (ii): halving the substeps raises the worst error by %.3f, at least 1.6 (first order in time)",
+              worst[0] > 0 ? worst[1] / worst[0] : 0);
+    }
+    /* V23c: the growing column against the independent finite-difference reference; V23d: its layer-by-layer energy balance */
+    {
+        const double hv = 0.25e-3, Ls = 1e-3, T0 = 1500, Tp = 300;
+        const int N = 10;
+        VoxMesh v = vox_mesh(1, 1, 40, hv, th_all);
+        FffMesh M = {v.nn, v.ne, v.xyz, v.conn};
+        const double tls[3] = {0.5, 2.0, 8.0};
+        const int Ss[3] = {64, 16, 64};
+        const double lim[3] = {0.01, 0.03, 0.015};
+        const char *what[3] = {"(i) 64 substeps", "(ii) 16 substeps, the default", "(iii) k(T) and cp(T) tables, 64 substeps"};
+        for (int c = 0; c < 3; c++) {
+            bool nonlin = c == 2;
+            ThProps pr = {8000, 10, nonlin ? 20.0 / 1200 : 0, nonlin ? 400 : 500, nonlin ? 300.0 / 1200 : 0, 300};
+            FffMaterial mat = th_material(10, 8000, 500);
+            if (nonlin) {
+                mat.k.n = 2, mat.k.t[0] = 300, mat.k.t[1] = 1500, mat.k.v[0] = 10, mat.k.v[1] = 30;
+                mat.cp.n = 2, mat.cp.t[0] = 300, mat.cp.t[1] = 1500, mat.cp.v[0] = 400, mat.cp.v[1] = 700;
+            }
+            double worst = 0, worst_tl = 0;
+            int worst_layer = -1;
+            bool ok = true;
+            for (int t = 0; t < 3 && ok; t++) {
+                double ref[16];
+                th_fd_column(&pr, N, 40, Ls, tls[t], 2000, T0, Tp, ref);
+                FffProcess P = th_process(Ls, T0, Tp, Tp, 0, tls[t], Ss[c]);
+                ThColumn q;
+                memset(&q, 0, sizeof q);
+                q.M = &M, q.rho = 8000, q.cp = 500, q.T0 = T0, q.Tref = Tp, q.Vlayer = hv * hv * Ls;
+                FffCallbacks cb = {th_column_frame, NULL, &q};
+                FffSummary S;
+                ok = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err) && q.layers == N;
+                double wl = 0;
+                for (int l = 0; ok && l < N; l++) {
+                    double e = fabs(q.top[l] - ref[l]) / (T0 - Tp);
+                    wl = fmax(wl, e);
+                    if (e > worst) worst = e, worst_tl = tls[t], worst_layer = l;
+                }
+                REPORT("V23c %s, layers of %.1f s: tops on arrival of the next layer %.1f, %.1f, %.1f ... %.1f K (reference %.1f, %.1f, %.1f ... "
+                       "%.1f K), worst %.3e of T0 - Tp",
+                       what[c], tls[t], q.top[0], q.top[1], q.top[2], q.top[N - 1], ref[0], ref[1], ref[2], ref[N - 1], wl);
+            }
+            CHECK(ok && worst <= lim[c], "V23c %s: the top when each next layer arrives within %.1f %% of T0 - Tp of the reference (worst %.3e, "
+                  "layers of %.1f s, layer %d) (%s)", what[c], 100 * lim[c], worst, worst_tl, worst_layer + 1, err);
+        }
+        /* V23d: the column of V23c with layers of 2 s and a film of 50 W/(m^2 K) to a gas at 300 K */
+        FffMaterial mat = th_material(10, 8000, 500);
+        FffProcess P = th_process(Ls, T0, Tp, Tp, 50, 2.0, 16);
+        ThColumn q;
+        memset(&q, 0, sizeof q);
+        q.M = &M, q.rho = 8000, q.cp = 500, q.T0 = T0, q.Tref = Tp, q.Vlayer = hv * hv * Ls;
+        FffCallbacks cb = {th_column_frame, NULL, &q};
+        FffSummary S;
+        bool ok = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err) && q.layers == N;
+        REPORT("V23d column under a film of 50 W/(m^2 K): deposited heat within %.2e of k rho cp V_layer (T0 - Tref) at every layer, stored "
+               "(integrated here) + plate + gas within %.2e of the deposited; at the end deposited %.6g J, plate %.6g J, gas %.6g J, stored "
+               "%.6g J, global balance %.2e, deposition balance %.2e",
+               q.worst_dep, q.worst_bal, S.deposition_heat, S.bed_heat, S.air_heat, S.stored_heat, S.global_heat_balance, S.deposition_balance);
+        CHECK(ok && q.worst_dep <= 1e-12, "V23d (i): the deposited heat is the closed form layer by layer (%s)", err);
+        CHECK(ok && q.worst_bal <= 1e-9, "V23d (ii): stored + plate + gas = deposited at every layer, within 1e-9");
+        CHECK(ok && S.global_heat_balance <= 1e-9 && S.deposition_balance <= 1e-12 && S.air_heat > 0,
+              "V23d (iii): the engine's global balance at most 1e-9 and its deposition balance at most 1e-12, with heat lost to the gas");
+        free(v.xyz), free(v.conn);
+    }
+    /* V23e: the bridge of V13 through the LPBF adapter, and the same mesh through fff_simulate directly */
+    {
+        const double h = 1e-3, T0 = 1500, Tp = 300, dT = T0 - Tp;
+        VoxMesh v = vox_mesh(12, 4, 6, h, bridge_cell);
+        LpbfCase *lc = process_case(v.nn, v.ne, v.xyz, v.conn, h, NULL);
+        LpbfThermalSettings *ts = &lc->s.thermal;
+        ts->on = true, ts->T_dep = T0, ts->T_plate = Tp, ts->film = 0, ts->T_gas = NAN, ts->layer_time = 5, ts->printed_layer = h;
+        ts->substeps = 16, ts->report_above = NAN;
+        snprintf(ts->prov, sizeof ts->prov, "user"), snprintf(ts->source, sizeof ts->source, "V23e test values");
+        LpbfThermal *th = &lc->thermal;
+        th->k = const_table(20), th->rho = const_table(8000), th->cp = const_table(500), th->n_printed = 1, th->T_ref = Tp, th->solidus_k = NAN;
+        bool ok = lpbf_thermal_run(lc, NULL, err, sizeof err);
+        /* the same through the engine directly */
+        FffMesh M = {v.nn, v.ne, v.xyz, v.conn};
+        FffMaterial mat = th_material(20, 8000, 500);
+        FffProcess P = th_process(h, T0, Tp, Tp, 0, 5, 16);
+        FffPlanStats ps;
+        int *dep = fff_plan(&M, h, &ps);
+        ThRows q;
+        memset(&q, 0, sizeof q);
+        q.M = &M, q.dep = dep;
+        FffCallbacks cb = {th_rows_frame, NULL, &q};
+        FffSummary S;
+        bool okd = fff_simulate(&M, &mat, &P, &cb, &S, err, sizeof err);
+        double spread = 0, legdiff = 0, worst_same = 0;
+        for (int k = 0; ok && okd && k < 4; k++) {
+            spread = fmax(spread, q.top_spread[k] / dT);
+            legdiff = fmax(legdiff, (th->rows[k].top_max - th->rows[k].top_mean) / dT);
+        }
+        const LpbfThermalRow *w5 = ok ? &th->rows[4] : NULL;
+        double x5 = w5 ? w5->top_max_xyz[0] : NAN;
+        for (int k = 0; ok && okd && k < q.layers && k < th->layers; k++) {
+            const LpbfThermalRow *w = &th->rows[k];
+            double d[6] = {w->top_mean - q.top_mean[k], w->top_max - q.top_max[k], w->part_max - q.part_max[k], w->deposited - q.deposited[k],
+                           w->plate - q.plate[k], w->top_max_xyz[0] - q.top_x[k]};
+            double s[6] = {dT, dT, dT, fabs(q.deposited[k]), fmax(fabs(q.plate[k]), 1e-30), 1};
+            for (int i = 0; i < 6; i++) worst_same = fmax(worst_same, fabs(d[i]) / s[i]);
+        }
+        REPORT("V23e bridge, 6 layers of 5 s: legs' tops (layers 1 to 4) spread over %.2e of T0 - Tp (largest above the mean %.2e); layer 5's top "
+               "when layer 6 arrives: mean %.2f K, largest %.2f K at x = %.9f mm; adapter against the engine driven directly: %d against %d layers, "
+               "worst difference %.2e; ledger: deposited %.6g J, plate %.6g J, balance %.2e",
+               spread, legdiff, w5 ? w5->top_mean : NAN, w5 ? w5->top_max : NAN, 1e3 * x5, th->layers, q.layers, worst_same,
+               th->deposition_heat, th->plate_heat, th->global_heat_balance);
+        CHECK(ok && okd && spread <= 1e-6 && legdiff <= 1e-6, "V23e (i): each leg's top is uniform and the legs agree, within 1e-6 of T0 - Tp (%s)", err);
+        CHECK(ok && w5 && fabs(1e3 * x5 - 6.0) <= 1e-9 && w5->top_max > w5->top_mean,
+              "V23e (ii): layer 5's top is hottest at x = 6 mm, midway between the legs, above its mean");
+        CHECK(ok && okd && th->layers == q.layers && q.layers == 6 && worst_same <= 1e-12 &&
+              fabs(th->deposition_heat - S.deposition_heat) <= 1e-12 * S.deposition_heat &&
+              fabs(th->global_heat_balance - S.global_heat_balance) <= 1e-12,
+              "V23e (iii): the adapter's layers, rows and ledger equal the engine's driven directly");
+        JsonValue *res = json_object(), *wv = json_array();
+        lpbf_thermal_json(lc, res, wv);
+        JsonValue *tj = json_get(res, "thermal_history");
+        CHECK(json_get_bool(tj, "model_only", false) && !json_get_bool(tj, "coupled_to_strain", true) && json_len(json_get(tj, "rows")) == 6,
+              "V23e: results.thermal_history says model_only, not coupled to the strain, and carries one row per layer");
+        CHECK(json_len(wv) == 0, "V23h (iv): a history that ran adds no warning to the summary's (%zu)", json_len(wv));
+        json_free(res), json_free(wv);
+        free(dep);
+        lpbf_thermal_free(lc);
+        process_case_free(lc);
+        free(v.xyz), free(v.conn);
+    }
+    test_lpbf_thermal_review();
+}
+
+static void test_lpbf_snchol(void) {
+    printf("== LPBF build speed: the supernodal Cholesky against the up-looking one (C1)\n");
+    ThreadPool *pool = pool_create(8);
+    const int sizes[2][3] = {{6, 4, 5}, {16, 16, 16}};
+    for (int c = 0; c < 2; c++) {
+        SnSystem S;
+        char err[256] = "";
+        bool ok = sn_box_system(sizes[c][0], sizes[c][1], sizes[c][2], true, &S);
+        int n = S.neq;
+        double *xr = calloc((size_t)n, sizeof(double)), *x1 = calloc((size_t)n, sizeof(double)), *x8 = calloc((size_t)n, sizeof(double));
+        double *Ax = calloc((size_t)n, sizeof(double));
+        CholFactor C;
+        memset(&C, 0, sizeof C);
+        double t0 = sn_now();
+        ok = ok && xr && x1 && x8 && Ax && chol_factor(&S.K, S.perm, &C, NULL, NULL, NULL, NULL, err, sizeof err);
+        if (ok) chol_solve(&C, S.b, xr);
+        double t_up = sn_now() - t0;
+        SnChol *F = ok ? snchol_analyse(&S.K, S.perm, err, sizeof err) : NULL;
+        t0 = sn_now();
+        bool f1 = F && snchol_factor(F, &S.K, NULL, NULL, err, sizeof err) && snchol_solve(F, S.b, x1);
+        double t_1 = sn_now() - t0;
+        t0 = sn_now();
+        bool f8 = F && snchol_factor(F, &S.K, pool, NULL, err, sizeof err) && snchol_solve(F, S.b, x8);
+        double t_8 = sn_now() - t0;
+        double dmax = 0, xmax = 0, rr = 0, bb = 0;
+        for (int i = 0; ok && i < n; i++) dmax = fmax(dmax, fabs(x1[i] - xr[i])), xmax = fmax(xmax, fabs(xr[i]));
+        if (ok) csr_spmv(&S.K, x8, Ax, NULL);
+        for (int i = 0; ok && i < n; i++) rr += (S.b[i] - Ax[i]) * (S.b[i] - Ax[i]), bb += S.b[i] * S.b[i];
+        double rel = xmax > 0 ? dmax / xmax : INFINITY, res = bb > 0 ? sqrt(rr / bb) : INFINITY;
+        bool same = f1 && f8 && !memcmp(x1, x8, (size_t)n * sizeof(double));
+        /* the same system in the plane-cut order: the fill it saves, and the same solution */
+        SnChol *F2 = ok ? snchol_analyse(&S.K, S.perm2, err, sizeof err) : NULL;
+        double *x2 = calloc((size_t)n, sizeof(double)), d2 = 0;
+        t0 = sn_now();
+        bool f2 = F2 && x2 && snchol_factor(F2, &S.K, pool, NULL, err, sizeof err) && snchol_solve(F2, S.b, x2);
+        double t_2 = sn_now() - t0;
+        for (int i = 0; f2 && i < n; i++) d2 = fmax(d2, fabs(x2[i] - xr[i]));
+        double rel2 = xmax > 0 ? d2 / xmax : INFINITY;
+        REPORT("C1 box %dx%dx%d in the plane-cut order: nonzeros of L %lld, %.3g Gflop, largest front %d, %.3f s on 8 threads; "
+               "difference %.2e of the largest component", sizes[c][0], sizes[c][1], sizes[c][2], F2 ? (long long)snchol_nnz(F2) : -1LL,
+               F2 ? snchol_flops(F2) / 1e9 : 0, F2 ? snchol_largest_front(F2) : 0, t_2, rel2);
+        CHECK(f2 && rel2 <= 1e-10, "C1: in the plane-cut order the solution agrees as well (%.2e)", rel2);
+        snchol_free(F2);
+        free(x2);
+        REPORT("C1 box %dx%dx%d on its plate: %d equations, nonzeros of L %lld (up-looking %lld), %d supernodes, largest front %d, "
+               "%.3g Gflop; up-looking %.3f s, supernodal %.3f s on 1 thread, %.3f s on 8; difference %.2e of the largest "
+               "component, residual %.2e, 1 and 8 threads identical: %s",
+               sizes[c][0], sizes[c][1], sizes[c][2], n, F ? (long long)snchol_nnz(F) : -1LL, (long long)C.nnz, F ? snchol_supernodes(F) : 0,
+               F ? snchol_largest_front(F) : 0, F ? snchol_flops(F) / 1e9 : 0, t_up, t_1, t_8, rel, res, same ? "yes" : "no");
+        CHECK(ok && f1 && f8 && rel <= 1e-10 && res <= 1e-12, "C1: the supernodal solution agrees with the up-looking one (%.2e) with a "
+              "residual of %.2e (%s)", rel, res, err);
+        CHECK(F && snchol_nnz(F) == C.nnz, "C1: both count the same nonzeros of L");
+        CHECK(same, "C1: one thread and eight threads give the same bits");
+        snchol_free(F);
+        chol_free(&C);
+        free(xr), free(x1), free(x8), free(Ax), free(S.perm), free(S.perm2), free(S.b);
+        csr_free(&S.K);
+    }
+    {
+        SnSystem S;
+        char err[256] = "", err2[256] = "";
+        bool ok = sn_box_system(6, 4, 5, false, &S);
+        CholFactor C;
+        memset(&C, 0, sizeof C);
+        bool up = ok && chol_factor(&S.K, S.perm, &C, NULL, NULL, NULL, NULL, err2, sizeof err2);
+        SnChol *F = ok ? snchol_analyse(&S.K, S.perm, err, sizeof err) : NULL;
+        int bad = -1;
+        bool sn = F && snchol_factor(F, &S.K, pool, &bad, err, sizeof err);
+        REPORT("C1 the same box held nowhere: up-looking %s, supernodal %s (equation %d: %s)", up ? "factorised" : "refused",
+               sn ? "factorised" : "refused", bad, err);
+        CHECK(ok && F && !up && !sn && bad >= 0 && strstr(err, "singular"), "C1: an unheld box is refused, not solved");
+        if (up) chol_free(&C);
+        snchol_free(F);
+        free(S.perm), free(S.perm2), free(S.b);
+        csr_free(&S.K);
+    }
+    pool_destroy(pool);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "--orthotropic")) { /* the printed-material elements and strength criteria (G17 fast tier) */
@@ -5133,10 +7725,43 @@ int main(int argc, char **argv) {
         printf("\nORTHOTROPIC VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--lpbf-process")) { /* the LPBF process checks alone (V13-V17), the service stage (V19) and the
+                                                             * scan strategy (V18) */
+        test_lpbf_process();
+        printf("\nLPBF PROCESS VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--lpbf-thermal")) { /* the layer-lumped thermal history (lpbf-build.md section 23) */
+        test_lpbf_thermal();
+        printf("\nLPBF THERMAL HISTORY VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--support-failure")) { /* the supports' wall-stress index (supports.md section 6) */
+        test_support_failure();
+        printf("\nSUPPORT FAILURE VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--compensate")) { /* the STL morph of lpbf_compensate (lpbf-build.md section 17) */
+        test_lpbf_compensate_morph();
+        printf("\nCOMPENSATION MORPH VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--printing")) {
         test_printing_numerics();
         test_fff_print();
+        test_fff_path();
+        /* the stored times of a print, the hanging-node patch tests the LPBF adaptive release rests on and the supports'
+         * homogenised cell, in the order of the full run; before 2026-11-04 only the full run had them (GATES.md (g)) */
+        test_print_results();
+        test_adaptive_mesh();
+        test_support_cells();
+        test_support_failure();
         test_lpbf_build();
+        test_lpbf_adaptive_release();
+        test_lpbf_process();
+        test_lpbf_compensate_morph();
+        test_lpbf_snchol();
+        test_lpbf_thermal();
         printf("\nPRINTING VERIFICATION: %d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
@@ -5166,10 +7791,17 @@ int main(int argc, char **argv) {
     test_flexible_assembly();
     test_printing_numerics();
     test_fff_print();
+    test_fff_path();
     test_print_results();
     test_adaptive_mesh();
     test_support_cells();
+    test_support_failure();
     test_lpbf_build();
+    test_lpbf_adaptive_release();
+    test_lpbf_process();
+    test_lpbf_compensate_morph();
+    test_lpbf_snchol();
+    test_lpbf_thermal();
     if (g_tmp[0]) rmdir(g_tmp);
     if (g_fail) {
         printf("\nMECH VERIFICATION TESTS FAILED: %d passed, %d failed\n", g_pass, g_fail);

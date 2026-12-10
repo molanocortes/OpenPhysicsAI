@@ -298,3 +298,32 @@ corners on a node, no face more than 30 degrees off the surface (the worst 6.9);
 staircase 2.0121, 2.0035 and 2.0034 at 1, 0.7 and 0.5 mm, the ring along an axis 2.0009 at 0.5 mm, the plate -0.7 %
 at 1 mm and -0.5 % at 0.5 mm, section 12's (b) and (c) as before (`hole_plate.py` +0.51 %), `tettest` 105 passed. The
 added elements per mesh are few: 2 on the ring, 4 and 2 corners on the plate, 10 and 4 corners on the 45-degree ring.
+
+## 14. Amendment 2026-10-08: heat conduction and thermal stress on the tetrahedral mesh (GOALS.md G22 item 4)
+
+Why. Every thermal and thermomechanical study had to use the voxel mesh, whose staircase biases convection and stress
+on curved walls (docs/platform/README.md section 4, with the pass criteria written before the first run).
+
+What changed. `src/fem/thermal.c` solves heat conduction on TET4 and TET10 (`ThermalModel.elem_type`) in the same code
+path as the voxels: a 14-point volume rule of degree 5 for TET10 (4 points of degree 2 for TET4), curved six-node faces
+integrated with a 36-point collapsed Gauss rule exact to degree 10 on flat faces (16 points, degree 6, for the three-node
+faces), temperature-dependent and anisotropic conductivity at the quadrature points, the enthalpy capacity with latent
+heat (consistent, or lumped: row sums on TET4, HRZ diagonal scaling on TET10 with the secant capacity at the nodes),
+prescribed temperatures, flux, convection and radiation on the faces, volumetric and moving sources, the per-step
+energy balance and enthalpy check, groups, steady and transient. The hex8 path is bit-for-bit unchanged. The structural
+solve takes an initial strain per quadrature point (`SolidLoads.eps0_gp`, src/fem/tet.c): the thermal strain of the
+temperature interpolated at each point, with its consistent load and the stress there. Through the operations,
+`analysis_run` transient_thermal and thermomechanical accept a tetrahedral mesh (`project_mesh_current_any`), the
+conditions act on the curved faces' own area with no staircase factor, `results_query`, `results_probe` (inverse
+mapping in the curved element), `results_render` and `results_export` (VTK cells 10 and 24) read the results, and the
+thermal results file carries the element type (format version 5; a voxel result stays version 4, so section 6 holds:
+a version 4 reader refuses the file instead of misreading it). The app's result bridge (`src/fembridge.c`) takes the
+element type of a transient result as it does a static one's, so it draws a tetrahedral thermal result on its own faces;
+that change compiles but was not exercised in the app in this session. Still refused on the tetrahedral mesh, by name:
+conjugate heat transfer, thermal interfaces (their nodes cannot be split) and the print analyses of section 8.
+
+Evidence. `build/tetthermtest` (criteria in its header) and `tools/tetthermflow.py` over MCP; the numbers are in
+[docs/analysis.md](../analysis.md#verification). The hex8 thermal solver and both structural paths gave identical bits
+before and after the change on a harness of 57 cases (radiation, latent heat, anisotropy, advection, interfaces,
+moving source, thread pools, the error norm), and `thermtest`, `tsteptest`, `orchtest`, `femtest` and `tettest` print
+the same numbers as before.

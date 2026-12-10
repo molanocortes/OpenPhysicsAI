@@ -5,6 +5,7 @@
  "publish_ref": "origin/main",
  "pages": [
   "index.html",
+  "films/index.html",
   "lab/index.html",
   "404.html",
   "robots.txt",
@@ -22,6 +23,8 @@
   "media/card.jpg",
   "_worker.js",
   "_routes.json",
+  "films/films.css",
+  "films/films.js",
   "lab/lab.css",
   "lab/lab.js",
   "lab/worker.js",
@@ -36,5 +39,13 @@
   "build": "lab/build.json",
   "module": "lab/lab.wasm",
   "catalogue": "site/lab/catalogue.json"
+ },
+ "showcase": {
+  "manifest": "films/films.json",
+  "media": "films/media",
+  "films_to": "media/films",
+  "posters_to": "media/posters",
+  "prefix": "film-",
+  "film_limit_bytes": 8000000
  }
 }

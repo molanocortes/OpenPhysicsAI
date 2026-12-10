@@ -1,0 +1,63 @@
+{
+  "format": "openphysicsai-pipeline-brief/1",
+  "title": "Cold-gas nozzle for a 10 N nitrogen thrust stand, printed in IN718 by LPBF",
+  "status": "DEMONSTRATION REQUIREMENT: a brief written to exercise the pipeline, not a customer's data and not a rig of record",
+  "brief": "Design a cold-gas thruster nozzle for a sea-level thrust-stand test: nitrogen from a chamber at 2.0 MPa and 293 K into the room at 101325 Pa, about 10 N of thrust. Printed in metal by LPBF in IN718 (in718_lpbf, inherent strain from the engine's library entry in718_ammt_amb2022_bridge), with a flange to bolt it to the stand's plenum. Proof pressure 1.5 times the chamber pressure.",
+  "gas": "N2",
+  "flow_gas": "nitrogen",
+  "p0_Pa": 2.0e6,
+  "T0_K": 293,
+  "pa_Pa": 101325,
+  "thrust_N": 10,
+  "expansion": "optimal",
+  "convergent": {"contraction_area_ratio": 9, "half_angle_deg": 30,
+                 "source": "demonstration choice (the example of docs/lab/nozzle-design.md): a 9:1 contraction at 30 degrees, which prints without support with the inlet down at an overhang limit of 45 degrees"},
+  "candidates": [
+    {"name": "cone15", "contour": {"type": "conical", "half_angle_deg": 15}},
+    {"name": "cone12", "contour": {"type": "conical", "half_angle_deg": 12}},
+    {"name": "bell80", "contour": {"type": "bell", "length_fraction": 0.8}}
+  ],
+  "selection": {"carry_forward": 2,
+                "rule": "rank by nozzle_design's estimated specific impulse at pa (losses included), the higher first; a candidate with separation or condensation expected is dropped",
+                "final_rule": "of the two, the one whose nozzle_flow thrust coefficient is the higher goes on to structure and print"},
+  "flow": {"level": 0, "thrust_tolerance_fraction": 0.05,
+           "note": "a flow thrust outside the tolerance of the target is recorded as a finding; the throat is not resized automatically in this driver"},
+  "part": {
+    "wall_mm_start": 2.0,
+    "wall_mm_start_source": "Materialise metal design guides: 2 mm recommended for structural walls (https://www.materialise.com/en/academy/industrial/design-am/aluminum), a bureau rule, not an IN718 measurement",
+    "min_wall_mm": 1.0,
+    "wall_round_mm": 0.05,
+    "min_wall_source": "Materialise metal design guides: 1 mm standard minimum wall (same page); Herzog et al., J. Laser Appl. 34 (2022) 012015, doi:10.2351/7.0000508, built IN718 walls down to 0.3 mm",
+    "overhang_deg": 45,
+    "overhang_source": "practice rule of 45 degrees from the plate (Materialise design guides; NASA practice for GRCop-84 chambers, Gradl and Gibson, NTRS 20240004310), not an IN718 measurement",
+    "build_direction": "+z",
+    "inlet_flange": {"outer_radius_mm": 14, "thickness_mm": 3,
+                     "bolts": {"count": 4, "circle_radius_mm": 10.5, "hole_radius_mm": 1.7}},
+    "flange_source": "demonstration choice: four M3 bolts in 3.4 mm clearance holes (ISO 273 medium series) on a 21 mm circle; the stand's plenum is not specified",
+    "deflection_mm": 0.01
+  },
+  "structure": {
+    "proof_factor": 1.5,
+    "required_yield_margin": 1.5,
+    "thin_wall_when_margin_above": 6,
+    "wall_step_mm": 0.5,
+    "max_iterations": 6,
+    "surface_size_mm": 0.5,
+    "margin_rule": "margin = the material's yield strength (in718_lpbf, engine library) over the peak von Mises at proof. Below required_yield_margin: thicken the wall by wall_step_mm and analyse again. Above thin_wall_when_margin_above while the wall is thicker than min_wall_mm: thin it to the larger of min_wall_mm and wall minus wall_step_mm, and analyse again. Otherwise accept. A wall that cad_check finds thinner than min_wall_mm anywhere sets a floor (wall x min_wall_mm / thinnest, rounded up to part.wall_round_mm) that the wall never goes below again.",
+    "load_note": "The proof load is nozzle_flow's wall pressure table at p0, passed through nozzle_wall_loads relative to pa with scale = proof_factor: the pressure above the room's is multiplied by the proof factor (a proof of 1.5 times the gauge load, the usual definition). The inlet face, bolted to the plenum, is held."
+  },
+  "material": {"id": "in718_lpbf", "inherent_strain_library": "in718_ammt_amb2022_bridge"},
+  "print": {
+    "voxel_mm": 0.5,
+    "layer_thickness_sim_mm": 0.5,
+    "settings_source": "the library entry's own fitting settings (0.5 mm simulation layer, 0.5 mm elements, elastic), src/ctl/lpbf_strains.json",
+    "height_above_plate_mm": 3,
+    "supports": {"type": "block", "rule": "overhang", "critical_angle_deg": 45,
+                 "critical_angle_source": "the overhang rule of part.overhang_source"},
+    "cut": {"height_mm": 1.5, "kerf_mm": 0.3, "provenance": "assumed"},
+    "recoater_clearance_mm": 0.04,
+    "recoater_source": "the 40 um printed layer the library entry was fitted on (NIST AMMT, AM-Bench 2022)",
+    "compensation": {"iterations": 3, "alpha": 1, "tolerance_mm": 0.01},
+    "plastic_sensitivity": true
+  }
+}

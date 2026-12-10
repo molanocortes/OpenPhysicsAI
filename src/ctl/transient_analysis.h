@@ -27,11 +27,15 @@ static inline bool transient_analysis_kind(const char *k) {
     return k && (!strcmp(k, "transient_thermal") || !strcmp(k, "thermomechanical") || !strcmp(k, "conjugate_heat_transfer"));
 }
 
+/* the steady analyses (steady_run.c): one stored state, solved by the same thermal model with no time, and for
+ * steady_thermomechanical the structure on that temperature; no checkpoints */
+static inline bool steady_analysis_kind(const char *k) { return k && (!strcmp(k, "steady_thermal") || !strcmp(k, "steady_thermomechanical")); }
+
 /* analyses whose results are this time-indexed file and are read by the same result operations: the transient
- * analyses above and the layer-by-layer print (src/ctl/print_analysis.h), which fills the same case but is stepped by
- * its own driver and has no checkpoints */
+ * analyses above, the steady ones (a single stored state) and the layer-by-layer print (src/ctl/print_analysis.h),
+ * which fills the same case but is stepped by its own driver and has no checkpoints */
 static inline bool transient_results_kind(const char *k) {
-    return transient_analysis_kind(k) || (k && (!strcmp(k, "fff_print") || !strcmp(k, "lpbf_build")));
+    return transient_analysis_kind(k) || steady_analysis_kind(k) || (k && (!strcmp(k, "fff_print") || !strcmp(k, "lpbf_build")));
 }
 
 typedef struct ThermalSettings {
@@ -68,6 +72,11 @@ typedef struct ThermalSettings {
     Hex8Formulation formulation;
     SolidSolver solver;
     double pcg_tol;
+    /* (trailing) steady analyses: no time; the state is iterated to convergence (max_picard, picard_tol) and stored once.
+     * linear_solver: the thermal solver's ThermalLinearSolver (analysis_run linear_solver; solver above is the
+     * structure's) */
+    bool steady;
+    int linear_solver;
     /* conjugate heat transfer (analysis conjugate_heat_transfer): a resolved flow domain, its energy transport and the
      * solid bodies it exchanges heat with */
     bool cht;
@@ -97,9 +106,14 @@ typedef struct ThermalCase {
     int nnodes, nelems, nfaces;
     double *xyz;
     int *conn, *elem_mat;
+    /* the element type (tet.h's SolidElemType): 0 the voxel hex8 mesh (conn holds 8 per element, face_local 0..5), 1 or
+     * 2 a tetrahedral mesh of TET4 or TET10 (conn holds 4 or 10, face_local 0..3); see tc_npe */
+    int elem_type;
     signed char *elem_body;
     int *face_elem;
     unsigned char *face_local;
+    int *face_tri;     /* nfaces: triangle of the owning body's analysis surface each boundary face maps to, -1 for none;
+                        * NULL when the mesh did not come from the project mesh (prints, builds) or before 2026-10-08 */
     double h[3];
     int nbodies;
     char body_name[MESH_MAX_BODIES][64];
@@ -141,6 +155,8 @@ typedef struct ThermalCase {
     bool scheduled;
     int *tface_bc;
     double *tface_base;
+    double *tface_point; /* per face of a tabulated condition, 8 (voxel) or 2 * THERMAL_FACE_MAX_POINTS (tetrahedral)
+                          * values (ThermalFace.point points here), NULL without one */
     int *fixed_bc;            /* nnodes, -1 when not prescribed */
     unsigned char *fixed_base;
     int nsources;
@@ -204,12 +220,25 @@ typedef struct ThermalCase {
     int support_nbands;
     double *support_band_props;
     int *elem_band;
+    /* every support band's load-bearing horizontal area fraction (support_nbands; supports.md section 6), and per element
+     * 1 for a support element directly below a part element (the interface), 0 otherwise; NULL without supports */
+    double *support_band_area_z;
+    unsigned char *support_top;
     /* mechanical results at the stored times (thermomechanical) */
     bool has_mech;
     StaticModel mech;
     double *mech_u;  /* noutputs * 3 * nnodes (m) */
     double *mech_vm; /* noutputs * nnodes (Pa), von Mises of the nodal average */
+    /* noutputs * 6 * nnodes (Pa): the nodal-average stress tensor [xx yy zz xy yz zx] at every stored time (since
+     * 2026-10-08; NULL for prints and builds, for older results and when it would not fit the memory guard) */
+    double *mech_stress;
     double *mech_peak, *mech_umax; /* noutputs */
+    /* LPBF builds (docs/contracts/lpbf-build.md section 15): per stored time and element the mean of its eight
+     * Gauss-point stress tensors [xx yy zz xy yz zx] (Pa), noutputs * nelems * 6, zero where the element does not exist;
+     * and with plasticity the element mean of the equivalent plastic strain, noutputs * nelems. NULL when absent. Named
+     * mech_estress (file array mech_stress_element) because the platform's nodal tensor above holds mech_stress */
+    double *mech_estress;
+    double *mech_peeq;
     JsonValue *build_warnings, *summary;
     JsonValue *orchestration; /* the execution plan of the last run (orch_describe): participants, couplings, synchronisation */
     /* conjugate heat transfer (settings.cht) */
@@ -239,6 +268,9 @@ typedef struct ThermalCase {
     double energy_advection, energy_inflow, energy_enthalpy_in, energy_enthalpy_out, energy_divergence; /* J over the run */
     char job_id[64];
     char run_dir[NV_PATH_MAX];
+    /* cyclic symmetry (GOALS.md G22 item 2): ties of the temperature of one cut's nodes to the faces of the other (owned) */
+    int ntie;
+    CmapTie *ties;
 } ThermalCase;
 
 /* ---- checkpoint and restart (thermal_checkpoint.c) ------------------------------------------------------------------
@@ -295,6 +327,9 @@ bool thermal_frames_sync(ThermalCase *c, char *err, size_t errlen);
 void thermal_frames_close(ThermalCase *c);
 bool thermal_frames_restore(ThermalCase *c, const ThermalCheckpoint *ck, char *err, size_t errlen);
 
+/* nodes per element of the case's mesh: 8 (hex8), 4 (tet4) or 10 (tet10) */
+static inline int tc_npe(const ThermalCase *c) { return c->elem_type == 2 ? 10 : (c->elem_type == 1 ? 4 : 8); }
+
 /* errors and warnings receive {code, message, hint?} objects; true when the case can be solved */
 bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, JsonValue *errors, JsonValue *warnings);
 void thermal_case_free(void *c); /* JobFreeFn */
@@ -302,6 +337,16 @@ JsonValue *thermal_case_model_json(const ThermalCase *c);
 /* job entry point: steps the case, stores outputs and writes results.nvt and summary.json into the run directory */
 bool thermal_job_run(Job *job, void *data, char *code, size_t codelen, char *err, size_t errlen);
 JsonValue *thermal_summary_json(const ThermalCase *c);
+/* the steady analyses' job entry point (steady_run.c): one steady solve, the structure on it for steady_thermomechanical,
+ * results.nvt with one stored state and summary.json with the convergence and the energy balance in watts */
+bool steady_job_run(Job *job, void *data, char *code, size_t codelen, char *err, size_t errlen);
+/* the structural solve of thermal_run.c on the nodal temperature T, stored as frame out_index */
+bool thermal_structure_solve(ThermalCase *c, int out_index, const double *T, ThreadPool *pool, char *err, size_t errlen);
+/* the analysis a case was built for, by name */
+static inline const char *thermal_case_analysis(const ThermalSettings *s) {
+    if (s->steady) return s->mechanical ? "steady_thermomechanical" : "steady_thermal";
+    return s->cht ? "conjugate_heat_transfer" : (s->mechanical ? "thermomechanical" : "transient_thermal");
+}
 
 /* results.nvt: a JSON header followed by little-endian arrays (same shape as the static results file) */
 bool thermal_results_save(const ThermalCase *c, const char *path, char *err, size_t errlen);
@@ -310,3 +355,5 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen);
 bool thermal_export_vtu_series(const ThermalCase *c, const char *dir, int *files, char *err, size_t errlen);
 /* time series: one row per stored time with the temperature range, energies and, when present, the mechanical peaks */
 bool thermal_export_csv(const ThermalCase *c, const char *path, char *err, size_t errlen);
+/* a NumPy .npz archive of the mesh, its faces, every field at every stored time and the recorded selections (results_npz.c) */
+bool thermal_export_npz(const ThermalCase *c, const char *path, char *err, size_t errlen);

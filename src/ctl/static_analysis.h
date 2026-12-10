@@ -27,6 +27,9 @@ typedef struct StaticSettings {
     /* a printed-material model supplies the stiffness (analysis_run material_model "orthotropic", GOALS.md G17): a
      * material without a Poisson's ratio is then accepted, with the printed model's own 0.35 and a warning */
     bool printed;
+    /* the structure of a thermomechanical (or conjugate) analysis: the thermal conditions act through the temperature, so
+     * they are not reported as ignored (NO_LOADS stays: its text already allows for a thermal or eigenstrain load) */
+    bool thermal_load;
 } StaticSettings;
 
 enum { SA_MAX_BCS = 64, SA_MAX_MATERIALS = 16, SA_MAX_SETS = 64 };
@@ -49,6 +52,23 @@ typedef struct SaBcInfo {
     double requested_moment[3];
     double applied_moment[3];
     int constrained_nodes;      /* loaded nodes that also carry a prescribed displacement */
+    /* sliding, coupled and cyclic conditions (cmap.h). node_list: the nodes the condition acts on (a sliding support's
+     * nodes, a coupled face's nodes, the nodes of a cyclic condition's side A); node_list_b: the tied nodes of side B */
+    int sliding;                /* frictionless: 1 when held in rotated frames (a surface not normal to x, y or z) */
+    int nnode_list, nnode_list_b;
+    int *node_list, *node_list_b;
+    int couple;                 /* coupled: its index in StaticModel.cset.couple, else -1 */
+    double direction[3];        /* coupled: d; cyclic: the axis direction */
+    double origin[3];           /* cyclic: a point of the axis (m) */
+    double angle;               /* cyclic: the sector angle (rad) */
+    double gap_max, gap_mean;   /* cyclic: distance from a node of B turned back to the surface of A (m) */
+    int on_axis;                /* cyclic: nodes on the axis, held to move along it only */
+    int slide0, nslide;         /* sliding: its entries in StaticModel.cset.slide (each node with its own normal) */
+    /* values tabulated along the part (bctable.h): bit 0 the value, bit 1 the ambient. The integrals the mesh faces
+     * apply, beside the same over the selection's STL triangles in closed form: convection [0] int h dA (W/K) and [1]
+     * int h Ta dA (W); heat flux [0] int q dA (W). A pressure's are requested (closed form) and applied above. */
+    int tabulated;
+    double table_applied[2], table_stl[2];
 } SaBcInfo;
 
 typedef struct SaSet { /* mesh nodes and boundary faces of a selection, for result queries */
@@ -71,6 +91,8 @@ typedef struct StaticModel {
      * tetrahedral meshes and in results written before it existed. */
     double *face_weight;
     bool face_weighted;
+    int *face_tri;         /* nfaces: triangle of the owning body's analysis surface (the STL after repair) each boundary face
+                            * maps to, -1 for none; NULL in results written before 2026-10-08 */
     double h[3];
     int nbodies;
     char body_name[MESH_MAX_BODIES][64];
@@ -92,6 +114,12 @@ typedef struct StaticModel {
     double *concave_seg;   /* 6*nconcave: sharp re-entrant STL edges (m), where linear elastic stresses are singular */
     StaticSettings settings;
     int elem_type;         /* SOLID_ELEM_HEX8 (0, voxel meshes; conn holds 8 per element), SOLID_ELEM_TET4 or SOLID_ELEM_TET10 */
+    /* sliding, coupled and tied conditions handed to the solver with the prescribed components (cmap.h); the arrays
+     * behind cset are owned by the model */
+    CmapSet cset;
+    CmapSlide *slides;
+    CmapCouple *couples;
+    CmapTie *ties;
 } StaticModel;
 
 /* element access that does not assume hexahedra (static_model.c) */
@@ -110,6 +138,38 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
 void static_model_free(StaticModel *m);
 JsonValue *static_model_summary_json(const StaticModel *m);
 const char *static_formulation_name(Hex8Formulation f);
+
+/* The shape sensitivity of a run (analysis_run sensitivity; static_shape.c, src/fem/shapesens.h, docs/analysis.md "Shape
+ * sensitivity"): the objective, the loads as the sensitivity defines them, and after the solve the nodal gradient and the
+ * surface density. Persisted in results.nvr (header "shape_sensitivity", arrays shape_gradient, shape_density and
+ * shape_surface). */
+typedef struct StaticShapeLoad {
+    char condition[64], selection[64];
+    int kind;           /* ShapeLoadKind */
+    double value[3];    /* traction (Pa), force (N), pressure in value[0] (Pa) */
+    int nfaces;
+    int *elem;
+    unsigned char *local;
+    /* a pressure: the offset in StaticShape.dir of its faces' applied directions (3 per face: the outward normal of the
+     * STL triangle behind each face, along which the solve applied it), -1 for a pressure following the faces' own
+     * normals or for any other load */
+    int dir_at;
+} StaticShapeLoad;
+
+typedef struct StaticShape {
+    int objective;          /* ShapeObjective: 0 compliance, 1 displacement */
+    char selection[64];     /* displacement: the selection whose area-weighted mean is the objective */
+    double direction[3];    /* displacement: unit direction */
+    int nloads;
+    StaticShapeLoad load[SA_MAX_BCS];
+    double *grad;           /* 3 * nnodes: dJ/dX (J/m, or m/m for the displacement), NULL until computed */
+    double *density;        /* nnodes: J (or m) per m of outward normal motion per m^2 at boundary nodes, NAN inside */
+    unsigned char *kind;    /* nnodes: 0 inside, 1 smooth surface, 2 edge (faces at more than 30 degrees) */
+    double value;           /* J: compliance (J) or the mean displacement (m); NAN until computed or when it failed */
+    double *dir;            /* the pressures' applied directions (StaticShapeLoad.dir_at), results.nvr array shape_load_dir */
+    int ndir;               /* its doubles */
+    JsonValue *json;        /* the summary block, also the results header's */
+} StaticShape;
 
 typedef struct StaticResults {
     StaticModel model;
@@ -131,6 +191,7 @@ typedef struct StaticResults {
     void *printed;           /* the resolved material model while the job is queued or running (mech_struct.h) */
     void (*printed_free)(void *printed);
     bool (*printed_solve)(struct StaticResults *r, char *code, size_t codelen, char *err, size_t errlen);
+    StaticShape *shape;      /* analysis_run sensitivity: NULL without it */
 } StaticResults;
 
 bool static_job_run(Job *job, void *data, char *code, size_t codelen, char *err, size_t errlen);
@@ -145,6 +206,9 @@ StaticResults *static_results_load(const char *path, char *err, size_t errlen);
 bool static_export_vtu(const StaticResults *r, const char *path, char *err, size_t errlen);
 /* one row per node in mm, MPa and N */
 bool static_export_csv(const StaticResults *r, const char *path, char *err, size_t errlen);
+/* a NumPy .npz archive of the mesh, its faces, every field and the recorded selections, SI units (results_npz.c,
+ * docs/contracts/results-npz.md) */
+bool static_export_npz(const StaticResults *r, const char *path, char *err, size_t errlen);
 
 /* engineering quantities of a static result (static_quantities.c). Each has one stated definition:
  *   region displacement  area-weighted mean over the selection's boundary faces of u . d (d a unit direction); the
@@ -166,6 +230,8 @@ typedef struct StaticRegionDisplacement {
 } StaticRegionDisplacement;
 bool static_region_displacement(const StaticResults *r, const char *selection, const double dir[3], StaticRegionDisplacement *out, char *err,
                                 size_t errlen);
+/* the same over a set of mesh faces and nodes (a selection recorded with the run or mapped onto its mesh later) */
+bool static_region_displacement_set(const StaticResults *r, const SaSet *set, const double dir[3], StaticRegionDisplacement *out, char *err, size_t errlen);
 
 typedef struct StaticLoadWork {
     double force[3];              /* N: resultant of the condition's nodal forces */
@@ -185,6 +251,24 @@ JsonValue *static_balance_json(const StaticResults *r, const double *about);
 /* small-deformation indicators against the stated criteria: largest displacement over the model size, largest
  * infinitesimal rotation, largest strain indicator (von Mises stress / E) */
 JsonValue *static_deformation_json(const StaticResults *r);
+
+/* the shape sensitivity (static_shape.c). prepare, at submission on the built model: parses analysis_run's sensitivity
+ * ({objective: compliance | displacement, selection, direction}), refuses what the derivative does not cover, naming it
+ * (code UNSUPPORTED, INVALID_PARAMS or NOT_FOUND), and records the loads as the sensitivity defines them. compute, after
+ * the solve on the job's worker (the displacement objective solves its adjoint with opt): never fails the run; an error
+ * is recorded in the block. from_json rebuilds the definitions from a results header (static_io.c). */
+bool static_shape_prepare(const Project *p, const JsonValue *spec, StaticResults *r, char *code, size_t codelen, char *err, size_t errlen);
+void static_shape_compute(StaticResults *r, const HexModel *hmod, const SolidLoads *L, const SolidOptions *opt);
+bool static_shape_from_json(StaticResults *r, const JsonValue *block);
+/* attaches the pressures' directions read with a results file (dir, ndir doubles; NULL, 0 when the file has none), owned
+ * from then on; false when they do not match the pressures the block declares applied along them */
+bool static_shape_attach_dirs(StaticShape *s, double *dir, int ndir);
+void static_shape_free(StaticShape *s);
+/* the block results_quantities reports: the objective, its value and checks when it was computed, else its error */
+JsonValue *static_shape_quantities_json(const StaticResults *r);
+/* the derivative of the objective for moving a set of boundary faces outward by 1 m (J/m or m/m): the stored gradient
+ * along the set's own nodal normals, summed over its nodes */
+double static_shape_set_derivative(const StaticResults *r, const SaSet *set);
 
 /* strain at a Gauss point from its stress (isotropic linear elasticity, engineering shear) */
 void static_strain_from_stress(const SolidMaterial *m, const double sig[6], double eps[6]);

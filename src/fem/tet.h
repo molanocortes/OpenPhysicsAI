@@ -35,6 +35,12 @@ bool tet_stiffness(int type, const double (*X)[3], const double D[6][6], double 
 void tet_gauss_strain_stress(int type, const double (*X)[3], const double D[6][6], const double *ue, const double *eps0, double (*eps)[6],
                              double (*sig)[6]);
 void tet_initial_strain_load(int type, const double (*X)[3], const double D[6][6], const double eps0[6], double *fe);
+/* the same with an initial strain at every quadrature point (ngp x 6, the order of tet_gauss_points): the consistent
+ * load of a strain that varies inside the element, f = sum_g B_g^T D eps0_g det J_g w_g, and the stresses
+ * sig_g = D (eps_g - eps0_g); a thermal strain from the temperature interpolated at each point is the use */
+void tet_initial_strain_load_gp(int type, const double (*X)[3], const double D[6][6], const double *eps0_gp, double *fe);
+void tet_gauss_strain_stress_gp(int type, const double (*X)[3], const double D[6][6], const double *ue, const double *eps0_gp, double (*eps)[6],
+                                double (*sig)[6]);
 void tet_body_load(int type, const double (*X)[3], const double b[3], double *fe);
 /* uniform traction t (Pa) on local face `face` (curved faces of TET10 integrated with a degree-4 rule) */
 void tet_face_load(int type, const double (*X)[3], int face, const double t[3], double *fe, double *area, double normal[3]);
@@ -51,3 +57,17 @@ double tet_volume(int type, const double (*X)[3]);
 void tet_extrapolate(int type, const double *gp, int ncomp, double *nodal);
 /* interpolation at a point given by volume coordinates */
 void tet_interpolate(int type, const double *nodal, int ncomp, const double L[4], double *out);
+/* the nodes of local face `face` as element indices: its corners (TET_FACE), then for TET10 its mid-edge nodes
+ * (TET10_FACE_MID); returns 3 or 6 */
+int tet_face_nodes(int type, int face, int *idx);
+/* shape functions of a 3- or 6-node face triangle (nfn) at barycentrics s (s[0] = 1 - s[1] - s[2]; the mid-edge nodes
+ * between face corners 0-1, 1-2, 2-0) and the area vector x_s1 x x_s2 from the face's node coordinates F: outward for a
+ * face of TET_FACE, its length the area element of the curved face */
+void tet_face_shape(int nfn, const double (*F)[3], const double s[3], double *N, double nda[3]);
+/* the face rule of tet_face_load, tet_face_pressure and tet_face_load_fn (degree 4, six points): rows s0, s1, s2, weight
+ * (the weights sum to 1; times 1/2 for the reference triangle); returns the number of points. For the shape sensitivity
+ * (shapesens.h), whose face terms must use the same points to be the exact derivative of the applied loads */
+int tet_face_rule(const double (**rule)[4]);
+/* volume coordinates of the point x in a (possibly curved) tetrahedron, by Newton iteration on the isoparametric map;
+ * true when the point lies inside (every coordinate at least -tol) */
+bool tet_point_coords(int type, const double (*X)[3], const double x[3], double tol, double L[4]);

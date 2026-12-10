@@ -13,7 +13,7 @@ design: [certificate.md](../design/certificate.md).
 |---|---|
 | [AGENTS.md](../../AGENTS.md) | the entry point for agents: build, drive, understand, the rules of the house |
 | [README.md](../../README.md) | the front page for humans, with renders of each environment |
-| [site/README.md](../../site/README.md) | the website: one page whose job is the download, built and checked by `tools/site_build.py`, live at openphysicsai.org since 2026-10-07 |
+| [site/README.md](../../site/README.md) | the website: one page whose job is the download, built and checked by `tools/site_build.py`, live at openphysicsai.org since 2026-10-07; the lab page; the films page (`/films/`, 2026-10-09, not published yet) and [its candidates](../../site/films/CANDIDATES.md) |
 | [src/web/README.md](../../src/web/README.md) | the lab in a web page: the solvers compiled to WebAssembly for the website's lab page, built and checked by `tools/web_build.py` |
 | [VISION.md](../../VISION.md) | the owner's stated intent — the source of truth when documents disagree |
 | [STATUS.md](../../STATUS.md) | the project checkpoint: milestones, what was tested, known failures, next tasks |
@@ -44,7 +44,15 @@ design: [certificate.md](../design/certificate.md).
 |---|---|
 | [docs/analysis.md](../analysis.md) | a structural and thermal analysis end to end |
 | [docs/water-tunnel.md](../water-tunnel.md) | the fluid tunnel: the app, its terminal commands and its benchmarks |
+| [docs/agent-pipeline.md](../agent-pipeline.md) | an agent's guide to the design pipeline, from a complete run over MCP of a cold-gas nozzle (brief, CAD, flow, proof structure, back to CAD, LPBF build and compensation, report): how to connect, which tool in which order, what each answers, the state of each number, how to resume a campaign across machines, the frictions; driver `tools/pipeline/coldgas_nozzle.py` |
+| [docs/design-pipeline.md](../design-pipeline.md) | the design pipeline on one page: every MCP tool from a brief to a printed, tested part (nozzle sizing, CAD, flow, wall loads, structure, sweeps, LPBF, the campaign report), its campaign stage, its page and its test |
+| [docs/lab/nozzle-design.md](../lab/nozzle-design.md) | `nozzle_design`: the first design of a supersonic nozzle for a gas from a reservoir, losses each with model and source, the contour for `cad_part` |
+| [docs/lab/nozzle-flow.md](../lab/nozzle-flow.md) | `nozzle_flow` and `nozzle_wall_loads`: from a nozzle contour to thrust and wall pressures, and from them to the structure's loads |
+| [docs/design-sweep.md](../design-sweep.md) | `design_sweep`: many design iterations in one call (CAD, checks, meshing, analysis), sampled or optimised, with the table, the best point and the Pareto set |
 | [docs/mcp-clients.md](../mcp-clients.md) | connecting AI clients (Claude Code, Codex) to the MCP server |
+| [docs/python.md](../python.md) | the Python client `python/openphysicsai`: the typed MCP client and the result readers, its decisions and checks |
+| [docs/campaign.md](../campaign.md) | a design campaign on disk (every MCP call, picture, number and decision) and its visual report, dossier and number check (`tools/campaign/`) |
+| [docs/map/states.json](states.json) | the five verification states of every capability family, as data, checked by `tools/states_check.py` |
 | [docs/control-protocol.md](../control-protocol.md) | the control socket protocol |
 
 ## The release documentation set (shipped inside the package)
@@ -62,6 +70,7 @@ design: [certificate.md](../design/certificate.md).
 | [docs/release/AI_CLIENTS.md](../release/AI_CLIENTS.md) | driving the release from an AI client, and what to check in its answer |
 | [docs/release/REFERENCE_CASES.md](../release/REFERENCE_CASES.md) | reproducing the reference and evaluation cases |
 | [docs/release/ADDING_A_TEST.md](../release/ADDING_A_TEST.md) | where a new test case goes |
+| [docs/release/GATES.md](../release/GATES.md) | the local gates (`make check`, `make test-quick`, the tiers, states_check S8): what each covers, how it reads its lists from the build, and the record of 2026-11-04 |
 | [docs/release/REPORTING_FAILURES.md](../release/REPORTING_FAILURES.md) | what a useful failure report contains |
 | [docs/release/NOTICE.md](../release/NOTICE.md) | licence state, third-party status, data provenance |
 
@@ -103,7 +112,7 @@ design: [certificate.md](../design/certificate.md).
 | Document | What it is |
 |---|---|
 | [examples/bracket_comparison/README.md](../../examples/bracket_comparison/README.md) | the bracket comparison example and what to expect from it |
-| [expected_output/report.md](../../examples/bracket_comparison/expected_output/report.md) | the evidence record the packaged example must reproduce bitwise |
+| [expected_output/report.md](../../examples/bracket_comparison/expected_output/report.md) | the example's evidence record as 0.3.0-rc2 made it; `tools/package.sh` makes the packaged copy again, and the installed example must reproduce that copy bitwise |
 
 ## Release, readiness and distribution
 

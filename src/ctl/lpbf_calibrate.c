@@ -24,11 +24,14 @@ static JsonValue *json_pair(double a, double b) {
 }
 
 /* One build in one orientation. The case is the same for both: the mesh lays the part along its own x and the build
- * orientation only decides which component of the machine-frame tensor lies along that axis. */
+ * orientation only decides which component of the machine-frame tensor lies along that axis. In the scan frame
+ * (docs/contracts/lpbf-build.md section 21) eps is (e_parallel, e_perpendicular) and the orientation is the plate angle,
+ * 0 or 90, by which the build turns each printed layer's tensor (lpbf_strain_layers). */
 static bool trial(Job *job, LpbfCalibration *cal, const double eps[2], int orientation, double lo, double hi,
                   double *tip, char *code, size_t codelen, char *err, size_t errlen) {
     cal->c->s.eps[0] = eps[0], cal->c->s.eps[1] = eps[1], cal->c->s.eps[2] = cal->ezz;
     cal->c->s.orientation = orientation;
+    cal->c->s.angle_given = false; /* the fit builds X and Y itself */
     cal->c->eps_model[0] = orientation ? eps[1] : eps[0];
     cal->c->eps_model[1] = orientation ? eps[0] : eps[1];
     cal->c->eps_model[2] = cal->ezz;
@@ -46,19 +49,22 @@ static bool residual(Job *job, LpbfCalibration *cal, const double eps[2], double
     double span = 0.9 / (double)(cal->max_builds ? cal->max_builds : 12);
     double base = fmin(0.9, span * cal->builds);
     char stage[96];
-    snprintf(stage, sizeof stage, "%s: exx %.6g, eyy %.6g, build X", what, eps[0], eps[1]);
+    snprintf(stage, sizeof stage, "%s: %s %.6g, %s %.6g, build X", what, cal->c->s.scan_frame ? "e_parallel" : "exx", eps[0],
+             cal->c->s.scan_frame ? "e_perpendicular" : "eyy", eps[1]);
     job_progress(job, base, stage);
     if (!trial(job, cal, eps, 0, base, base + span, &tip[0], code, codelen, err, errlen)) return false;
     base = fmin(0.9, span * cal->builds);
-    snprintf(stage, sizeof stage, "%s: exx %.6g, eyy %.6g, build Y", what, eps[0], eps[1]);
+    snprintf(stage, sizeof stage, "%s: %s %.6g, %s %.6g, build Y", what, cal->c->s.scan_frame ? "e_parallel" : "exx", eps[0],
+             cal->c->s.scan_frame ? "e_perpendicular" : "eyy", eps[1]);
     job_progress(job, base, stage);
     if (!trial(job, cal, eps, 1, base, base + span, &tip[1], code, codelen, err, errlen)) return false;
     res[0] = tip[0] - cal->target[0];
     res[1] = tip[1] - cal->target[1];
     JsonValue *h = json_object();
     json_set_string(h, "what", what);
-    json_set_number(h, "exx", eps[0]);
-    json_set_number(h, "eyy", eps[1]);
+    bool scan = cal->c->s.scan_frame; /* section 21 */
+    json_set_number(h, scan ? "e_parallel" : "exx", eps[0]);
+    json_set_number(h, scan ? "e_perpendicular" : "eyy", eps[1]);
     json_set_number(h, "tip_x_mm", 1e3 * tip[0]);
     json_set_number(h, "tip_y_mm", 1e3 * tip[1]);
     json_set_number(h, "error_x_pct", 100.0 * res[0] / cal->target[0]);
@@ -165,16 +171,47 @@ JsonValue *lpbf_calibration_summary_json(const LpbfCalibration *cal) {
     json_set_string(o, "strategy", cal->strategy);
     json_set_bool(o, "converged", cal->converged);
     JsonValue *fit = json_set_object(o, "inherent_strain");
-    json_set_number(fit, "exx", cal->fit[0]);
-    json_set_number(fit, "eyy", cal->fit[1]);
-    json_set_number(fit, "ezz", cal->ezz);
-    json_set_string(fit, "frame", "machine frame: a Y build takes eyy along the part's axis");
-    json_set_string(fit, "ezz_note", "held, not fitted: two deflections cannot separate three components, and the "
-                                     "calibration that produced the reference tensors held it at the same value");
-    char src[320];
-    snprintf(src, sizeof src, "fitted by OpenPhysicsAI lpbf_calibrate on %s, against %s", cal->strategy, cal->target_source);
+    if (cal->c->s.scan_frame) { /* section 21: e_parallel and e_perpendicular for the stated schedule */
+        json_set_number(fit, "e_parallel", cal->fit[0]);
+        json_set_number(fit, "e_perpendicular", cal->fit[1]);
+        json_set_number(fit, "e_zz", cal->ezz);
+        json_set_string(fit, "frame", "scan frame: e_parallel along the scan vectors, e_perpendicular across them; the X build at plate "
+                                      "angle 0 and the Y build at 90 turn each printed layer's tensor by its hatch angle minus the plate "
+                                      "angle (docs/contracts/lpbf-build.md section 21). The fitted pair belongs to this schedule");
+        json_set_string(fit, "ezz_note", "held at fit.ezz, not fitted: two deflections cannot separate three components");
+        JsonValue *sm = lpbf_model_json(cal->c); /* the schedule as the builds used it */
+        JsonValue *ss = json_take(sm, "scan_strategy");
+        if (ss) json_set(fit, "scan_strategy", ss);
+        json_free(sm);
+    } else {
+        json_set_number(fit, "exx", cal->fit[0]);
+        json_set_number(fit, "eyy", cal->fit[1]);
+        json_set_number(fit, "ezz", cal->ezz);
+        json_set_string(fit, "frame", "machine frame: a Y build takes eyy along the part's axis");
+        json_set_string(fit, "ezz_note", "held, not fitted: two deflections cannot separate three components, and the "
+                                         "calibration that produced the reference tensors held it at the same value");
+    }
+    /* The source stays within the 159 characters every operation's inherent_strain.source takes, so that the fitted
+     * object reads back (docs/contracts/lpbf-build.md section 22.1): the prefix and the strategy (63 characters at most
+     * by the schema and by LpbfCalibration.strategy). The rest of the provenance, the target's source verbatim
+     * included, is the structured object `fitted`, which lpbf_build_run takes back and records in its model. */
+#define FIT_SOURCE_PREFIX "fitted by OpenPhysicsAI lpbf_calibrate on "
+    _Static_assert(sizeof FIT_SOURCE_PREFIX - 1 + sizeof cal->strategy - 1 <= 159, "the fit's source must fit inherent_strain.source");
+    char src[sizeof FIT_SOURCE_PREFIX + sizeof cal->strategy];
+    snprintf(src, sizeof src, FIT_SOURCE_PREFIX "%s", cal->strategy);
+#undef FIT_SOURCE_PREFIX
     json_set_string(fit, "source", src);
     json_set_string(fit, "provenance", "calibrated");
+    JsonValue *fd = json_set_object(fit, "fitted");
+    json_set_string(fd, "operation", "lpbf_calibrate");
+    json_set_string(fd, "strategy", cal->strategy);
+    json_set_string(fd, "target_source", cal->target_source);
+    json_set_string(fd, "target_provenance", cal->target_prov_text[0] ? cal->target_prov_text : provenance_name(cal->target_prov));
+    json_set_number(fd, "tip_uz_after_cut_x_mm", 1e3 * cal->target[0]);
+    json_set_number(fd, "tip_uz_after_cut_y_mm", 1e3 * cal->target[1]);
+    json_set(fd, "element_size_mm", json_vec3(1e3 * cal->c->c.h[0], 1e3 * cal->c->c.h[1], 1e3 * cal->c->c.h[2]));
+    json_set_number(fd, "layer_thickness_mm", 1e3 * cal->c->s.layer_thickness);
+    json_set_string(fd, "frame", cal->c->s.scan_frame ? "scan" : "machine");
     JsonValue *t = json_set_object(o, "target");
     json_set_number(t, "tip_uz_after_cut_x_mm", 1e3 * cal->target[0]);
     json_set_number(t, "tip_uz_after_cut_y_mm", 1e3 * cal->target[1]);
@@ -196,11 +233,11 @@ JsonValue *lpbf_calibration_summary_json(const LpbfCalibration *cal) {
     json_set_int(f, "builds", cal->builds);
     json_set_int(f, "build_limit", cal->max_builds);
     json_set_int(f, "secant_steps", cal->iterations);
-    json_set_number(f, "start_exx", cal->start[0]);
-    json_set_number(f, "start_eyy", cal->start[1]);
+    json_set_number(f, cal->c->s.scan_frame ? "start_e_parallel" : "start_exx", cal->start[0]);
+    json_set_number(f, cal->c->s.scan_frame ? "start_e_perpendicular" : "start_eyy", cal->start[1]);
     json_set_string(f, "start_source", cal->start_source);
-    json_set(f, "bounds_exx", json_pair(cal->lo[0], cal->hi[0]));
-    json_set(f, "bounds_eyy", json_pair(cal->lo[1], cal->hi[1]));
+    json_set(f, cal->c->s.scan_frame ? "bounds_e_parallel" : "bounds_exx", json_pair(cal->lo[0], cal->hi[0]));
+    json_set(f, cal->c->s.scan_frame ? "bounds_e_perpendicular" : "bounds_eyy", json_pair(cal->lo[1], cal->hi[1]));
     json_set_number(f, "seconds", cal->seconds);
     json_set(o, "history", json_clone(cal->history));
     JsonValue *m = json_set_object(o, "discretisation");

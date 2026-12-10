@@ -3,12 +3,14 @@
 #include "../src/geom/hexmesh.h"
 #include "../src/geom/mesh.h"
 #include "../src/geom/patches.h"
+#include "../src/geom/repair.h"
 #include "../src/geom/surface.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Printing-mesh criteria, declared 2026-10-03 before the first run:
  * PM1: 20 x 10 x 5 mm box, h=(0.4,0.5,0.2) mm: exactly 25,000 cells, positive box Jacobians,
@@ -24,7 +26,16 @@
  * PM5: the source volume of the closed PM1 box is translation-invariant to 1e-9 relative after a 1 km x/y
  *      translation in double precision (a numerical robustness fixture, not a physical build).
  * --bench-ownership reports an eight-body 64,000-cell fixture: geometry/ownership checks are exact;
- * timing is reported, with no acceptance threshold because the laptop is shared. */
+ * timing is reported, with no acceptance threshold because the laptop is shared.
+ *
+ * Surface-tag criteria (GOALS.md G22 item 3, docs/contracts/stl-tags.md), declared 2026-10-08 before the first run:
+ * TG1: a binary STL saved with attribute ids reads back with the same 16-bit value on every record; the same triangles
+ *      saved without ids read back as zeros; an ASCII STL reports no attribute field (NULL).
+ * TG2: mesh_repair_tagged on a tagged 40 x 10 x 5 box soup with duplicated vertices (one copy moved within the weld
+ *      tolerance), a degenerate facet, a duplicated facet and one top facet missing: every kept facet carries the tag of
+ *      the input facet with the same corners; the facet that fills the hole takes the top's tag, which owns most of the
+ *      hole's boundary (the 41.2 mm diagonal against 40 and 10 mm of side rims); without tags the repair returns none
+ *      and the same geometry. */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -530,6 +541,118 @@ static void test_ring_symmetry(void) {
     }
 }
 
+/* TG1, TG2 (header): the attribute field of a binary STL, and repair carrying a tag per facet */
+static bool same_corners(const vec3 *a, const vec3 *b) {
+    int used[3] = {0, 0, 0}, hit = 0;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            if (used[j]) continue;
+            double d = fabs((double)a[i].x - b[j].x) + fabs((double)a[i].y - b[j].y) + fabs((double)a[i].z - b[j].z);
+            if (d < 1e-4) {
+                used[j] = 1, hit++;
+                break;
+            }
+        }
+    return hit == 3;
+}
+
+static void test_surface_tags(void) {
+    printf("== TG surface tags in the STL attribute field and through repair\n");
+    char dir[256], bin[300], plain[300], ascii[300], cmd[400], err[256];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(dir, sizeof dir, "%s/openphysics-tags-meshtest-%ld", tmp ? tmp : "/tmp", (long)getpid());
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+    if (system(cmd) != 0) {
+        CHECK(false, "cannot make %s", dir);
+        return;
+    }
+    snprintf(bin, sizeof bin, "%s/tagged.stl", dir), snprintf(plain, sizeof plain, "%s/plain.stl", dir), snprintf(ascii, sizeof ascii, "%s/ascii.stl", dir);
+    Mesh box;
+    mesh_init(&box);
+    add_box(&box, 0, 0, 0, 40, 10, 5); /* triangles: 0,1 bottom; 2,3 top; 4,5 y0; 6,7 y1; 8,9 x0; 10,11 x1 */
+    static const uint16_t TAG[12] = {1, 1, 5, 5, 7, 7, 7, 7, 8, 8, 8, 8};
+    uint16_t big[12];
+    for (int t = 0; t < 12; t++) big[t] = (uint16_t)(TAG[t] == 8 ? 65535 : TAG[t]); /* both bytes of the field */
+
+    /* TG1 */
+    Mesh in;
+    uint16_t *attr = NULL;
+    bool ok = mesh_save_stl_attr(bin, &box, big, err, sizeof err) && mesh_load_stl_attr(bin, &in, NULL, 0, 0, &attr, err, sizeof err);
+    CHECK(ok && attr && in.tri_count == 12, "TG1 a binary STL with ids reads back: %s", ok ? "" : err);
+    bool same = ok && attr;
+    for (int t = 0; same && t < 12; t++) same = attr[t] == big[t];
+    CHECK(same, "TG1 every record's 16-bit attribute reads back as written (65535 included)");
+    if (ok) mesh_free(&in);
+    free(attr), attr = NULL;
+    ok = mesh_save_stl(plain, &box, err, sizeof err) && mesh_load_stl_attr(plain, &in, NULL, 0, 0, &attr, err, sizeof err);
+    bool zeros = ok && attr;
+    for (int t = 0; zeros && t < 12; t++) zeros = attr[t] == 0;
+    CHECK(zeros, "TG1 an STL saved without ids reads back zeros");
+    if (ok) mesh_free(&in);
+    free(attr), attr = NULL;
+    FILE *f = fopen(ascii, "w");
+    if (f) {
+        fprintf(f, "solid a\n");
+        for (int t = 0; t < 12; t++) {
+            fprintf(f, " facet normal 0 0 0\n  outer loop\n");
+            for (int k = 0; k < 3; k++) fprintf(f, "   vertex %.9g %.9g %.9g\n", box.pos[3 * t + k].x, box.pos[3 * t + k].y, box.pos[3 * t + k].z);
+            fprintf(f, "  endloop\n endfacet\n");
+        }
+        fprintf(f, "endsolid a\n");
+        fclose(f);
+    }
+    attr = (uint16_t *)1; /* must be reset to NULL */
+    ok = mesh_load_stl_attr(ascii, &in, NULL, 0, 0, &attr, err, sizeof err);
+    CHECK(ok && attr == NULL && in.tri_count == 12, "TG1 an ASCII STL has no attribute field (NULL)");
+    if (ok) mesh_free(&in);
+
+    /* TG2: the damaged, tagged soup */
+    Mesh dm;
+    mesh_init(&dm);
+    uint16_t dtag[16];
+    int nd = 0;
+    for (int t = 0; t < 12; t++) {
+        if (t == 2) continue; /* a top facet missing: a hole of three edges */
+        vec3 p[3] = {box.pos[3 * t], box.pos[3 * t + 1], box.pos[3 * t + 2]};
+        if (t == 6) p[0].x += 1e-5f; /* a duplicated vertex moved within the weld tolerance (4.2e-5 mm here) */
+        mesh_add_tri(&dm, p[0], p[1], p[2]);
+        dtag[nd++] = TAG[t];
+    }
+    mesh_add_tri(&dm, v3(1, 0, 1), v3(2, 0, 2), v3(3, 0, 3)); /* degenerate (collinear) */
+    dtag[nd++] = 9;
+    mesh_add_tri(&dm, box.pos[12], box.pos[13], box.pos[14]); /* triangle 4 again */
+    dtag[nd++] = 7;
+    MeshRepairOptions ro;
+    mesh_repair_defaults(&ro);
+    MeshRepairReport rr;
+    Mesh out;
+    uint16_t *otag = NULL;
+    ok = mesh_repair_tagged(&dm, dtag, &ro, &out, &otag, &rr, err, sizeof err);
+    CHECK(ok && otag && out.tri_count == 12 && rr.triangles_added == 1 && rr.degenerate_removed == 1 && rr.duplicate_removed == 1,
+          "TG2 the repair keeps 11 facets and fills one (%u facets, %u added, %u degenerate and %u duplicate removed): %s", ok ? out.tri_count : 0,
+          rr.triangles_added, rr.degenerate_removed, rr.duplicate_removed, ok ? "" : err);
+    int wrong = 0, matched = 0;
+    for (uint32_t t = 0; ok && otag && t + 1 < out.tri_count; t++) {
+        int src = -1;
+        for (int s = 0; s < 12 && src < 0; s++)
+            if (s != 2 && same_corners(out.pos + 3 * t, box.pos + 3 * s)) src = s;
+        if (src < 0) continue;
+        matched++;
+        wrong += otag[t] != TAG[src];
+    }
+    CHECK(ok && matched == 11 && !wrong, "TG2 every kept facet keeps its source's tag (%d matched, %d wrong)", matched, wrong);
+    CHECK(ok && otag && otag[out.tri_count - 1] == 5, "TG2 the filling facet takes the top's tag 5, which owns most of the hole's boundary (got %u)",
+          ok && otag ? otag[out.tri_count - 1] : 0);
+    if (ok) mesh_free(&out);
+    free(otag), otag = (uint16_t *)1;
+    ok = mesh_repair_tagged(&dm, NULL, &ro, &out, &otag, &rr, err, sizeof err);
+    CHECK(ok && otag == NULL && out.tri_count == 12, "TG2 without tags the repair returns none and the same 12 facets");
+    if (ok) mesh_free(&out);
+    mesh_free(&dm), mesh_free(&box);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd) != 0) printf("  (could not remove %s)\n", dir);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--bench-ownership")) {
         benchmark_ownership();
@@ -539,6 +662,7 @@ int main(int argc, char **argv) {
     test_hexmesh();
     test_print_mesh();
     test_ring_symmetry();
+    test_surface_tags();
     printf("\n%s: %d passed, %d failed\n", g_fail ? "MESH TESTS FAILED" : "ALL MESH TESTS PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

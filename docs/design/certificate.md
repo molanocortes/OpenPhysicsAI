@@ -95,8 +95,21 @@ with the reason when the rules above are not met. It must not be reachable by as
 ## 4. What an additive-manufacturing-aware certificate needs
 
 A printed part is not its CAD model. For the anchor application (LPBF) and for FFF, a certificate about an
-**as-printed** part needs, from the process simulation, these inputs — none of which exist in `main` today
-(`fffprint.c` is arriving on `am-process`, LPBF is not started):
+**as-printed** part needs, from the process simulation, these inputs. When this section was written none of them
+existed. Their LPBF state on 2026-11-05: `lpbf_build_run` computes the residual stress field, the distortion after the
+cut and the support removal, the supports and their removal, the build orientation and a stress-relief heat treatment
+([lpbf-build.md](../contracts/lpbf-build.md); since section 21 also a scan strategy, the hatch angle of every printed
+layer, and a part at any angle on the plate, as a rotation of its strain tensor), and its `service` stage carries the
+residual stress into a loaded analysis, the first row below: the as-built part, taken off the plate and mounted in the
+project's own fixed selections, is loaded by the project's loads and gravity on the same model, J2 continuing from the
+residual state, and reports the peak von Mises with its residual and load parts and the margin against the material's
+sourced yield
+([section 19](../contracts/lpbf-build.md#19-the-as-built-part-under-its-service-loads-service-2026-11-05)). That stage
+is implemented, verified (V19a to V19h, rerun after the review of 2026-11-05: V19f's plastic balance against its dated
+amendment, V19g's `make test-quick` clause met on the rerun), integrated and reachable through MCP (`lpbf_build_run`),
+and not validated: the residual stress rests on an inherent strain fitted to distortion only, so the margin is
+labelled model-only, against one isotropic yield (for AlSi10Mg the mean of XY and Z). The FFF rows were not reviewed
+in that change.
 
 | Needed | Why | Where it would come from |
 |---|---|---|
@@ -167,7 +180,10 @@ Without trusting this project, and without the original machine:
 5. **Check the criterion was fixed before the run** (`written_before_run`, and its presence in the study definition's
    hash, not only in the certificate).
 6. **Cross-check the physics independently**, at grade A/N3: the CalculiX path in
-   [../../tools/ccx_crosscheck.py](../../tools/ccx_crosscheck.py) exports the same discrete problem for another solver.
+   [../../tools/ccx_crosscheck.py](../../tools/ccx_crosscheck.py) exports the same discrete problem for another solver,
+   for hex8 voxel runs and, since 2026-11-04, TET4 and TET10 runs too (`make test-crosscheck`, criteria and results in
+   [../release/REFERENCE_CASES.md](../release/REFERENCE_CASES.md#structural-verification-observed-order-of-accuracy-and-calculix-element-for-element-on-tetrahedra));
+   it refuses by name a run whose conditions or material a deck cannot carry.
    The vision explicitly allows standing on established open-source solvers as references.
 
 **Proposed rule:** a certificate that cannot be replayed is void. That is why the record's reproduction section, the

@@ -7,16 +7,54 @@
 #include "transient_analysis.h"
 #include "../mech/mech_struct.h"
 
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+bool op_linear_solver(OpResult *out, const JsonValue *p, int *solid, int *thermal) {
+    const char *sv = json_get_str(p, "solver", "auto");
+    *solid = !strcmp(sv, "direct") ? SOLID_SOLVER_DIRECT : (!strcmp(sv, "iterative") ? SOLID_SOLVER_PCG : SOLID_SOLVER_AUTO);
+    *thermal = THERMAL_LINEAR_AUTO;
+    const JsonValue *ls = json_get(p, "linear_solver");
+    if (!ls) return true;
+    static const char *const NAME[4] = {"auto", "direct", "pcg_jacobi", "pcg_amg"};
+    static const int SOLID[4] = {SOLID_SOLVER_AUTO, SOLID_SOLVER_DIRECT, SOLID_SOLVER_PCG_JACOBI, SOLID_SOLVER_PCG_AMG};
+    static const int THERMAL[4] = {THERMAL_LINEAR_AUTO, THERMAL_LINEAR_DIRECT, THERMAL_LINEAR_JACOBI, THERMAL_LINEAR_AMG};
+    const char *v = json_str(ls) ? json_str(ls) : "";
+    int k = 0;
+    while (k < 4 && strcmp(v, NAME[k])) k++;
+    if (k == 4) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "auto, direct, pcg_jacobi or pcg_amg", "unknown linear_solver '%s'", v);
+        return false;
+    }
+    if (k == 0) return true; /* auto leaves the older solver's choice */
+    if ((*solid == SOLID_SOLVER_DIRECT && k != 1) || (*solid == SOLID_SOLVER_PCG && k == 1)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "give linear_solver alone (solver is its older, coarser form)", "solver '%s' contradicts linear_solver '%s'", sv, v);
+        return false;
+    }
+    *solid = SOLID[k], *thermal = THERMAL[k];
+    return true;
+}
+
+const char *op_linear_solver_name(int s) {
+    switch (s) {
+    case SOLID_SOLVER_DIRECT: return "direct";
+    case SOLID_SOLVER_PCG: return "iterative";
+    case SOLID_SOLVER_PCG_AMG: return "pcg_amg";
+    case SOLID_SOLVER_PCG_JACOBI: return "pcg_jacobi";
+    case SOLID_SOLVER_MG: return "mg"; /* the voxel multigrid: no operation selects it (gendesign and topotest do) */
+    default: return "auto";
+    }
+}
+
 static bool parse_settings(OpResult *out, const JsonValue *p, StaticSettings *s) {
     memset(s, 0, sizeof *s);
     s->formulation = strcmp(json_get_str(p, "formulation", "incompatible_modes"), "full_integration") ? HEX8_INCOMPATIBLE : HEX8_FULL;
-    const char *sv = json_get_str(p, "solver", "auto");
-    s->solver = !strcmp(sv, "direct") ? SOLID_SOLVER_DIRECT : (!strcmp(sv, "iterative") ? SOLID_SOLVER_PCG : SOLID_SOLVER_AUTO);
+    int solid = 0, thermal = 0;
+    if (!op_linear_solver(out, p, &solid, &thermal)) return false;
+    s->solver = (SolidSolver)solid;
     s->pcg_tol = json_get_num(p, "tolerance", 1e-10);
     s->reference_temperature_k = 293.15;
     s->printed = !strcmp(json_get_str(json_get(p, "material_model"), "type", ""), "orthotropic"); /* G17: the printed model's stiffness */
@@ -27,10 +65,11 @@ static bool parse_settings(OpResult *out, const JsonValue *p, StaticSettings *s)
     return true;
 }
 
-static const char *solver_name(SolidSolver s) { return s == SOLID_SOLVER_DIRECT ? "direct" : (s == SOLID_SOLVER_PCG ? "iterative" : "auto"); }
+static const char *solver_name(SolidSolver s) { return op_linear_solver_name(s); }
 
 /* the complete, hashable description of a run: settings, software, setup, mesh and the resolved material records */
-static JsonValue *run_spec(Engine *e, const StaticSettings *s, const StaticModel *m, const JsonValue *material_model, char hash[65]) {
+static JsonValue *run_spec(Engine *e, const StaticSettings *s, const StaticModel *m, const JsonValue *material_model, const JsonValue *sensitivity,
+                           char hash[65]) {
     Project *proj = e->proj;
     JsonValue *spec = json_object();
     json_set_string(spec, "format", "navier-am-run-spec");
@@ -64,6 +103,7 @@ static JsonValue *run_spec(Engine *e, const StaticSettings *s, const StaticModel
         if (material_lookup(proj->user_materials, m->mat_id[i], &rec, err, sizeof err)) json_push(mats, json_clone(rec.json));
     }
     if (material_model) json_set(spec, "material_model", json_clone(material_model)); /* a printed part: another run */
+    if (sensitivity) json_set(spec, "sensitivity", json_clone(sensitivity)); /* the shape sensitivity: another run */
     size_t n = 0;
     char *text = json_dump(spec, JSON_SORTED, &n, NULL);
     sha256_hex_of(text ? text : "", text ? n : 0, hash);
@@ -109,7 +149,7 @@ static void op_setup_validate(Engine *e, JsonValue *p, OpResult *out) {
     if (m.fixed) json_set(v, "model", static_model_summary_json(&m));
     if (ready) {
         char hash[65];
-        json_free(run_spec(e, &s, &m, NULL, hash));
+        json_free(run_spec(e, &s, &m, NULL, NULL, hash));
         json_set_string(v, "spec_hash", hash);
     }
     json_set(v, "assumptions", assumptions_json(e->proj));
@@ -199,6 +239,12 @@ static bool printed_mesh_choice(Engine *e, const JsonValue *mm, JsonValue **reco
 static void op_analysis_run(Engine *e, JsonValue *p, OpResult *out) {
     if (!op_need_project(e, out)) return;
     const char *analysis = json_get_str(p, "analysis", "static_structural");
+    const JsonValue *sensitivity = json_get(p, "sensitivity");
+    if (sensitivity && strcmp(analysis, "static_structural") != 0) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "omit sensitivity, or run static_structural", "sensitivity applies to static_structural analyses, not to %s",
+                analysis);
+        return;
+    }
     if (strcmp(analysis, "static_structural") != 0) {
         op_thermal_submit(e, p, out, analysis);
         return;
@@ -257,8 +303,16 @@ static void op_analysis_run(Engine *e, JsonValue *p, OpResult *out) {
             return;
         }
     }
+    if (sensitivity) { /* the shape sensitivity (static_shape.c): refused here, before a job, when it does not apply */
+        char scode[48] = "", serr[800] = "";
+        if (!static_shape_prepare(proj, sensitivity, r, scode, sizeof scode, serr, sizeof serr)) {
+            op_fail(out, nv_err_from_name(scode), "docs/analysis.md, \"Shape sensitivity\", lists what the derivative covers", "%s", serr);
+            json_free(warnings), static_results_free(r), json_free(mesh_choice);
+            return;
+        }
+    }
     char hash[65];
-    JsonValue *spec = run_spec(e, &s, &r->model, mech_static_printed_description(r), hash);
+    JsonValue *spec = run_spec(e, &s, &r->model, mech_static_printed_description(r), sensitivity, hash);
     char active[64];
     if (!json_get_bool(p, "allow_duplicate", false) && jobs_find_active(e->jobs, hash, active, sizeof active)) {
         JsonValue *v = json_object();
@@ -324,18 +378,11 @@ static void op_analysis_run(Engine *e, JsonValue *p, OpResult *out) {
     op_succeed(out, v);
 }
 
-static bool valid_job_id(const char *id) {
-    if (!id || strncmp(id, "job-", 4) != 0 || strlen(id) > 63) return false;
-    for (const char *c = id; *c; c++)
-        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-')) return false;
-    return true;
-}
-
 bool op_project_run_dir(Engine *e, const char *id, char *out, size_t cap) {
     bool ok = false;
     engine_lock(e);
     Project *proj = engine_project_locked(e);
-    if (proj && valid_job_id(id)) {
+    if (proj && job_id_valid(id)) {
         char runs[NV_PATH_MAX];
         ok = path_join(runs, sizeof runs, proj->dir, "runs") && path_join(out, cap, runs, id) && path_is_dir(out);
     }
@@ -343,50 +390,157 @@ bool op_project_run_dir(Engine *e, const char *id, char *out, size_t cap) {
     return ok;
 }
 
+/* the runs folders the index covers: the open project's first, then <workspace>/<name>/runs of every project in the
+ * workspace; malloc'd, free with free_folders */
+static int runs_folders(Engine *e, char ***out) {
+    int n = 0, cap = 16;
+    char **f = malloc((size_t)cap * sizeof *f);
+    if (!f) {
+        *out = NULL;
+        return 0;
+    }
+    engine_lock(e);
+    Project *proj = engine_project_locked(e);
+    char p[NV_PATH_MAX], own[NV_PATH_MAX] = "", real[NV_PATH_MAX];
+    if (proj && path_join(p, sizeof p, proj->dir, "runs") && path_is_dir(p) && (f[n] = strdup(p))) {
+        n++;
+        if (!path_real(p, own, sizeof own)) own[0] = 0;
+    }
+    engine_unlock(e);
+    int first_ws = n;
+    DIR *d = opendir(e->cfg.workspace);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char proj_dir[NV_PATH_MAX];
+        if (!path_join(proj_dir, sizeof proj_dir, e->cfg.workspace, de->d_name) || !path_join(p, sizeof p, proj_dir, "runs") || !path_is_dir(p)) continue;
+        bool canonical = path_real(p, real, sizeof real); /* run directories are reported by their canonical path in every session */
+        if (own[0] && canonical && !strcmp(real, own)) continue; /* the open project, already first */
+        if (n == cap) {
+            char **g = realloc(f, (size_t)(2 * cap) * sizeof *g);
+            if (!g) break;
+            f = g, cap *= 2;
+        }
+        f[n] = strdup(canonical ? real : p);
+        if (f[n]) n++;
+    }
+    if (d) closedir(d);
+    /* readdir order is the file system's: sort the workspace folders so that the first folder of a duplicated job id is
+     * always the same one */
+    for (int i = first_ws + 1; i < n; i++)
+        for (int j = i; j > first_ws && strcmp(f[j - 1], f[j]) > 0; j--) {
+            char *t = f[j];
+            f[j] = f[j - 1], f[j - 1] = t;
+        }
+    *out = f;
+    return n;
+}
+
+static void free_folders(char **f, int n) {
+    for (int i = 0; i < n; i++) free(f[i]);
+    free(f);
+}
+
+bool op_find_disk_run(Engine *e, const char *id, RunEntry *out) {
+    if (!job_id_valid(id)) return false;
+    char **f = NULL;
+    int n = runs_folders(e, &f);
+    bool found = runindex_find(e->runs, (const char *const *)f, n, id, out);
+    free_folders(f, n);
+    return found;
+}
+
+bool op_disk_results_dir(Engine *e, const char *id, const char *results_file, char *dir, size_t cap, OpResult *out) {
+    RunEntry re;
+    if (!op_find_disk_run(e, id, &re)) {
+        op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session and the run directories of the open project and the workspace",
+                "no job '%s' in this session, in the runs folder of the open project or in a project of the workspace (%s)", id, e->cfg.workspace);
+        return false;
+    }
+    if (!strcmp(re.state, "unreadable")) {
+        op_fail(out, NV_ERR_IO, "run the analysis again; the damaged run directory can be deleted", "the run directory of '%s' is unreadable: %s", id, re.reason);
+        op_fail_detail(out, "run_directory", json_string(re.run_dir));
+        return false;
+    }
+    if (strcmp(re.state, "succeeded")) {
+        bool resumable = re.has_checkpoint && (!strcmp(re.state, "interrupted") || !strcmp(re.state, "paused") || !strcmp(re.state, "cancelled"));
+        op_fail(out, NV_ERR_PRECONDITION,
+                re.elsewhere ? "wait for it: job_status reports its state from the run directory, and its results appear when it finishes"
+                : resumable  ? "job_resume continues the run from its checkpoint (open its project first); a partial history is not published as results"
+                             : "job_status shows why it did not finish",
+                "job '%s' is %s and has no results: %s%s%s", id, re.state, re.reason, re.error[0] ? ": " : "", re.error);
+        op_fail_detail(out, "run_directory", json_string(re.run_dir));
+        return false;
+    }
+    if (results_file && strcmp(re.results_file, results_file)) {
+        op_fail(out, NV_ERR_UNSUPPORTED, "use the operations of its kind", "job '%s' (%s) has no %s that this operation reads", id, re.kind[0] ? re.kind : "unknown kind",
+                results_file);
+        return false;
+    }
+    snprintf(dir, cap, "%s", re.run_dir);
+    return true;
+}
+
 static void op_job_status(Engine *e, JsonValue *p, OpResult *out) {
     const char *id = json_get_str(p, "job_id", "");
     JsonValue *st = jobs_status_json(e->jobs, id, json_get_num(p, "wait_seconds", 0));
-    if (st) {
+    /* a job this session only loaded results of is reported as its run directory says, as in any other session */
+    bool loaded = st && !strncmp(json_get_str(st, "source", ""), "run directory", 13);
+    RunEntry re;
+    if (st && !(loaded && op_find_disk_run(e, id, &re))) {
         op_succeed(out, st);
         return;
     }
-    char dir[NV_PATH_MAX], path[NV_PATH_MAX];
-    if (op_project_run_dir(e, id, dir, sizeof dir)) {
-        path_join(path, sizeof path, dir, "summary.json");
-        JsonError je;
-        JsonValue *summary = json_read_file(path, (size_t)64 << 20, &je);
-        JsonValue *v = json_object();
-        json_set_string(v, "job_id", id);
-        json_set_string(v, "run_directory", dir);
-        json_set_string(v, "source", "run directory of the open project (the job ran in an earlier session)");
-        char err[512];
-        ThermalCheckpoint *ck = summary ? NULL : thermal_checkpoint_read(dir, true, err, sizeof err);
-        if (summary) {
-            json_set_string(v, "state", "succeeded");
-            json_set(v, "summary", summary);
-        } else if (ck) {
-            /* the process that ran the job ended before it finished (killed, crashed or shut down) */
-            json_set_string(v, "state", "interrupted");
+    bool in_memory = loaded && json_get_bool(st, "results_in_memory", false);
+    json_free(st);
+    /* a job of an earlier session or another process: what its run directory says (runindex.h) */
+    if (loaded || op_find_disk_run(e, id, &re)) {
+        JsonValue *v = runentry_json(&re, true);
+        if (loaded) json_set_bool(v, "results_in_memory", in_memory);
+        char path[NV_PATH_MAX], err[512];
+        if (!strcmp(re.state, "succeeded") && re.has_summary) {
+            path_join(path, sizeof path, re.run_dir, "summary.json");
+            JsonError je;
+            JsonValue *summary = json_read_file(path, (size_t)64 << 20, &je);
+            if (summary) json_set(v, "summary", summary);
+        }
+        ThermalCheckpoint *ck = strcmp(re.state, "succeeded") && re.has_checkpoint ? thermal_checkpoint_read(re.run_dir, true, err, sizeof err) : NULL;
+        if (ck) {
             json_set(v, "checkpoint", thermal_checkpoint_info_json(ck));
-            json_set_string(v, "message", "the run stopped before it finished, but it has a checkpoint");
+            thermal_checkpoint_free(ck);
+        }
+        if (!strcmp(re.state, "interrupted") || !strcmp(re.state, "unknown"))
+            json_set_string(v, "message", ck ? "the run stopped before it finished, but it has a checkpoint" : "the run did not finish: there are no results");
+        if (ck && !re.elsewhere) {
             JsonValue *rec = json_set_array(v, "recovery_options");
             json_push(rec, json_string("job_resume continues it from the checkpoint time, provided mesh, materials, conditions and settings are unchanged"));
             json_push(rec, json_string("analysis_run starts it again from the beginning"));
-            thermal_checkpoint_free(ck);
-        } else {
-            json_set_string(v, "state", "unknown");
-            json_set_string(v, "message", "the run directory has no readable summary.json and no checkpoint: the run did not finish");
         }
         op_succeed(out, v);
         return;
     }
-    op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' in this session or in the runs folder of the open project", id);
+    op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session and the run directories of the open project and the workspace",
+            "no job '%s' in this session, in the runs folder of the open project or in a project of the workspace", id);
 }
 
 static void op_job_cancel(Engine *e, JsonValue *p, OpResult *out) {
     const char *id = json_get_str(p, "job_id", "");
     JobState st;
     if (!jobs_cancel(e->jobs, id, &st)) {
+        RunEntry re;
+        if (op_find_disk_run(e, id, &re)) {
+            if (re.elsewhere) {
+                op_fail(out, NV_ERR_PRECONDITION, "cancel it through the server or session that runs it",
+                        "job '%s' is %s in another process (pid %ld); only that process can cancel it", id, re.state, re.pid);
+                return;
+            }
+            JsonValue *v = json_object();
+            json_set_string(v, "job_id", id);
+            json_set_string(v, "state", re.state);
+            json_set_string(v, "note", "the job ran in an earlier session or another process and is not running: nothing to cancel");
+            op_succeed(out, v);
+            return;
+        }
         op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' in this session", id);
         return;
     }
@@ -405,12 +559,17 @@ static void checkpoint_request(Engine *e, JsonValue *p, OpResult *out, bool paus
     void *data = NULL;
     char kind[32] = "";
     if (!jobs_acquire(e->jobs, id, &st, &data, kind, sizeof kind, NULL, 0)) {
-        op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' in this session", id);
+        RunEntry re;
+        if (op_find_disk_run(e, id, &re) && re.elsewhere)
+            op_fail(out, NV_ERR_PRECONDITION, "ask the server or session that runs it", "job '%s' is %s in another process (pid %ld); only that process can %s it",
+                    id, re.state, re.pid, pause ? "pause" : "checkpoint");
+        else
+            op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' running in this session", id);
         return;
     }
     if (data) jobs_release(e->jobs, id);
     if (!transient_analysis_kind(kind)) {
-        op_fail(out, NV_ERR_UNSUPPORTED, "a static analysis is one solve; cancel it with job_cancel if needed",
+        op_fail(out, NV_ERR_UNSUPPORTED, "a static or steady analysis is one solve; cancel it with job_cancel if needed",
                 "job '%s' is a %s analysis, which has no checkpoints", id, kind);
         return;
     }
@@ -434,9 +593,80 @@ static void op_job_resume(Engine *e, JsonValue *p, OpResult *out) {
     op_thermal_resume(e, p, out);
 }
 
+typedef struct {
+    const char *id;
+    JsonValue *session; /* the entry of a job of this session (borrowed from the session list) */
+    const char *dir;    /* or the run directory of a job on disk */
+} ListItem;
+
+static int cmp_item_newest(const void *a, const void *b) {
+    const ListItem *x = a, *y = b;
+    int c = job_id_compare(y->id, x->id);
+    if (c) return c;
+    return (x->session == NULL) - (y->session == NULL);
+}
+
+/* the jobs of this session and the run directories on disk, one entry per job id, newest first */
 static void op_job_list(Engine *e, JsonValue *p, OpResult *out) {
-    JsonValue *v = json_object();
-    json_set(v, "jobs", jobs_list_json(e->jobs, (int)json_get_int(p, "limit", 32)));
+    int limit = (int)json_get_int(p, "limit", 32);
+    JsonValue *mem = jobs_list_json(e->jobs, 0);
+    char **f = NULL;
+    int nf = runs_folders(e, &f);
+    RunRef *refs = NULL;
+    int nref = runindex_scan((const char *const *)f, nf, &refs);
+    size_t nmem = json_len(mem);
+    ListItem *it = malloc(((size_t)nref + nmem + 1) * sizeof *it);
+    if (!it) {
+        json_free(mem), runrefs_free(refs, nref), free_folders(f, nf);
+        op_fail(out, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory listing %d run directories", nref);
+        return;
+    }
+    int n = 0, nsession = 0, ndisk = 0;
+    for (size_t i = 0; i < nmem; i++) {
+        JsonValue *j = json_at(mem, i);
+        const char *id = json_get_str(j, "job_id", "");
+        /* a job loaded from its run directory in this session is listed with what its run directory says */
+        bool loaded = !strncmp(json_get_str(j, "source", ""), "run directory", 13);
+        bool on_disk = false;
+        for (int k = 0; loaded && k < nref && !on_disk; k++) on_disk = !strcmp(refs[k].id, id);
+        if (on_disk) continue;
+        it[n++] = (ListItem){id, j, NULL};
+        nsession++;
+    }
+    for (int k = 0; k < nref; k++) {
+        bool in_session = false;
+        for (int i = 0; i < n && !in_session; i++) in_session = it[i].session && !strcmp(it[i].id, refs[k].id);
+        if (in_session) continue;
+        it[n++] = (ListItem){refs[k].id, NULL, refs[k].dir};
+        ndisk++;
+    }
+    if (n > 1) qsort(it, (size_t)n, sizeof *it, cmp_item_newest);
+    JsonValue *v = json_object(), *arr = json_set_array(v, "jobs");
+    int unreadable = 0;
+    for (int i = 0; i < n && i < limit; i++) {
+        if (it[i].session) {
+            json_push(arr, json_clone(it[i].session));
+            continue;
+        }
+        RunEntry re;
+        runindex_get(e->runs, it[i].id, it[i].dir, &re);
+        unreadable += !strcmp(re.state, "unreadable");
+        json_push(arr, runentry_json(&re, false));
+    }
+    json_set_int(v, "total", n);
+    json_set_int(v, "listed", n < limit ? n : limit);
+    json_set_int(v, "of_this_session", nsession);
+    json_set_int(v, "from_run_directories", ndisk);
+    if (unreadable) json_set_int(v, "unreadable_listed", unreadable);
+    JsonValue *fo = json_set_array(v, "runs_folders");
+    for (int i = 0; i < nf; i++) json_push(fo, json_string(f[i]));
+    json_set_string(v, "note",
+                    "jobs of this session and of the run directories of the open project and of every project in the workspace, newest first by job "
+                    "id; a job queued or running in another process is reported as that process recorded it, never as finished");
+    free(it);
+    json_free(mem);
+    runrefs_free(refs, nref);
+    free_folders(f, nf);
     op_succeed(out, v);
 }
 

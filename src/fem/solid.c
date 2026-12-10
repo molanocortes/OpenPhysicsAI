@@ -1,6 +1,8 @@
 /* solid.c - static linear elasticity: constraint analysis, coloured parallel assembly, solve, recovery */
 #include "solid.h"
+#include "amg.h"
 #include "dense.h"
+#include "direct.h"
 #include "vmg.h"
 
 #include <math.h>
@@ -77,7 +79,11 @@ static int face_regions(const HexModel *m, int *region) {
 }
 
 bool solid_check_constraints(const HexModel *m, const unsigned char *fixed, ConstraintReport *rep) {
-    if (m->elem_type != SOLID_ELEM_HEX8) return tet_check_constraints(m, fixed, rep);
+    return solid_check_constraints_set(m, fixed, NULL, rep);
+}
+
+bool solid_check_constraints_set(const HexModel *m, const unsigned char *fixed, const CmapSet *set, ConstraintReport *rep) {
+    if (m->elem_type != SOLID_ELEM_HEX8) return tet_check_constraints(m, fixed, set, rep);
     memset(rep, 0, sizeof *rep);
     int ne = m->nelems, nn = m->nnodes;
     int *region = malloc((size_t)(ne ? ne : 1) * sizeof(int));
@@ -155,6 +161,13 @@ bool solid_check_constraints(const HexModel *m, const unsigned char *fixed, Cons
         }
     }
     for (int r = 0; r < nr; r++) {
+        double L = 0;
+        for (int k = 0; k < 3; k++) L = fmax(L, hi[3 * r + k] - lo[3 * r + k]);
+        if (!(L > 0)) L = 1;
+        /* sliding, coupled and tied conditions, weighted like a prescribed node (eight elements share a node) */
+        double Gs[36] = {0};
+        cmap_rigid_gram(set, fixed, m->xyz, nn, node_region, r, cen + 4 * r, L, Gs);
+        for (int i = 0; i < 36; i++) G[36 * (size_t)r + i] += Gs[i];
         double A[36], w[6], V[36];
         memcpy(A, G + 36 * (size_t)r, sizeof A);
         dense_sym_eigen(A, 6, w, V);
@@ -176,6 +189,7 @@ bool solid_check_constraints(const HexModel *m, const unsigned char *fixed, Cons
             is->free_modes = nfree;
             memcpy(is->modes, modes, sizeof modes);
             is->weak_links = weak[r];
+            is->scale = L;
         }
     }
 done:
@@ -195,11 +209,21 @@ void constraint_issue_text(const ConstraintIssue *is, char *out, size_t cap) {
         for (int i = 0; i < is->free_modes && used < cap; i++) {
             const double *v = is->modes[i];
             double t = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), rr = sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5]);
-            if (t >= rr)
+            /* a free mode with any rotation part is a rotation, about an axis that may lie far from the region (a cyclic
+             * sector turns about the axis of its body); only a mode without one is a translation */
+            if (rr <= 1e-6 * t) {
                 n = snprintf(out + used, cap - used, "%stranslation along (%.2f, %.2f, %.2f)", i ? "; " : "", v[0] / t, v[1] / t, v[2] / t);
-            else
+            } else if (is->scale > 0 && t > 1e-6 * rr) {
+                /* a rotation with a translation part turns about a parallel axis through p = c + L (r x t) / |r|^2 */
+                double p[3] = {is->centroid[0] + is->scale * (v[4] * v[2] - v[5] * v[1]) / (rr * rr),
+                               is->centroid[1] + is->scale * (v[5] * v[0] - v[3] * v[2]) / (rr * rr),
+                               is->centroid[2] + is->scale * (v[3] * v[1] - v[4] * v[0]) / (rr * rr)};
+                n = snprintf(out + used, cap - used, "%srotation about axis (%.2f, %.2f, %.2f) through (%.4g, %.4g, %.4g) m", i ? "; " : "", v[3] / rr,
+                             v[4] / rr, v[5] / rr, p[0], p[1], p[2]);
+            } else {
                 n = snprintf(out + used, cap - used, "%srotation about axis (%.2f, %.2f, %.2f) through the centroid", i ? "; " : "", v[3] / rr, v[4] / rr,
                              v[5] / rr);
+            }
             if (n > 0) used += (size_t)n;
         }
     }
@@ -211,102 +235,10 @@ void constraint_issue_text(const ConstraintIssue *is, char *out, size_t cap) {
 
 enum { KE_CACHE_MAX = 4096 };
 
-/* ---- hanging nodes (adaptive meshes) ------------------------------------------------------------------------- */
+/* Hanging nodes of an adaptive mesh are ties of the constraint map (cmap.h): u = sum w u_master in all three components,
+ * resolved through chains, folded back onto the masters for the reactions. */
 
-enum { HANG_MAX_RESOLVED = 16, HANG_MAX_DEPTH = 8 };
-
-/* Every hanging node resolved to non-hanging nodes with weights: a mid-face node of a coarse face whose corner is itself
- * a mid-edge node of a coarser element ends as five or six weighted masters. Built once per solve. */
-typedef struct HangTable {
-    int n;          /* hanging nodes */
-    int *hang_of;   /* nnodes: row of the table, or -1 */
-    int *rstart;    /* n + 1 */
-    int *rnode;     /* resolved masters */
-    double *rw;     /* their weights */
-    int maxlen;     /* longest resolved list */
-} HangTable;
-
-static void hang_free(HangTable *h) {
-    free(h->hang_of), free(h->rstart), free(h->rnode), free(h->rw);
-    memset(h, 0, sizeof *h);
-}
-
-/* resolve one hanging node into non-hanging masters, depth first; false on a cycle or an over-long chain */
-static bool hang_resolve(const HexModel *m, const int *row_of, int i, double w, int depth, int *node, double *wt, int *cnt) {
-    if (depth > HANG_MAX_DEPTH) return false;
-    for (int k = 0; k < m->hang_nmaster[i]; k++) {
-        int mn = m->hang_master[4 * i + k];
-        double mw = w * m->hang_weight[4 * i + k];
-        if (row_of[mn] >= 0) {
-            if (!hang_resolve(m, row_of, row_of[mn], mw, depth + 1, node, wt, cnt)) return false;
-            continue;
-        }
-        int j = 0;
-        while (j < *cnt && node[j] != mn) j++;
-        if (j == *cnt) {
-            if (*cnt >= HANG_MAX_RESOLVED) return false;
-            node[j] = mn, wt[j] = 0, (*cnt)++;
-        }
-        wt[j] += mw;
-    }
-    return true;
-}
-
-static bool hang_build(const HexModel *m, int nn, HangTable *h, char *err, size_t errlen) {
-    memset(h, 0, sizeof *h);
-    if (m->nhang <= 0) return true;
-    int *row_of = malloc((size_t)nn * sizeof(int));
-    h->hang_of = malloc((size_t)nn * sizeof(int));
-    h->rstart = calloc((size_t)m->nhang + 1, sizeof(int));
-    h->rnode = malloc((size_t)m->nhang * HANG_MAX_RESOLVED * sizeof(int));
-    h->rw = malloc((size_t)m->nhang * HANG_MAX_RESOLVED * sizeof(double));
-    if (!row_of || !h->hang_of || !h->rstart || !h->rnode || !h->rw) {
-        free(row_of), hang_free(h);
-        snprintf(err, errlen, "out of memory for %d hanging nodes", m->nhang);
-        return false;
-    }
-    for (int i = 0; i < nn; i++) row_of[i] = h->hang_of[i] = -1;
-    for (int i = 0; i < m->nhang; i++) {
-        int nd = m->hang_node[i];
-        if (nd < 0 || nd >= nn || (m->hang_nmaster[i] != 2 && m->hang_nmaster[i] != 4)) {
-            free(row_of), hang_free(h);
-            snprintf(err, errlen, "hanging node %d is not a mid-edge or mid-face node of the mesh", nd);
-            return false;
-        }
-        row_of[nd] = i;
-    }
-    h->n = m->nhang;
-    for (int i = 0; i < m->nhang; i++) {
-        int cnt = 0;
-        int *node = h->rnode + h->rstart[i];
-        double *wt = h->rw + h->rstart[i];
-        if (!hang_resolve(m, row_of, i, 1.0, 0, node, wt, &cnt)) {
-            free(row_of), hang_free(h);
-            snprintf(err, errlen, "hanging node %d does not resolve to free masters (a cycle, or a chain deeper than %d)",
-                     m->hang_node[i], HANG_MAX_DEPTH);
-            return false;
-        }
-        h->rstart[i + 1] = h->rstart[i] + cnt;
-        if (cnt > h->maxlen) h->maxlen = cnt;
-        h->hang_of[m->hang_node[i]] = i;
-    }
-    free(row_of);
-    return true;
-}
-
-/* the equations and weights one node component contributes to: itself, or its resolved masters */
-static int hang_expand(const HangTable *h, const int *eq, int nd, int k, int *q, double *w) {
-    int i = h->hang_of ? h->hang_of[nd] : -1;
-    if (i < 0) {
-        if (eq[3 * nd + k] < 0) return 0;
-        q[0] = eq[3 * nd + k], w[0] = 1.0;
-        return 1;
-    }
-    int c = 0;
-    for (int r = h->rstart[i]; r < h->rstart[i + 1]; r++)
-        if (eq[3 * h->rnode[r] + k] >= 0) q[c] = eq[3 * h->rnode[r] + k], w[c] = h->rw[r], c++;
-    return c;
-}
+enum { HANG_MAX_MASTERS = 4 };
 
 typedef struct {
     const HexModel *m;
@@ -322,7 +254,7 @@ typedef struct {
     bool failed;
     int bad_elem;
     double min_detJ;
-    const HangTable *hang; /* NULL or empty: a conforming mesh */
+    const Cmap *cm; /* the constraint map; elements with a node that is not plain are assembled through it */
 } AsmCtx;
 
 static void elem_coords(const HexModel *m, int e, double X[8][3]) {
@@ -362,21 +294,8 @@ static void assemble_range(void *vctx, int begin, int end, int tid) {
         int dofs[24];
         for (int a = 0; a < 8; a++)
             for (int k = 0; k < 3; k++) dofs[3 * a + k] = c->eq[3 * m->conn[8 * (size_t)e + a] + k];
-        bool hanging = false;
-        if (c->hang && c->hang->n)
-            for (int a = 0; a < 8; a++) hanging |= c->hang->hang_of[m->conn[8 * (size_t)e + a]] >= 0;
-        if (hanging) { /* K += T^T Ke T, entry by entry, over the resolved masters */
-            int nq[24], q[24][HANG_MAX_RESOLVED];
-            double w[24][HANG_MAX_RESOLVED];
-            for (int a = 0; a < 8; a++)
-                for (int k = 0; k < 3; k++) nq[3 * a + k] = hang_expand(c->hang, c->eq, m->conn[8 * (size_t)e + a], k, q[3 * a + k], w[3 * a + k]);
-            for (int i = 0; i < 24; i++)
-                for (int ii = 0; ii < nq[i]; ii++)
-                    for (int j = 0; j < 24; j++)
-                        for (int jj = 0; jj < nq[j]; jj++) {
-                            int64_t at = csr_find(c->K, q[i][ii], q[j][jj]);
-                            if (at >= 0) c->K->val[at] += w[i][ii] * w[j][jj] * Ke[i * 24 + j];
-                        }
+        if (cmap_elem_general(c->cm, 8, m->conn + 8 * (size_t)e)) {
+            /* K += T^T Ke T and f += T^T (fl - Ke g) over the terms of the map (rotated frames, ties, shared unknowns) */
             double fl[24] = {0};
             if (c->L->eps0) {
                 hex8_initial_strain_load(X, c->D[mi], m->formulation, c->L->eps0 + 6 * (size_t)e, fl);
@@ -390,8 +309,7 @@ static void assemble_range(void *vctx, int begin, int end, int tid) {
                     for (int k = 0; k < 3; k++) c->fext_full[3 * (size_t)m->conn[8 * (size_t)e + a] + k] += fb[3 * a + k];
                 for (int i = 0; i < 24; i++) fl[i] += fb[i];
             }
-            for (int i = 0; i < 24; i++)
-                for (int ii = 0; ii < nq[i]; ii++) c->f[q[i][ii]] += w[i][ii] * fl[i];
+            cmap_assemble(c->cm, c->K, c->f, 8, m->conn + 8 * (size_t)e, Ke, fl);
             continue;
         }
         csr_add_element(c->K, 24, dofs, Ke);
@@ -514,27 +432,33 @@ static bool quantize_key(const double X[8][3], double tol, int64_t *key) {
 bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *optp, SolidResult *res, char *err, size_t errlen) {
     if (m->elem_type != SOLID_ELEM_HEX8) return tet_solid_solve(m, L, optp, res, err, errlen);
     memset(res, 0, sizeof *res);
+    if (L->eps0_gp) {
+        snprintf(err, errlen, "an initial strain per quadrature point is implemented for tetrahedral elements; give the hexahedral path one per element (eps0)");
+        return false;
+    }
     SolidOptions opt = optp ? *optp : (SolidOptions){0};
     if (opt.pcg_tol <= 0) opt.pcg_tol = 1e-10;
     if (opt.pcg_max_iter <= 0) opt.pcg_max_iter = 20000;
     if (opt.max_factor_nnz <= 0) opt.max_factor_nnz = 60000000;
     int nn = m->nnodes, ne = m->nelems;
     bool ok = false;
-    int *eq = malloc((size_t)(nn ? nn : 1) * 3 * sizeof(int));
-    unsigned char *used = calloc((size_t)(nn ? nn : 1), 1);
+    const int *eq = NULL; /* the unknown of each free component of a plain node (Cmap.plain_eq), else -1 */
+    unsigned char *used = calloc((size_t)(nn ? nn : 1), 1), *reported = NULL;
     double (*D)[6][6] = malloc((size_t)(m->nmat ? m->nmat : 1) * sizeof *D);
     int *color = malloc((size_t)(ne ? ne : 1) * sizeof(int)), *order = malloc((size_t)(ne ? ne : 1) * sizeof(int));
-    uint64_t *node_colors = calloc((size_t)(nn ? nn : 1), sizeof(uint64_t));
+    uint64_t *node_colors = NULL;
     int *ke_index = malloc((size_t)(ne ? ne : 1) * sizeof(int));
-    double *ke_cache = NULL, *f = NULL, *fext_full = NULL, *fint = NULL, *nsum = NULL, *ncount = NULL;
+    double *ke_cache = NULL, *f = NULL, *fext_full = NULL, *fint = NULL, *nsum = NULL, *ncount = NULL, *resid = NULL, *rred = NULL;
     int64_t (*keys)[24] = NULL;
     int *key_mat = NULL;
     CsrMatrix K = {0};
-    HangTable hang = {0};
-    int *elem_dofs = NULL, *block_of = NULL, *perm = NULL;
+    Cmap cm = {0};
+    CmapSet cset = {0};
+    CmapTie *ties = NULL;
+    int *elem_dofs = NULL, *block_of = NULL, *wkeys = NULL, *node_eqs = NULL;
     int64_t *adjp = NULL;
     int *adj = NULL;
-    if (!eq || !used || !D || !color || !order || !node_colors || !ke_index) goto oom;
+    if (!used || !D || !color || !order || !ke_index) goto oom;
     for (int i = 0; i < m->nmat; i++) {
         if (m->mat_D && m->mat_D[36 * (size_t)i] != 0) { /* a given anisotropic matrix */
             for (int a = 0; a < 36; a++) D[i][a / 6][a % 6] = m->mat_D[36 * (size_t)i + (size_t)a];
@@ -548,53 +472,54 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
     }
     for (int e = 0; e < ne; e++)
         for (int a = 0; a < 8; a++) used[m->conn[8 * (size_t)e + a]] = 1;
+    if (L->constraints) cset = *L->constraints;
     if (m->nhang > 0) {
         if (L->fixed_value) {
             snprintf(err, errlen, "prescribed displacements are not supported together with hanging nodes");
             goto fail;
         }
-        if (!hang_build(m, nn, &hang, err, errlen)) goto fail;
-        /* a hanging node carries no equation, so a component held on it holds only if its masters hold it too; one that
-         * does not would be dropped without a word, and the model could move where it was meant to be held */
-        for (int nd = 0; nd < nn; nd++) {
-            int r = hang.hang_of[nd];
-            if (r < 0 || !used[nd]) continue;
-            for (int k = 0; k < 3; k++) {
-                if (!L->fixed[3 * (size_t)nd + (size_t)k]) continue;
-                for (int q = hang.rstart[r]; q < hang.rstart[r + 1]; q++)
-                    if (!L->fixed[3 * (size_t)hang.rnode[q] + (size_t)k]) {
-                        snprintf(err, errlen, "node %d is held in component %d but hangs on node %d, which is free in it: hold a "
-                                              "node that is not hanging", nd, k, hang.rnode[q]);
-                        goto fail;
-                    }
+        /* a hanging node is a tie inside the mesh: no unknown of its own, its masters carry it */
+        ties = malloc((size_t)(cset.ntie + m->nhang) * sizeof *ties);
+        if (!ties) goto oom;
+        if (cset.ntie) memcpy(ties, cset.tie, (size_t)cset.ntie * sizeof *ties);
+        for (int i = 0; i < m->nhang; i++) {
+            int nd = m->hang_node[i], k = m->hang_nmaster[i];
+            if (nd < 0 || nd >= nn || (k != 2 && k != 4)) {
+                snprintf(err, errlen, "hanging node %d is not a mid-edge or mid-face node of the mesh", nd);
+                goto fail;
             }
+            CmapTie *t = &ties[cset.ntie + i];
+            memset(t, 0, sizeof *t);
+            t->node = nd, t->nmaster = k, t->internal = 1;
+            for (int j = 0; j < k; j++) t->master[j] = m->hang_master[4 * i + j], t->w[j] = m->hang_weight[4 * i + j];
         }
+        cset.tie = ties, cset.ntie += m->nhang;
     }
-    int neq = 0;
-    for (int nd = 0; nd < nn; nd++) /* a hanging node carries no equation: its masters do */
-        for (int k = 0; k < 3; k++)
-            eq[3 * nd + k] = (used[nd] && !L->fixed[3 * (size_t)nd + k] && !(hang.n && hang.hang_of[nd] >= 0)) ? neq++ : -1;
+    /* the constraint map: prescribed components, hanging nodes, sliding, coupled and tied conditions. A model with only
+     * prescribed components keeps exactly the numbering and the assembly it had before the map existed */
+    if (!cmap_build(&cm, nn, 3, used, L->fixed, L->fixed_value, &cset, err, errlen)) goto fail;
+    eq = cm.plain_eq;
+    int neq = cm.neq;
     res->neq = neq;
+    res->ntied = cm.ntied, res->nframed = cm.nframed;
+    int keycap = 8 + 24 * (cm.maxterms > 1 ? cm.maxterms : 1);
+    node_colors = calloc((size_t)nn + (size_t)cm.ncouple + 1, sizeof(uint64_t));
+    wkeys = malloc((size_t)keycap * sizeof(int));
+    if (!node_colors || !wkeys) goto oom;
 
-    /* greedy colouring: elements of one colour share no node, so they assemble in parallel */
+    /* greedy colouring: elements of one colour share no node and no unknown, so they assemble in parallel */
     int ncolors = 0;
     for (int e = 0; e < ne; e++) {
-        /* an element writes to its own nodes' rows, and through a hanging node to that node's masters' rows */
-        int wn[8 * HANG_MAX_RESOLVED], nw = 0;
-        for (int a = 0; a < 8; a++) {
-            int nd = m->conn[8 * (size_t)e + a], i = hang.n ? hang.hang_of[nd] : -1;
-            if (i < 0) wn[nw++] = nd;
-            else
-                for (int r = hang.rstart[i]; r < hang.rstart[i + 1] && nw < 8 * HANG_MAX_RESOLVED; r++) wn[nw++] = hang.rnode[r];
-        }
+        /* an element writes to its own nodes and to the rows of every unknown its nodes' terms reach */
+        int nw = cmap_elem_keys(&cm, 8, m->conn + 8 * (size_t)e, wkeys, keycap);
         uint64_t mask = 0;
-        for (int a = 0; a < nw; a++) mask |= node_colors[wn[a]];
+        for (int a = 0; a < nw; a++) mask |= node_colors[wkeys[a]];
         int c = 0;
         while (c < 64 && (mask >> c) & 1) c++;
         if (c == 64) c = 63; /* practically unreachable for hexahedral meshes; colour 63 is then assembled serially */
         color[e] = c;
         if (c + 1 > ncolors) ncolors = c + 1;
-        for (int a = 0; a < nw; a++) node_colors[wn[a]] |= (uint64_t)1 << c;
+        for (int a = 0; a < nw; a++) node_colors[wkeys[a]] |= (uint64_t)1 << c;
     }
     res->colors = ncolors;
     int *cstart = calloc((size_t)ncolors + 1, sizeof(int));
@@ -665,40 +590,32 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
     }
     res->min_detJ = mindet;
 
-    int npe = 24 * (hang.maxlen > 1 ? hang.maxlen : 1); /* a hanging component widens to its resolved masters */
-    elem_dofs = malloc((size_t)(ne ? ne : 1) * (size_t)npe * sizeof(int));
-    if (!elem_dofs) {
-        free(cstart);
-        goto oom;
-    }
-    for (int e = 0; e < ne; e++) {
-        int *row = elem_dofs + (size_t)npe * (size_t)e, cnt = 0;
-        for (int a = 0; a < 8; a++)
-            for (int k = 0; k < 3; k++) {
-                int q[HANG_MAX_RESOLVED];
-                double w[HANG_MAX_RESOLVED];
-                int nq = hang.n ? hang_expand(&hang, eq, m->conn[8 * (size_t)e + a], k, q, w)
-                                : (eq[3 * m->conn[8 * (size_t)e + a] + k] >= 0 ? (q[0] = eq[3 * m->conn[8 * (size_t)e + a] + k], 1) : 0);
-                if (npe == 24) row[3 * a + k] = nq ? q[0] : -1;
-                else
-                    for (int i = 0; i < nq; i++) row[cnt++] = q[i];
-            }
-        if (npe != 24)
-            while (cnt < npe) row[cnt++] = -1;
-    }
-    if (!csr_from_elements(&K, neq, ne, npe, elem_dofs, err, errlen)) {
+    if (cmap_is_plain(&cm)) {
+        elem_dofs = malloc((size_t)(ne ? ne : 1) * 24 * sizeof(int));
+        if (!elem_dofs) {
+            free(cstart);
+            goto oom;
+        }
+        for (int e = 0; e < ne; e++)
+            for (int a = 0; a < 8; a++)
+                for (int k = 0; k < 3; k++) elem_dofs[24 * (size_t)e + 3 * a + k] = eq[3 * m->conn[8 * (size_t)e + a] + k];
+        if (!csr_from_elements(&K, neq, ne, 24, elem_dofs, err, errlen)) {
+            free(cstart);
+            goto fail;
+        }
+        free(elem_dofs);
+        elem_dofs = NULL;
+    } else if (!cmap_pattern(&cm, &K, ne, 8, m->conn, err, errlen)) {
         free(cstart);
         goto fail;
     }
-    free(elem_dofs);
-    elem_dofs = NULL;
     f = calloc((size_t)(neq ? neq : 1), sizeof(double));
     fext_full = calloc((size_t)(nn ? nn : 1) * 3, sizeof(double));
     if (!f || !fext_full) {
         free(cstart);
         goto oom;
     }
-    AsmCtx actx = {m, L, eq, order, ke_index, ke_cache, D, &K, f, fext_full, false, -1, INFINITY, &hang};
+    AsmCtx actx = {m, L, eq, order, ke_index, ke_cache, D, &K, f, fext_full, false, -1, INFINITY, &cm};
     for (int c = 0; c < ncolors; c++) {
         int cnt = cstart[c + 1] - cstart[c];
         AsmCtx sub = actx;
@@ -717,16 +634,12 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
                 double v = L->nodal_force[3 * (size_t)nd + k];
                 if (v == 0) continue;
                 fext_full[3 * (size_t)nd + k] += v;
-                if (hang.n && hang.hang_of[nd] >= 0) {
-                    int q[HANG_MAX_RESOLVED];
-                    double w[HANG_MAX_RESOLVED];
-                    int nq = hang_expand(&hang, eq, nd, k, q, w);
-                    for (int i = 0; i < nq; i++) f[q[i]] += w[i] * v;
-                    continue;
-                }
-                int q = eq[3 * nd + k];
-                if (q >= 0) f[q] += v;
+                const int *q;
+                const double *w;
+                int nq = cmap_row(&cm, nd, k, &q, &w); /* through a tie or a rotated frame to the unknowns it reaches */
+                for (int i = 0; i < nq; i++) f[q[i]] += w[i] * v;
             }
+    for (int k = 0; k < cm.ncouple; k++) f[cm.couple_eq[k]] += cm.couple_force[k]; /* a resultant on a shared unknown */
 
     res->u = calloc((size_t)(nn ? nn : 1) * 3, sizeof(double));
     double *x = calloc((size_t)(neq ? neq : 1), sizeof(double));
@@ -744,96 +657,94 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
         /* with hanging nodes the masters couple across coarse elements and the direct factor fills in far more (a 0.5 mm
          * cantilever: 145 s direct against 22 s iterative), so an adaptive mesh goes to the iterative solver */
         if (opt.solver == SOLID_SOLVER_AUTO) direct = neq <= 250000 && m->nhang == 0;
+        const int *eq_node = cm.eq_node; /* the node of each unknown, -1 for a shared one */
+        DirectFactor DF;
+        memset(&DF, 0, sizeof DF);
         if (direct) {
             /* nested dissection over nodes needs node adjacency */
             adjp = calloc((size_t)nn + 1, sizeof(int64_t));
-            perm = malloc((size_t)(neq ? neq : 1) * sizeof(int));
-            if (!adjp || !perm) {
+            if (!adjp) {
                 free(x);
                 free(cstart);
                 goto oom;
             }
-            /* node adjacency from the equation pattern: node of an equation = eq_node */
-            int *eq_node = malloc((size_t)(neq ? neq : 1) * sizeof(int));
-            if (!eq_node) {
-                free(x);
-                free(cstart);
-                goto oom;
-            }
-            for (int nd = 0; nd < nn; nd++)
-                for (int k = 0; k < 3; k++)
-                    if (eq[3 * nd + k] >= 0) eq_node[eq[3 * nd + k]] = nd;
+            /* node adjacency from the equation pattern (eq_node: the constraint map's node of each unknown) */
             int *mark = malloc((size_t)(nn ? nn : 1) * sizeof(int));
-            if (!mark) {
-                free(eq_node), free(x), free(cstart);
+            node_eqs = cmap_node_eqs(&cm);
+            if (!mark || !node_eqs) {
+                free(mark), free(x), free(cstart);
                 goto oom;
             }
             for (int i = 0; i < nn; i++) mark[i] = -1;
-            for (int q = 0; q < neq; q++) {
+            for (int q = 0; q < cm.neq_nodal; q++) {
                 int nd = eq_node[q];
-                if (q > 0 && eq_node[q - 1] == nd) continue; /* equations of a node are consecutive */
+                if (nd < 0 || (q > 0 && eq_node[q - 1] == nd)) continue; /* the unknowns of a node are consecutive */
                 int64_t cnt = 0;
                 for (int64_t k = K.rowptr[q]; k < K.rowptr[q + 1]; k++) {
                     int o = eq_node[K.col[k]];
-                    if (o != nd && mark[o] != nd) mark[o] = nd, cnt++;
+                    if (o >= 0 && o != nd && mark[o] != nd) mark[o] = nd, cnt++;
                 }
                 adjp[nd + 1] = cnt;
             }
             for (int i = 0; i < nn; i++) adjp[i + 1] += adjp[i];
             adj = malloc((size_t)(adjp[nn] ? adjp[nn] : 1) * sizeof(int));
             if (!adj) {
-                free(mark), free(eq_node), free(x), free(cstart);
+                free(mark), free(x), free(cstart);
                 goto oom;
             }
             for (int i = 0; i < nn; i++) mark[i] = -1;
-            for (int q = 0; q < neq; q++) {
+            for (int q = 0; q < cm.neq_nodal; q++) {
                 int nd = eq_node[q];
-                if (q > 0 && eq_node[q - 1] == nd) continue;
+                if (nd < 0 || (q > 0 && eq_node[q - 1] == nd)) continue;
                 int64_t w = adjp[nd];
                 for (int64_t k = K.rowptr[q]; k < K.rowptr[q + 1]; k++) {
                     int o = eq_node[K.col[k]];
-                    if (o != nd && mark[o] != nd) mark[o] = nd, adj[w++] = o;
+                    if (o >= 0 && o != nd && mark[o] != nd) mark[o] = nd, adj[w++] = o;
                 }
             }
             free(mark);
-            free(eq_node);
-            if (!nested_dissection_order(nn, m->xyz, adjp, adj, eq, neq, perm, err, errlen)) {
-                free(x), free(cstart);
-                goto fail;
-            }
-            int64_t fnnz = chol_symbolic_nnz(&K, perm, err, errlen);
-            if (fnnz < 0 || fnnz > opt.max_factor_nnz) {
-                if (opt.solver == SOLID_SOLVER_DIRECT) {
-                    snprintf(err, errlen, "direct solver needs %lld factor entries (limit %lld); use the iterative solver", (long long)fnnz,
-                             (long long)opt.max_factor_nnz);
+            /* order (the plane-cut dissection, shared unknowns last), analyse, guard and factorise (direct.h) */
+            DirectOptions dopt = {opt.max_factor_nnz, opt.pool, opt.progress, opt.ctx, opt.direct_reference};
+            bool too_big = false;
+            int bad = -1;
+            if (!direct_factor(&DF, &K, nn, m->xyz, adjp, adj, node_eqs, cm.neq_nodal, &dopt, &res->stats, &too_big, &bad, err, errlen)) {
+                if (too_big && opt.solver != SOLID_SOLVER_DIRECT) {
+                    direct = false; /* the automatic choice goes iterative */
+                    memset(&res->stats, 0, sizeof res->stats);
+                } else {
+                    size_t l = strlen(err);
+                    if (too_big) snprintf(err + l, errlen - l, "; use the iterative solver");
+                    else if (bad >= 0) {
+                        int nd = bad < neq ? cm.eq_node[bad] : -1;
+                        if (nd >= 0)
+                            snprintf(err + l, errlen - l, " [node %d, at %.4g %.4g %.4g m]", nd, m->xyz[3 * nd], m->xyz[3 * nd + 1], m->xyz[3 * nd + 2]);
+                        else if (bad < neq)
+                            snprintf(err + l, errlen - l, " [the shared displacement of coupling %d: nothing holds it]", bad - cm.neq_nodal);
+                    }
                     free(x), free(cstart);
                     goto fail;
                 }
-                direct = false;
             }
         }
         if (direct) {
-            CholFactor F;
-            int bad = -1;
-            if (!chol_factor(&K, perm, &F, opt.progress, opt.ctx, &res->stats, &bad, err, errlen)) {
-                if (bad >= 0) {
-                    for (int nd = 0; nd < nn; nd++)
-                        for (int k = 0; k < 3; k++)
-                            if (eq[3 * nd + k] == bad) {
-                                size_t l = strlen(err);
-                                snprintf(err + l, errlen - l, " [node %d, component %c, at %.4g %.4g %.4g m]", nd, "xyz"[k], m->xyz[3 * nd],
-                                         m->xyz[3 * nd + 1], m->xyz[3 * nd + 2]);
-                            }
-                }
+            bool solved = direct_solve(&DF, f, x);
+            direct_free(&DF);
+            if (!solved) {
                 free(x), free(cstart);
-                goto fail;
+                goto oom;
             }
-            chol_solve(&F, f, x);
-            chol_free(&F);
             res->stats.converged = true;
         } else if (opt.solver == SOLID_SOLVER_MG) { /* multigrid on the voxel lattice (vmg.h) */
             if (m->nhang > 0) {
                 snprintf(err, errlen, "the multigrid solver needs a conforming voxel mesh; this one has %d hanging nodes", m->nhang);
+                free(x), free(cstart);
+                goto fail;
+            }
+            /* its levels are built on the plain x y z unknowns of the lattice's nodes (eq); a sliding, coupled or tied
+             * condition (cmap.h) adds unknowns and frames that the coarse levels do not know, so it is refused */
+            if (!cmap_is_plain(&cm)) {
+                snprintf(err, errlen, "the multigrid solver takes plain held components only; this model has %d tied and %d sliding or "
+                                      "coupled nodes: use the direct solver or pcg_amg", cm.ntied, cm.nframed);
                 free(x), free(cstart);
                 goto fail;
             }
@@ -849,15 +760,23 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
                 free(x), free(cstart);
                 goto oom;
             }
-            int nb = 0;
-            for (int nd = 0; nd < nn; nd++) {
-                bool anyq = false;
-                for (int k = 0; k < 3; k++)
-                    if (eq[3 * nd + k] >= 0) block_of[eq[3 * nd + k]] = nb, anyq = true;
-                if (anyq) nb++;
+            cmap_blocks(&cm, block_of); /* the unknowns of a node form a block, a shared unknown its own */
+            /* multigrid on the nodes' blocks with the six rigid-body modes, unless block-Jacobi was asked for; with sliding,
+             * coupled or tied conditions the modes are those of the map's unknowns (cmap_rigid_modes) */
+            bool amg = opt.solver == SOLID_SOLVER_AUTO || opt.solver == SOLID_SOLVER_PCG_AMG;
+            double *B = !amg ? NULL : cmap_is_plain(&cm) ? amg_rigid_modes(neq, nn, m->xyz, eq) : cmap_rigid_modes(&cm, m->xyz);
+            if (amg && !B) {
+                free(x), free(cstart);
+                goto oom;
             }
-            PcgOptions po = {PRECOND_BLOCK_JACOBI, block_of, opt.pcg_tol, opt.pcg_max_iter, opt.pool, opt.progress, opt.ctx};
-            if (!pcg_solve(&K, f, x, &po, &res->stats, err, errlen)) {
+            unsigned char *dense = NULL; /* a coupled face's shared unknown spans the whole face (AmgOptions.dense) */
+            if (amg && cm.ncouple > 0 && (dense = calloc((size_t)neq, 1)))
+                for (int k = 0; k < cm.ncouple; k++) dense[cm.couple_eq[k]] = 1;
+            AmgOptions ao = {.node_of = block_of, .nb = 6, .B = B, .theta = AMG_THETA_HEX8, .pool = opt.pool, .dense = dense};
+            PcgOptions po = {amg ? PRECOND_AMG : PRECOND_BLOCK_JACOBI, block_of, opt.pcg_tol, opt.pcg_max_iter, opt.pool, opt.progress, opt.ctx, NULL, &ao};
+            bool solved = pcg_solve(&K, f, x, &po, &res->stats, err, errlen);
+            free(B), free(dense);
+            if (!solved) {
                 free(x), free(cstart);
                 goto fail;
             }
@@ -872,19 +791,15 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
             free(Ax);
         }
     }
-    for (int nd = 0; nd < nn; nd++)
-        for (int k = 0; k < 3; k++) {
-            int q = eq[3 * nd + k];
-            if (q >= 0) res->u[3 * nd + k] = x[q];
-            else if (L->fixed[3 * (size_t)nd + k] && L->fixed_value) res->u[3 * nd + k] = L->fixed_value[3 * (size_t)nd + k];
+    cmap_expand(&cm, x, res->u); /* u = T x + g: prescribed values, rotated frames, tied and hanging nodes */
+    res->ncouple = cm.ncouple;
+    if (cm.ncouple) {
+        res->couple_w = malloc((size_t)cm.ncouple * sizeof(double));
+        if (!res->couple_w) {
+            free(x), free(cstart);
+            goto oom;
         }
-    for (int i = 0; i < hang.n; i++) { /* resolved masters are never hanging, so their values are already final */
-        int nd = m->hang_node[i];
-        for (int k = 0; k < 3; k++) {
-            double v = 0;
-            for (int r = hang.rstart[i]; r < hang.rstart[i + 1]; r++) v += hang.rw[r] * res->u[3 * hang.rnode[r] + k];
-            res->u[3 * nd + k] = v;
-        }
+        for (int k = 0; k < cm.ncouple; k++) res->couple_w[k] = x[cm.couple_eq[k]];
     }
     free(x);
     csr_free(&K);
@@ -914,33 +829,31 @@ bool solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions *opt
     free(cstart);
     for (int t = 0; t < nthreads; t++) res->strain_energy += energy[t];
     free(energy);
-    for (int i = 0; i < hang.n; i++) { /* the constraint carries a hanging node's force to its masters */
-        int nd = m->hang_node[i];
-        for (int k = 0; k < 3; k++) {
-            for (int r = hang.rstart[i]; r < hang.rstart[i + 1]; r++) {
-                fint[3 * (size_t)hang.rnode[r] + k] += hang.rw[r] * fint[3 * (size_t)nd + k];
-                fext_full[3 * (size_t)hang.rnode[r] + k] += hang.rw[r] * fext_full[3 * (size_t)nd + k];
-            }
-            fint[3 * (size_t)nd + k] = fext_full[3 * (size_t)nd + k] = 0;
-        }
-    }
+    /* r = f_int - f_ext: a hanging node's share goes to its masters; at every component a condition acts on, r is the
+     * force it exerts there; T^T r, the residual at the unknowns, measures equilibrium */
+    resid = malloc((size_t)(nn ? nn : 1) * 3 * sizeof(double));
+    rred = malloc((size_t)(neq ? neq : 1) * sizeof(double));
+    reported = malloc((size_t)(nn ? nn : 1) * 3);
+    if (!resid || !rred || !reported) goto oom;
+    for (size_t i = 0; i < 3 * (size_t)nn; i++) resid[i] = fint[i] - fext_full[i];
+    cmap_reactions(&cm, &cset, L->fixed, resid, reported, rred);
+    for (int k = 0; k < cm.ncouple; k++) rred[cm.couple_eq[k]] -= cm.couple_force[k]; /* the resultant applied to a shared unknown */
     double rfree = 0, aload = 0, rsum2 = 0;
+    for (int q = 0; q < neq; q++) rfree += rred[q] * rred[q];
     for (int nd = 0; nd < nn; nd++) {
         if (ncount[nd] > 0)
             for (int k = 0; k < 6; k++) res->node_stress[6 * nd + k] = nsum[6 * nd + k] / ncount[nd];
         for (int k = 0; k < 3; k++) {
-            double r = fint[3 * nd + k] - fext_full[3 * nd + k];
-            res->load_total[k] += fext_full[3 * nd + k];
-            aload += fext_full[3 * nd + k] * fext_full[3 * nd + k];
-            if (used[nd] && L->fixed[3 * (size_t)nd + k]) {
+            double r = resid[3 * nd + k], fe = fext_full[3 * nd + k];
+            res->load_total[k] += fe;
+            aload += fe * fe;
+            if (reported[3 * nd + k] && (used[nd] || r != 0)) {
                 res->reaction[3 * nd + k] = r;
                 res->reaction_total[k] += r;
                 rsum2 += r * r;
                 res->external_work += r * res->u[3 * nd + k];
-            } else if (used[nd]) {
-                rfree += r * r;
             }
-            res->external_work += fext_full[3 * nd + k] * res->u[3 * nd + k];
+            res->external_work += fe * res->u[3 * nd + k];
         }
     }
     double fnorm = 0;
@@ -955,15 +868,17 @@ oom:
 fail:
     solid_result_free(res);
 done:
-    free(eq), free(used), free(D), free(color), free(order), free(node_colors), free(ke_index), free(ke_cache), free(keys), free(key_mat);
-    free(f), free(fext_full), free(fint), free(nsum), free(ncount), free(elem_dofs), free(block_of), free(perm), free(adjp), free(adj);
+    free(used), free(D), free(color), free(order), free(node_colors), free(ke_index), free(ke_cache), free(keys), free(key_mat);
+    free(f), free(fext_full), free(fint), free(nsum), free(ncount), free(elem_dofs), free(block_of), free(adjp), free(adj);
+    free(resid), free(rred), free(reported), free(wkeys), free(node_eqs), free(ties);
     csr_free(&K);
-    hang_free(&hang);
+    cmap_free(&cm);
     return ok;
 }
 
 void solid_result_free(SolidResult *r) {
     free(r->u);
+    free(r->couple_w);
     free(r->reaction);
     free(r->gp_strain);
     free(r->gp_stress);

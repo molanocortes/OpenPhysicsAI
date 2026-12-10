@@ -8,7 +8,9 @@
  *  5. gravity load: reactions equal the weight
  *  6. initial (thermal) strain: stress-free free expansion, fully restrained hydrostatic stress
  *  7. constraint analysis: free bodies and hinge-connected regions are reported before solving
- *   make build/femtest && ./build/femtest */
+ *  8. observed order of accuracy on a manufactured exact solution (L2 and energy norm, standard hex8 on distorted meshes,
+ *     incompatible modes on undistorted ones; criteria O1 to O4 of docs/release/REFERENCE_CASES.md), with --order only
+ *   make build/femtest && ./build/femtest && ./build/femtest --order */
 #include "../src/fem/dense.h"
 #include "../src/fem/hex8.h"
 #include "../src/fem/solid.h"
@@ -19,6 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+double now_seconds(void);
 
 static int g_fail, g_pass;
 #define CHECK(cond, ...)                                                                                              \
@@ -404,8 +408,220 @@ static void test_gravity_thermal_constraints(ThreadPool *pool) {
     box_free(&h);
 }
 
-int main(void) {
+/* ---- 8. observed order of accuracy on a manufactured exact solution ------------------------------------------------
+ * Criteria O1 to O4 of docs/release/REFERENCE_CASES.md ("Structural verification"), written 2026-11-04 before the first
+ * run. The unit cube, E = 1, nu = 0.3, u = grad phi with the harmonic phi = exp(x) sin y + x^3 - 3 x z^2 (div u = 0 and
+ * lap u = 0: no body force), prescribed at every boundary node. */
+static void mms_u(const double p[3], double u[3]) {
+    double ex = exp(p[0]);
+    u[0] = ex * sin(p[1]) + 3 * p[0] * p[0] - 3 * p[2] * p[2];
+    u[1] = ex * cos(p[1]);
+    u[2] = -6 * p[0] * p[2];
+}
+
+/* the exact strain, Voigt order with engineering shear strains */
+static void mms_eps(const double p[3], double e[6]) {
+    double ex = exp(p[0]);
+    e[0] = ex * sin(p[1]) + 6 * p[0], e[1] = -ex * sin(p[1]), e[2] = -6 * p[0];
+    e[3] = 2 * ex * cos(p[1]), e[4] = 0, e[5] = -12 * p[2];
+}
+
+static double energy_density(const double D[6][6], const double d[6]) {
+    double s = 0;
+    for (int i = 0; i < 6; i++)
+        for (int k = 0; k < 6; k++) s += d[i] * D[i][k] * d[k];
+    return s;
+}
+
+typedef struct {
+    double l2, energy, energy_hi; /* L2 (3x3x3 Gauss), energy at the solver's Gauss points, energy with 3x3x3 (reported) */
+    double secs, umax;
+    int neq;
+    long long factor_nnz; /* the direct factor's entries; when the guard refused it, the entries it would have needed */
+    bool direct;          /* solved directly (false: the guard refused the factor and the iterative solver solved it) */
+} MmsResult;
+
+/* the direct solver's factor guard of the order case: the engine's default (60 million entries, about 0.7 GB) unless
+ * --factor-limit sets another (docs/release/REFERENCE_CASES.md, amendment of 2026-11-04) */
+static long long g_factor_limit = 60000000LL;
+
+/* one mesh of n^3 hexahedra; distort moves interior nodes by up to 0.1 h in each coordinate. u_out (3 nn) keeps the
+ * nodal solution when given (the caller frees it). */
+static bool mms_hex(int n, Hex8Formulation f, bool distort, SolidSolver solver, ThreadPool *pool, MmsResult *res, double **u_out, int *nn_out) {
+    long long refused = 0;
+    Box b;
+    box_make(&b, n, n, n, 1, 1, 1);
+    double h = 1.0 / n;
+    unsigned seed = 20261104u + 977u * (unsigned)n;
+    if (distort)
+        for (int k = 1; k < n; k++)
+            for (int j = 1; j < n; j++)
+                for (int i = 1; i < n; i++)
+                    for (int c = 0; c < 3; c++) b.xyz[3 * bnode(&b, i, j, k) + c] += 0.1 * h * lcg(&seed);
+    unsigned char *fixed = calloc((size_t)b.nn * 3, 1);
+    double *val = calloc((size_t)b.nn * 3, sizeof(double));
+    for (int k = 0; k <= n; k++)
+        for (int j = 0; j <= n; j++)
+            for (int i = 0; i <= n; i++) {
+                if (i > 0 && i < n && j > 0 && j < n && k > 0 && k < n) continue;
+                int nd = bnode(&b, i, j, k);
+                mms_u(b.xyz + 3 * nd, val + 3 * nd);
+                fixed[3 * nd] = fixed[3 * nd + 1] = fixed[3 * nd + 2] = 1;
+            }
+    SolidMaterial mat = {1, 0.3, 1};
+    HexModel m = {b.nn, b.ne, b.xyz, b.conn, NULL, 1, &mat, f};
+    SolidLoads L = {fixed, val, NULL, NULL, {0, 0, 0}};
+    SolidOptions o = {solver, 1e-13, 200000, g_factor_limit, pool, NULL, NULL};
+    SolidResult r;
+    char err[256];
+    bool ok = solid_solve(&m, &L, &o, &r, err, sizeof err);
+    if (!ok && solver == SOLID_SOLVER_DIRECT && sscanf(err, "direct solver needs %lld", &refused) == 1) { /* over the guard */
+        o.solver = SOLID_SOLVER_PCG;
+        ok = solid_solve(&m, &L, &o, &r, err, sizeof err);
+    }
+    if (!ok) {
+        printf("  %d^3 %s solve failed: %s\n", n, f == HEX8_FULL ? "standard" : "incompatible", err);
+        free(fixed), free(val), box_free(&b);
+        return false;
+    }
+    double D[6][6];
+    isotropic_D(1, 0.3, D);
+    static const double G3[3] = {-0.7745966692414834, 0, 0.7745966692414834}, W3[3] = {5.0 / 9, 8.0 / 9, 5.0 / 9};
+    const double GP = 0.5773502691896257645;
+    double e0 = 0, eg = 0, eh = 0;
+    for (int e = 0; e < b.ne; e++) {
+        double X[8][3], ue[24];
+        for (int a = 0; a < 8; a++)
+            for (int k = 0; k < 3; k++) X[a][k] = b.xyz[3 * b.conn[8 * e + a] + k], ue[3 * a + k] = r.u[3 * b.conn[8 * e + a] + k];
+        for (int p = 0; p < 27; p++) { /* L2 and the reported energy norm: 3 x 3 x 3 Gauss through the isoparametric map */
+            double N[8], dN[8][3], J[3][3], dNdx[8][3], x[3] = {0, 0, 0}, uh[3] = {0, 0, 0}, ux[3], eh6[6] = {0, 0, 0, 0, 0, 0}, ex6[6];
+            hex8_shape(G3[p % 3], G3[(p / 3) % 3], G3[p / 9], N, dN);
+            double det = hex8_jacobian(X, dN, J, dNdx), w = W3[p % 3] * W3[(p / 3) % 3] * W3[p / 9] * det;
+            for (int a = 0; a < 8; a++)
+                for (int k = 0; k < 3; k++) x[k] += N[a] * X[a][k], uh[k] += N[a] * ue[3 * a + k];
+            mms_u(x, ux);
+            for (int k = 0; k < 3; k++) e0 += w * (uh[k] - ux[k]) * (uh[k] - ux[k]);
+            for (int a = 0; a < 8; a++) {
+                const double *d = dNdx[a], *v = ue + 3 * a;
+                eh6[0] += d[0] * v[0], eh6[1] += d[1] * v[1], eh6[2] += d[2] * v[2];
+                eh6[3] += d[1] * v[0] + d[0] * v[1], eh6[4] += d[2] * v[1] + d[1] * v[2], eh6[5] += d[0] * v[2] + d[2] * v[0];
+            }
+            mms_eps(x, ex6);
+            for (int k = 0; k < 6; k++) eh6[k] -= ex6[k];
+            eh += w * energy_density(D, eh6);
+        }
+        double detj[8];
+        hex8_gauss_detj(X, detj);
+        for (int g = 0; g < 8; g++) { /* the energy norm of the criterion: the solver's Gauss-point strains, unit weights */
+            double N[8], x[3] = {0, 0, 0}, ex6[6], d6[6];
+            hex8_shape(HEX8_XI[g][0] * GP, HEX8_XI[g][1] * GP, HEX8_XI[g][2] * GP, N, NULL);
+            for (int a = 0; a < 8; a++)
+                for (int k = 0; k < 3; k++) x[k] += N[a] * X[a][k];
+            mms_eps(x, ex6);
+            for (int k = 0; k < 6; k++) d6[k] = r.gp_strain[48 * (size_t)e + 6 * g + k] - ex6[k];
+            eg += detj[g] * energy_density(D, d6);
+        }
+    }
+    res->l2 = sqrt(e0), res->energy = sqrt(eg), res->energy_hi = sqrt(eh);
+    res->secs = r.stats.seconds, res->neq = r.neq, res->factor_nnz = refused ? refused : (long long)r.stats.factor_nnz;
+    res->direct = o.solver == SOLID_SOLVER_DIRECT;
+    res->umax = 0;
+    for (int i = 0; i < 3 * b.nn; i++) res->umax = fmax(res->umax, fabs(r.u[i]));
+    if (u_out) {
+        *u_out = malloc((size_t)b.nn * 3 * sizeof(double));
+        memcpy(*u_out, r.u, (size_t)b.nn * 3 * sizeof(double));
+        *nn_out = b.nn;
+    }
+    solid_result_free(&r);
+    free(fixed), free(val), box_free(&b);
+    return true;
+}
+
+static int g_notrun;
+
+static void order_row(int n, const MmsResult *R, const MmsResult *prev) {
+    char fac[48];
+    snprintf(fac, sizeof fac, R->direct ? "%lld" : "PCG (%lld)", R->factor_nnz);
+    if (!prev)
+        printf("  %-6d %-9d %-12.4e %-6s %-12.4e %-6s %-12.4e %-6s %-20s %.2f\n", n, R->neq, R->l2, "", R->energy, "", R->energy_hi, "", fac, R->secs);
+    else
+        printf("  %-6d %-9d %-12.4e %-6.3f %-12.4e %-6.3f %-12.4e %-6.3f %-20s %.2f\n", n, R->neq, R->l2, log2(prev->l2 / R->l2), R->energy,
+               log2(prev->energy / R->energy), R->energy_hi, log2(prev->energy_hi / R->energy_hi), fac, R->secs);
+    fflush(stdout);
+}
+
+static void test_order(ThreadPool *pool) {
+    printf("== 8. observed order of accuracy, manufactured solution u = grad(exp(x) sin y + x^3 - 3 x z^2) on the unit cube\n");
+    printf("  (factor: the direct solver's entries; PCG (N): over the guard of %lld entries, solved iteratively at 1e-13, N entries needed)\n",
+           g_factor_limit);
+    const int NS[4] = {4, 8, 16, 32};
+    for (int pass = 0; pass < 2; pass++) {
+        Hex8Formulation f = pass == 0 ? HEX8_FULL : HEX8_INCOMPATIBLE;
+        bool distort = pass == 0;
+        const char *name = pass == 0 ? "standard hex8, interior nodes moved up to 0.1 h" : "incompatible modes, undistorted";
+        printf("  %s (energy 3^3: the reported norm from the nodal field%s)\n  %-6s %-9s %-12s %-6s %-12s %-6s %-12s %-6s %-20s %s\n", name,
+               pass ? ", without the condensed modes" : "", "n", "eq", "L2", "order", "energy", "order", "energy 3^3", "order", "factor", "seconds");
+        MmsResult R[4];
+        double t0 = now_seconds(), *U[4] = {NULL, NULL, NULL, NULL};
+        int NN[4] = {0, 0, 0, 0};
+        bool ok = true;
+        for (int i = 0; i < 4 && ok; i++) {
+            ok = mms_hex(NS[i], f, distort, SOLID_SOLVER_DIRECT, pool, &R[i], &U[i], &NN[i]);
+            if (ok) order_row(NS[i], &R[i], i ? &R[i - 1] : NULL);
+        }
+        CHECK(ok, "%s: every mesh solved", name);
+        if (!ok) {
+            for (int i = 0; i < 4; i++) free(U[i]);
+            continue;
+        }
+        for (int i = 2; i < 4; i++) {
+            double pl = log2(R[i - 1].l2 / R[i].l2), pe = log2(R[i - 1].energy / R[i].energy);
+            CHECK(fabs(pl - 2) <= 0.25, "O1 %s: L2 order %.3f from n = %d to %d within 0.25 of 2", name, pl, NS[i - 1], NS[i]);
+            CHECK(fabs(pe - 1) <= 0.25, "O2 %s: energy order %.3f from n = %d to %d within 0.25 of 1", name, pe, NS[i - 1], NS[i]);
+        }
+        /* O3 on the finest mesh solved directly; when that is not the finest, O3 is not run here and the agreement is a report */
+        int k = 3;
+        while (k > 0 && !R[k].direct) k--;
+        if (k < 3) {
+            g_notrun++;
+            printf("  O3 %s: NOT RUN at n = %d on this machine: the direct factor needs %lld entries, over the guard of %lld; it waits for a machine "
+                   "with the memory (./build/femtest --order --factor-limit 400000000)\n",
+                   name, NS[3], R[3].factor_nnz, g_factor_limit);
+        }
+        if (R[k].direct) {
+            double *up = NULL;
+            int nn2 = 0;
+            MmsResult P;
+            bool okp = mms_hex(NS[k], f, distort, SOLID_SOLVER_PCG, pool, &P, &up, &nn2);
+            CHECK(okp, "%s: the iterative solve at n = %d", name, NS[k]);
+            if (okp) {
+                double du = 0;
+                for (int i = 0; i < 3 * NN[k]; i++) du = fmax(du, fabs(U[k][i] - up[i]));
+                if (k == 3)
+                    CHECK(du <= 1e-8 * R[k].umax, "O3 %s: direct and iterative solutions at n = %d differ by %.2e of the largest displacement", name, NS[k],
+                          du / R[k].umax);
+                printf("  %s direct and iterative at n = %d differ by %.2e of the largest displacement (iterative %.2f s)\n", k == 3 ? "O3:" : "reported, not O3:",
+                       NS[k], du / R[k].umax, P.secs);
+            }
+            free(up);
+        }
+        for (int i = 0; i < 4; i++) free(U[i]);
+        printf("  %s: %.1f s wall\n", name, now_seconds() - t0);
+        fflush(stdout);
+    }
+}
+
+int main(int argc, char **argv) {
     ThreadPool *pool = pool_create(cpu_perf_count() > 0 ? cpu_perf_count() : 4);
+    if (argc > 1 && !strcmp(argv[1], "--order")) { /* case 8 alone (docs/release/REFERENCE_CASES.md, O4) */
+        if (argc > 3 && !strcmp(argv[2], "--factor-limit")) g_factor_limit = atoll(argv[3]);
+        double t0 = now_seconds();
+        test_order(pool);
+        pool_destroy(pool);
+        printf("\n%s: %d passed, %d failed, %d not run on this machine (%.1f s)\n",
+               g_fail ? "FEM ORDER-OF-ACCURACY VERIFICATION FAILED" : "FEM ORDER-OF-ACCURACY VERIFICATION PASSED", g_pass, g_fail, g_notrun, now_seconds() - t0);
+        return g_fail ? 1 : 0;
+    }
     test_element();
     test_patch();
     test_tension(pool);

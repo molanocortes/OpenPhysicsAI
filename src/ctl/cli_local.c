@@ -4,12 +4,15 @@
 #define _DARWIN_C_SOURCE
 #include "cli_local.h"
 
+#include "../core/base64.h"
 #include "../core/paths.h"
+#include "../core/sha256.h"
 #include "../net/ctlclient.h"
 #include "../net/ctlserver.h"
 #include "matlib.h"
 #include "ops.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -21,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -330,6 +334,8 @@ static void check_mcp(Diag *d, const char *mcp_path, const char *workspace) {
     size_t len = 0;
     int responses = 0;
     long long tools = -1;
+    int missing = -1;          /* engine operations absent from tools/list */
+    char missing_name[80] = "";
     char proto[40] = "";
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
@@ -350,7 +356,20 @@ static void check_mcp(Diag *d, const char *mcp_path, const char *workspace) {
             if (msg) {
                 const JsonValue *res = json_get(msg, "result");
                 if (json_get_int(msg, "id", 0) == 1) snprintf(proto, sizeof proto, "%s", json_get_str(res, "protocolVersion", ""));
-                if (json_get_int(msg, "id", 0) == 2) tools = (long long)json_len(json_get(res, "tools"));
+                if (json_get_int(msg, "id", 0) == 2) {
+                    /* tools/list carries every engine operation and, besides them, the server's own local tools (the
+                     * campaign record, and with --lab the lab's): judged by the operations it must hold, not by a count */
+                    const JsonValue *list = json_get(res, "tools");
+                    tools = (long long)json_len(list);
+                    missing = 0;
+                    for (int i = 0; i < ops_count(); i++) {
+                        const char *op = ops_at(i)->name;
+                        bool found = false;
+                        for (size_t k = 0; k < json_len(list) && !found; k++)
+                            found = !strcmp(json_get_str(json_at(list, k), "name", ""), op);
+                        if (!found && missing++ == 0) snprintf(missing_name, sizeof missing_name, "%s", op);
+                    }
+                }
                 responses++;
                 json_free(msg);
             }
@@ -365,10 +384,15 @@ static void check_mcp(Diag *d, const char *mcp_path, const char *workspace) {
     int status = 0;
     for (int k = 0; k < 50 && waitpid(pid, &status, WNOHANG) == 0; k++) usleep(100000);
     if (waitpid(pid, &status, WNOHANG) == 0) kill(pid, SIGKILL), waitpid(pid, &status, 0);
-    if (tools == ops_count() && proto[0])
-        diag(d, "mcp_stdio_transport", "pass", "%s answered initialize (protocol %s) and listed %lld tools", mcp_path, proto, tools);
+    if (missing == 0 && tools >= ops_count() && proto[0])
+        diag(d, "mcp_stdio_transport", "pass", "%s answered initialize (protocol %s) and listed %lld tools, all %d engine operations among them",
+             mcp_path, proto, tools, ops_count());
+    else if (missing > 0)
+        diag(d, "mcp_stdio_transport", "fail", "%s: %lld tools listed, %d of the %d engine operations missing (the first: %s)", mcp_path, tools,
+             missing, ops_count(), missing_name);
     else
-        diag(d, "mcp_stdio_transport", "fail", "%s: %d responses, protocol '%s', %lld tools (expected %d)", mcp_path, responses, proto, tools, ops_count());
+        diag(d, "mcp_stdio_transport", "fail", "%s: %d responses, protocol '%s', %lld tools (at least the %d engine operations expected)", mcp_path,
+             responses, proto, tools, ops_count());
 }
 
 static void check_reference_solve(Diag *d, EngineConfig *cfg) {
@@ -552,6 +576,36 @@ static int doctor(EngineConfig *cfg, bool as_json, bool skip_solve) {
     return d.failed ? 7 : 0;
 }
 
+int cli_save_images(JsonValue *images, const char *dir, const char *op) {
+    int written = 0;
+    if (!json_len(images)) return 0;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return -1;
+    for (size_t k = 0; k < json_len(images); k++) {
+        JsonValue *im = json_at(images, k);
+        const char *data = json_get_str(im, "data", NULL), *name = json_get_str(im, "name", "");
+        size_t n = 0;
+        unsigned char *b = data ? base64_decode(data, strlen(data), &n) : NULL;
+        if (!b) continue;
+        char safe[96], path[1400], sha[65];
+        size_t m = 0; /* the image's own name, with only letters, digits, '.', '_' and '-' kept */
+        for (const char *c = name; *c && m + 1 < sizeof safe; c++)
+            safe[m++] = (isalnum((unsigned char)*c) || *c == '.' || *c == '_' || *c == '-') ? *c : '_';
+        safe[m] = 0;
+        snprintf(path, sizeof path, "%s/%s_%zu_%s", dir, op, k + 1, m ? safe : "image");
+        FILE *f = fopen(path, "wb");
+        bool ok = f && fwrite(b, 1, n, f) == n;
+        if (f && fclose(f) != 0) ok = false;
+        if (ok) sha256_hex_of(b, n, sha);
+        free(b);
+        if (!ok) return -1;
+        json_remove(im, "data");
+        json_set_string(im, "path", path);
+        json_set_string(im, "sha256", sha);
+        written++;
+    }
+    return written;
+}
+
 int cli_local_main(int argc, char **argv, int i, EngineConfig *cfg) {
     const char *cmd = argv[i++];
     if (!strcmp(cmd, "doctor")) {
@@ -570,14 +624,19 @@ int cli_local_main(int argc, char **argv, int i, EngineConfig *cfg) {
         status = study_cmd(e, argc, argv, i);
     } else if (!strcmp(cmd, "call")) {
         if (i >= argc) {
-            fprintf(stderr, "usage: openphysics-ctl --embedded call OP [JSON | @FILE | -] [--wait]\n");
+            fprintf(stderr, "usage: openphysics-ctl --embedded call OP [JSON | @FILE | -] [--wait] [--images DIR]\n");
         } else {
             const char *name = argv[i++];
             bool wait = false;
+            const char *images_dir = NULL;
             JsonValue *params = NULL;
             for (; i < argc; i++) {
                 if (!strcmp(argv[i], "--wait")) {
                     wait = true;
+                    continue;
+                }
+                if (!strcmp(argv[i], "--images") && i + 1 < argc) {
+                    images_dir = argv[++i];
                     continue;
                 }
                 char *text = (argv[i][0] == '@' || !strcmp(argv[i], "-")) ? read_text(argv[i]) : strdup(argv[i]);
@@ -590,7 +649,32 @@ int cli_local_main(int argc, char **argv, int i, EngineConfig *cfg) {
                     return 2;
                 }
             }
-            JsonValue *v = op(e, name, params ? params : json_object(), false);
+            JsonValue *v;
+            if (images_dir) { /* the whole result, so that its images can be kept */
+                OpResult r;
+                JsonValue *pp = params ? params : json_object();
+                ops_invoke(e, name, pp, &CLI_CALLER, &r);
+                json_free(pp);
+                JsonValue *full = op_result_json(&r, true);
+                op_result_free(&r);
+                int saved = cli_save_images(json_get(full, "images"), images_dir, name);
+                if (saved < 0) fprintf(stderr, "openphysics-ctl: cannot write the images into %s\n", images_dir);
+                for (size_t k = 0; k < json_len(json_get(full, "images")); k++) {
+                    const JsonValue *im = json_at(json_get(full, "images"), k);
+                    if (json_get_str(im, "path", NULL))
+                        fprintf(stderr, "openphysics-ctl: image %s sha256 %s\n", json_get_str(im, "path", ""), json_get_str(im, "sha256", ""));
+                }
+                if (json_get_bool(full, "ok", false)) v = json_take(full, "value");
+                else {
+                    v = NULL;
+                    fprintf(stderr, "openphysics-ctl: %s failed\n", name);
+                    char *t = json_dump(json_get(full, "error"), JSON_PRETTY, NULL, NULL);
+                    if (t) fprintf(stderr, "%s\n", t);
+                    free(t);
+                }
+                json_free(full);
+                if (saved < 0 && v) json_free(v), v = NULL;
+            } else v = op(e, name, params ? params : json_object(), false);
             status = v ? 0 : 1;
             if (v && wait && json_get(v, "job_id")) {
                 JsonValue *st = wait_job(e, json_get_str(v, "job_id", ""), true);

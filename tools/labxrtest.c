@@ -48,8 +48,23 @@
 #include "../src/lab/labxr.h"
 #include "../src/lab/style.h"
 
+/* a build under AddressSanitizer (make check, stage B) runs several times slower, so the 2.0 s conversion limit of
+   check_real is a speed check it cannot meet; such a build measures and reports the time but does not apply the limit
+   (docs/release/GATES.md, criterion (j)) */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LABXR_SANITIZED 1
+#endif
+#endif
+#if !defined(LABXR_SANITIZED) && defined(__SANITIZE_ADDRESS__)
+#define LABXR_SANITIZED 1
+#endif
+#ifndef LABXR_SANITIZED
+#define LABXR_SANITIZED 0
+#endif
+
 static int failures;
-#define CHECK(c, ...)                                                                                                  \
+#define CHECK(c, ...)                                                                                                \
     do {                                                                                                               \
         if (!(c)) {                                                                                                    \
             printf("FAIL line %d: %s: ", __LINE__, #c);                                                                \
@@ -533,7 +548,7 @@ static void check_real(void) {
         return;
     }
     struct dirent *e;
-    int files = 0, frames = 0, planar = 0;
+    int files = 0, frames = 0, planar = 0, slow = 0;
     double worst = 0;
     while ((e = readdir(d))) {
         size_t n = strlen(e->d_name);
@@ -577,7 +592,8 @@ static void check_real(void) {
                 planar += k == 0;
             } else {
                 CHECK(ok, "%s frame %d: %s", e->d_name, pick[k], err);
-                CHECK(dt < 2.0, "%s frame %d took %.2f s", e->d_name, pick[k], dt);
+                if (!LABXR_SANITIZED) CHECK(dt < 2.0, "%s frame %d took %.2f s", e->d_name, pick[k], dt);
+                else slow += dt >= 2.0;
                 Gl g;
                 if (ok && gl_open(&g, glb, len)) gl_structure(&g), json_free(g.j), frames++;
             }
@@ -588,8 +604,10 @@ static void check_real(void) {
         lab_close_file(lf);
     }
     closedir(d);
-    printf("labxrtest: %d results on this computer: %d 3D frames converted and checked, %d planar results drawn as pictures, slowest %.2f s\n", files,
+    printf("labxrtest: %d results on this computer: %d 3D frames converted and checked, %d planar results drawn as pictures, slowest %.2f s", files,
            frames, planar, worst);
+    if (LABXR_SANITIZED) printf("; the 2.0 s limit per 3D frame is not applied in a sanitized build (%d frames over it)", slow);
+    printf("\n");
 }
 
 int main(int argc, char **argv) {

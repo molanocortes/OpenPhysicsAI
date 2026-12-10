@@ -15,6 +15,8 @@
  *   {"area": {"min": 100, "max": 1e4}}                    patch area in mm^2
  *   {"adjacent_to": {"patches": [5]}}                     patches sharing an edge with the given patches
  *   {"pick": {"view_id": "v12", "pixel": [412, 305]}}     the patch under a pixel of a rendered view
+ *   {"tag": "channel:cowl"}  {"tag_prefix": "channel:"}    triangles whose STL facet carries a surface tag of that
+ *                                                          name, or of a name beginning so (docs/contracts/stl-tags.md)
  *   {"all": [q, ...]}  {"any": [q, ...]}  {"not": q}
  * Mode "patch" (default) selects whole patches whose matching area fraction is at least `coverage`; mode "triangle"
  * selects the matching triangles. Resolution is deterministic, and its set hash detects when a geometry or placement

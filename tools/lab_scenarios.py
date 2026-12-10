@@ -840,7 +840,7 @@ def loudspeaker():
     })
 
 
-AIR = {'kinematic_viscosity_m2_s': 15.89e-6, 'density_kg_m3': 1.1614,
+AIR_FLOW = {'kinematic_viscosity_m2_s': 15.89e-6, 'density_kg_m3': 1.1614,
        'source': INCROPERA % 'table A.4 (air at 300 K and 1 atm): nu 15.89e-6 m2/s, rho 1.1614 kg/m3'}
 
 
@@ -848,10 +848,10 @@ def sphere_wake_3d():
     """A sphere at Reynolds number 300 sheds a chain of hairpin vortices (the wake is periodic and three-dimensional
     here; Johnson and Patel 1999 measure and compute Strouhal 0.137, drag 0.656)."""
     D, Re = 0.02, 300
-    U = Re * AIR['kinematic_viscosity_m2_s'] / D
+    U = Re * AIR_FLOW['kinematic_viscosity_m2_s'] / D
     write('sphere_wake_3d', {
         'domain': 'flow', 'model': 'lbm3d', 'title': 'A sphere sheds hairpin vortices: Reynolds number 300, in 3D',
-        'fluid': AIR, 'stream': {'speed_m_s': round(U, 6)},
+        'fluid': AIR_FLOW, 'stream': {'speed_m_s': round(U, 6)},
         'box_m': [-3 * D, -3 * D, -3 * D, 9 * D, 3 * D, 3 * D], 'cell_m': D / 16, 'lattice_speed': 0.05, 'sides': 'slip', 'sponge_cells': 8,
         'bodies': [{'shape': 'sphere', 'centre_m': [0, 0, 0], 'radius_m': D / 2}],
         'disturbance': {'noise_fraction': 0.05, 'inlet_noise_fraction': 0.01,
@@ -868,10 +868,10 @@ def cylinder_mounted_3d():
     tangled vortex loops. Three-dimensional by nature: no periodic span. The stream carries small random disturbances
     (5 % in the initial field, 2 % at the inlet), as every real stream does. Large-eddy simulation (Smagorinsky 0.1)."""
     D, Re, H = 0.02, 1000, 4
-    U = Re * AIR['kinematic_viscosity_m2_s'] / D
+    U = Re * AIR_FLOW['kinematic_viscosity_m2_s'] / D
     write('cylinder_mounted_3d', {
         'domain': 'flow', 'model': 'lbm3d', 'title': 'A cylinder standing in a stream: horseshoe, tip and wake vortices, Re 1000',
-        'fluid': AIR, 'stream': {'speed_m_s': round(U, 6)},
+        'fluid': AIR_FLOW, 'stream': {'speed_m_s': round(U, 6)},
         'box_m': [-4 * D, -5 * D, 0, 16 * D, 5 * D, 8 * D], 'cell_m': D / 12, 'lattice_speed': 0.05, 'sides_y': 'periodic', 'sides_z': 'slip',
         'les': {'smagorinsky': 0.1}, 'collision': 'regularized', 'sponge_cells': 8, 'floor': 'wall',
         'bodies': [{'shape': 'cylinder', 'centre_m': [0, 0, 0.5 * H * D - 0.5 * D], 'radius_m': D / 2, 'axis': 'z', 'length_m': H * D + D}],
@@ -887,10 +887,10 @@ def wing_3d(aoa=10.0):
     """A finite wing, NACA 0012, aspect ratio 3, at %g degrees and Reynolds number 100 000: its tip vortices roll up.
     A large-eddy simulation on a coarse grid (24 cells to the chord): the forces are an estimate, not a validation."""
     c, b, Re = 0.1, 0.3, 1e5
-    U = Re * AIR['kinematic_viscosity_m2_s'] / c
+    U = Re * AIR_FLOW['kinematic_viscosity_m2_s'] / c
     write('wing_3d_%d' % int(aoa), {
         'domain': 'flow', 'model': 'lbm3d', 'title': 'A finite wing at %g degrees: tip vortices, NACA 0012, Re 100 000' % aoa,
-        'fluid': AIR, 'stream': {'speed_m_s': round(U, 4)},
+        'fluid': AIR_FLOW, 'stream': {'speed_m_s': round(U, 4)},
         'box_m': [-1.0 * c, -1.0 * c, -1.5 * c, 4.0 * c, b + 1.0 * c, 1.5 * c], 'cell_m': c / 24, 'lattice_speed': 0.05, 'sides': 'slip',
         'les': {'smagorinsky': 0.12}, 'collision': 'regularized', 'sponge_cells': 8,
         'bodies': [{'shape': 'wing', 'naca': '0012', 'root_leading_edge_m': [0, 0, 0], 'chord_m': c, 'span_m': b, 'angle_deg': aoa}],
@@ -907,7 +907,7 @@ def flag_3d(U=6.0):
     L, Hf, dx = 0.6, 0.4, 0.015
     write('flag_3d', {
         'domain': 'flow', 'model': 'lbm3d', 'title': 'A flag flutters in a %g m/s wind' % U,
-        'fluid': AIR, 'stream': {'speed_m_s': U},
+        'fluid': AIR_FLOW, 'stream': {'speed_m_s': U},
         'box_m': [-0.6, -0.6, -0.45, 2.4, 0.6, 0.75], 'cell_m': dx, 'lattice_speed': 0.05, 'sides': 'slip',
         'les': {'smagorinsky': 0.15}, 'collision': 'regularized', 'sponge_cells': 10,
         'disturbance': {'noise_fraction': 0.02, 'inlet_noise_fraction': 0.005},

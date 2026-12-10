@@ -19,10 +19,67 @@
 
 static ThermalTable as_table(const MatTable *t) { return (ThermalTable){t->n, t->t, t->v}; }
 
+/* the structural solve of a tetrahedral mesh: the temperature interpolated at every quadrature point of the structural
+ * element gives the thermal strain there, integral_Tref^T alpha(s) ds (alpha the instantaneous coefficient), which enters
+ * through its consistent load B^T D eps0 and the stress D (eps - eps0) at that point (SolidLoads.eps0_gp). The modulus
+ * scale E(T)/E(Tref) is per element, at the mean of its quadrature-point temperatures. */
+static bool solve_mechanical_tet(ThermalCase *c, int out_index, const double *T, ThreadPool *pool, char *err, size_t errlen) {
+    StaticModel *m = &c->mech;
+    int type = c->elem_type, npe = tet_nodes(type), ng = tet_gauss_count(type), nn = c->nnodes, ne = c->nelems;
+    double Lg[TET_MAX_GP][4], wg[TET_MAX_GP], Ng[TET_MAX_GP][TET_MAX_NODES];
+    tet_gauss_points(type, Lg, wg);
+    for (int g = 0; g < ng; g++) tet_shape(type, Lg[g], Ng[g], NULL);
+    double *eps0 = calloc(6 * (size_t)ng * (size_t)(ne ? ne : 1), sizeof(double)), *scale = malloc((size_t)(ne ? ne : 1) * sizeof(double));
+    if (!eps0 || !scale) {
+        free(eps0), free(scale);
+        snprintf(err, errlen, "out of memory for the thermal strain field");
+        return false;
+    }
+    for (int e = 0; e < ne; e++) {
+        const MaterialRecord *rec = &c->rec[c->elem_mat[e]];
+        ThermalTable alpha = as_table(&rec->prop[MATP_ALPHA]), emod = as_table(&rec->prop[MATP_E]);
+        double Tm = 0;
+        for (int g = 0; g < ng; g++) {
+            double Tg = 0;
+            for (int a = 0; a < npe; a++) Tg += Ng[g][a] * T[c->conn[(size_t)npe * e + a]];
+            double eth = alpha.n ? thermal_table_integral(&alpha, c->settings.reference_temperature, Tg) : 0;
+            for (int k = 0; k < 3; k++) eps0[6 * ((size_t)ng * e + g) + k] = eth;
+            Tm += Tg / ng;
+        }
+        double Eref = m->mat[m->elem_mat[e]].E, ET = emod.n ? thermal_table_eval(&emod, Tm) : Eref;
+        scale[e] = Eref > 0 ? ET / Eref : 1.0;
+    }
+    HexModel hm = {m->nnodes, ne, m->xyz, m->conn, m->elem_mat, m->nmat, m->mat, c->settings.formulation, scale, .elem_type = type};
+    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}, .constraints = &m->cset,
+                    .eps0_gp = eps0}; /* sliding, coupled and cyclic conditions too (cmap.h) */
+    SolidOptions so = {c->settings.solver, c->settings.pcg_tol, 0, 0, pool, NULL, NULL};
+    SolidResult r;
+    bool ok = solid_solve(&hm, &L, &so, &r, err, errlen);
+    if (ok) {
+        double *u = c->mech_u + (size_t)out_index * 3 * (size_t)nn, *vm = c->mech_vm + (size_t)out_index * (size_t)nn;
+        double *sg = c->mech_stress ? c->mech_stress + (size_t)out_index * 6 * (size_t)nn : NULL;
+        double peak = 0, umax = 0;
+        for (int n = 0; n < nn; n++) { /* a tetrahedral case has no split interface nodes: thermal and mesh nodes coincide */
+            memcpy(u + 3 * (size_t)n, r.u + 3 * (size_t)n, 3 * sizeof(double));
+            vm[n] = von_mises(r.node_stress + 6 * (size_t)n);
+            if (sg) memcpy(sg + 6 * (size_t)n, r.node_stress + 6 * (size_t)n, 6 * sizeof(double)); /* the full tensor, as on hexahedra */
+            peak = fmax(peak, vm[n]);
+            const double *un = r.u + 3 * (size_t)n;
+            umax = fmax(umax, sqrt(un[0] * un[0] + un[1] * un[1] + un[2] * un[2]));
+        }
+        c->mech_peak[out_index] = peak;
+        c->mech_umax[out_index] = umax;
+        solid_result_free(&r);
+    }
+    free(eps0), free(scale);
+    return ok;
+}
+
 /* structural solve for the stored frame out_index from the nodal temperature T: thermal strain from the stress-free
  * temperature, modulus at the local temperature. A conjugate study leaves the fluid out: its elements carry no stiffness,
  * and nodes used only by fluid elements are held so that the system stays regular (their displacement is not a result). */
 static bool solve_mechanical(ThermalCase *c, int out_index, const double *T, ThreadPool *pool, char *err, size_t errlen) {
+    if (c->elem_type) return solve_mechanical_tet(c, out_index, T, pool, err, errlen);
     StaticModel *m = &c->mech;
     int nn = c->nnodes, ne = c->nelems, nm = m->nnodes;
     int nsel = 0;
@@ -68,18 +125,23 @@ static bool solve_mechanical(ThermalCase *c, int out_index, const double *T, Thr
     /* element temperatures come from the thermal connectivity (each side of a split interface has its own), the
      * structure is solved on the mesh, where the bodies stay bonded */
     HexModel hm = {nm, nsel, m->xyz, c->advect ? conn : m->conn, c->advect ? emat : m->elem_mat, m->nmat, m->mat, c->settings.formulation, scale};
-    SolidLoads L = {c->advect ? fixed : m->fixed, m->fixed_value, m->nodal_force, eps0, {m->gravity[0], m->gravity[1], m->gravity[2]}};
+    SolidLoads L = {c->advect ? fixed : m->fixed, m->fixed_value, m->nodal_force, eps0, {m->gravity[0], m->gravity[1], m->gravity[2]}, &m->cset};
     SolidOptions so = {c->settings.solver, c->settings.pcg_tol, 0, 0, pool, NULL, NULL};
     SolidResult r;
     bool ok = solid_solve(&hm, &L, &so, &r, err, errlen);
     if (ok) {
         double *u = c->mech_u + (size_t)out_index * 3 * (size_t)nn, *vm = c->mech_vm + (size_t)out_index * (size_t)nn;
+        double *sg = c->mech_stress ? c->mech_stress + (size_t)out_index * 6 * (size_t)nn : NULL;
         double peak = 0, umax = 0;
         for (int n = 0; n < nn; n++) { /* mesh results on every thermal node, twins included */
             int qn = c->tnode_mesh ? c->tnode_mesh[n] : n;
             bool fluid_only = c->node_part && c->node_part[n] == 2;
             memcpy(u + 3 * (size_t)n, r.u + 3 * (size_t)qn, 3 * sizeof(double));
             vm[n] = fluid_only ? 0 : von_mises(r.node_stress + 6 * (size_t)qn);
+            if (sg) {
+                if (fluid_only) memset(sg + 6 * (size_t)n, 0, 6 * sizeof(double));
+                else memcpy(sg + 6 * (size_t)n, r.node_stress + 6 * (size_t)qn, 6 * sizeof(double));
+            }
             if (fluid_only) continue;
             peak = fmax(peak, vm[n]);
             const double *un = r.u + 3 * (size_t)qn;
@@ -91,6 +153,10 @@ static bool solve_mechanical(ThermalCase *c, int out_index, const double *T, Thr
     }
     free(eps0), free(scale), free(conn), free(emat), free(fixed);
     return ok;
+}
+
+bool thermal_structure_solve(ThermalCase *c, int out_index, const double *T, ThreadPool *pool, char *err, size_t errlen) {
+    return solve_mechanical(c, out_index, T, pool, err, errlen);
 }
 
 /* ---- the structure as a quasi-static participant ----------------------------------------------------------------
@@ -258,7 +324,10 @@ static bool part_whole(ThermalPart *p, ThermalCase *c) {
                           .node_group = c->fixed_bc,
                           .interface_group = c->interface_contact,
                           .velocity = c->advect ? c->velocity : NULL,
-                          .advect = c->advect};
+                          .advect = c->advect,
+                          .elem_type = c->elem_type,
+                          .ntie = c->ntie,
+                          .ties = c->ties};
     return true;
 }
 
@@ -488,6 +557,8 @@ JsonValue *thermal_summary_json(const ThermalCase *c) {
     json_set_int(sv, "steps", c->nsteps);
     json_set_int(sv, "largest_picard_iterations", c->picard_max);
     json_set_int(sv, "total_cg_iterations", c->linear_total);
+    static const char *const LINEAR[4] = {"auto", "pcg_jacobi", "pcg_amg", "direct"}; /* ThermalLinearSolver */
+    json_set_string(sv, "linear_solver", LINEAR[set->linear_solver >= 0 && set->linear_solver < 4 ? set->linear_solver : 0]);
 
     /* ---- time integration: what was done, and what is known about its error ---- */
     const ThermalWork *w = &c->work;
@@ -791,8 +862,11 @@ JsonValue *thermal_summary_json(const ThermalCase *c) {
     JsonValue *dz = json_set_object(as, "discretization_evidence");
     json_set_string(dz, "temporal", adaptive ? "estimated per step by step doubling (see time_integration.error_estimate)" : "not estimated (fixed steps)");
     json_set_string(dz, "spatial",
-                    "not estimated: one mesh was solved. Establish mesh convergence by repeating the study with a finer element_size; voxel "
-                    "boundaries are staircases, so surface values on curved or inclined faces depend on the element size");
+                    c->elem_type ? "not estimated: one mesh was solved. Establish mesh convergence by repeating the study with half the surface_size; "
+                                   "the tetrahedral faces follow curved surfaces, and their convection, flux and radiation are integrated over "
+                                   "the curved faces themselves"
+                                 : "not estimated: one mesh was solved. Establish mesh convergence by repeating the study with a finer element_size; voxel "
+                                   "boundaries are staircases, so surface values on curved or inclined faces depend on the element size");
     json_set(dz, "element_size_mm", json_vec3(1e3 * c->h[0], 1e3 * c->h[1], 1e3 * c->h[2]));
     JsonValue *mp = json_set_array(as, "material_provenance");
     bool demo = false;
@@ -829,13 +903,26 @@ JsonValue *thermal_summary_json(const ThermalCase *c) {
     json_push(notes, json_string("Heat conduction in solids with an enthalpy formulation: latent heat of melting is carried when materials state a solidus, "
                                  "a liquidus and a latent heat and phase_change is on. There is no convection inside the material: convection and "
                                  "radiation act as boundary conditions with coefficients the user supplies."));
-    json_push(notes, json_string("Conductivity is integrated at the Gauss points (unless property_evaluation is element_mean), and the voxel mesh has a "
-                                 "staircase boundary, so surface temperatures on curved or inclined faces depend on the element size."));
+    if (c->elem_type)
+        json_push(notes, json_string(c->elem_type == 2
+                                         ? "10-node tetrahedra: conductivity integrated at 14 points per element (unless property_evaluation is "
+                                           "element_mean), curved six-node faces integrated exactly for flat faces; a lumped capacity is HRZ "
+                                           "diagonal scaling (positive at every node), the consistent capacity is more accurate for quadratic elements"
+                                         : "4-node tetrahedra: linear temperature per element; prefer the 10-node mesh (mesh_generate order 2) for "
+                                           "results"));
+    else
+        json_push(notes, json_string("Conductivity is integrated at the Gauss points (unless property_evaluation is element_mean), and the voxel mesh has a "
+                                     "staircase boundary, so surface temperatures on curved or inclined faces depend on the element size."));
     if (c->has_mech)
         json_push(notes, json_string("The structural step is sequential (temperatures drive the structure, not the other way round) and linear elastic: it is "
                                      "evaluated at the stored times, which is exact for a material without memory. With no plasticity or element "
                                      "activation it is not a residual-stress prediction, and stresses return to zero once the part is uniformly back at "
                                      "the stress-free temperature."));
+    if (c->has_mech && c->elem_type)
+        json_push(notes, json_string("On the tetrahedral mesh the thermal strain is taken at every quadrature point of the structural element from the "
+                                     "temperature interpolated there (the integral of the expansion coefficient from the stress-free temperature), "
+                                     "with its consistent load and the stress D (eps - eps_thermal) at the same points; the modulus scale is per "
+                                     "element."));
     JsonValue *units = json_set_object(o, "units");
     json_set_string(units, "temperature", "degC");
     json_set_string(units, "time", "s");
@@ -1064,7 +1151,8 @@ bool thermal_job_run(Job *job, void *data, char *code, size_t codelen, char *err
                         .picard_tol = picard_tol,
                         .property_eval = set->property_eval,
                         .element_capacity = set->element_capacity,
-                        .pool = pool};
+                        .pool = pool,
+                        .linear_solver = set->linear_solver};
     ThermalIntegratorSettings is = {.mode = set->stepping,
                                     .t_start = 0,
                                     .t_end = set->end_time,

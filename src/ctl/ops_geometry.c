@@ -3,6 +3,7 @@
 #include "ops_internal.h"
 #include "../core/sha256.h"
 #include "../geom/bvh.h"
+#include "bctable.h"
 #include "selection.h"
 
 #include <math.h>
@@ -82,6 +83,36 @@ static void op_geometry_import(Engine *e, JsonValue *p, OpResult *out) {
                 src, size, (unsigned long long)e->cfg.max_stl_bytes);
         return;
     }
+    /* surface tags (docs/contracts/stl-tags.md): the sidecar named by tags_file, else NAME.stl.tags.json beside the
+     * file when it exists; without one the attribute fields are not read as tags */
+    const char *tags_given = json_get_str(p, "tags_file", NULL);
+    bool ignore_tags = json_get_bool(p, "ignore_tags", false);
+    char tags_src[NV_PATH_MAX] = "";
+    if (tags_given && ignore_tags) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "give tags_file to read a sidecar, or ignore_tags to import the geometry alone", "tags_file and ignore_tags exclude each other");
+        return;
+    }
+    if (tags_given) {
+        if (!path_real(tags_given, tags_src, sizeof tags_src)) {
+            op_fail(out, NV_ERR_NOT_FOUND, "check the path of the sidecar (NAME.stl.tags.json, docs/contracts/stl-tags.md)", "tags file not found: %s", tags_given);
+            return;
+        }
+        if (!engine_resolve_read_path(e, tags_given, tags_src, sizeof tags_src, err, sizeof err)) {
+            op_fail(out, NV_ERR_PERMISSION, NULL, "%s", err);
+            return;
+        }
+        if (!path_is_file(tags_src)) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, NULL, "'%s' is not a regular file", tags_src);
+            return;
+        }
+    } else if (!ignore_tags) {
+        char cand[NV_PATH_MAX + 16];
+        snprintf(cand, sizeof cand, "%s%s", src, STLTAGS_SUFFIX);
+        if (path_is_file(cand) && !engine_resolve_read_path(e, cand, tags_src, sizeof tags_src, err, sizeof err)) {
+            op_fail(out, NV_ERR_PERMISSION, "or pass ignore_tags: true to import the geometry without its tags", "%s", err);
+            return;
+        }
+    }
     const char *units = json_get_str(p, "units", "mm");
     Provenance usrc = (Provenance)provenance_from_name(json_get_str(p, "units_source", "user"));
     const char *note = json_get_str(p, "units_note", "");
@@ -141,12 +172,42 @@ static void op_geometry_import(Engine *e, JsonValue *p, OpResult *out) {
         op_fail(out, NV_ERR_IO, NULL, "cannot store the input as %s", stored_abs);
         return;
     }
-    Body *b = body_load(stored_abs, name, units, &ro, e->cfg.max_stl_bytes, e->cfg.max_triangles, err, sizeof err);
+    /* the sidecar is copied beside the stored STL, checked against it there, and kept only when it fits */
+    char tags_tmp[NV_PATH_MAX] = "", tags_abs[NV_PATH_MAX + 16], tags_rel[300];
+    snprintf(tags_abs, sizeof tags_abs, "%s%s", stored_abs, STLTAGS_SUFFIX);
+    snprintf(tags_rel, sizeof tags_rel, "%s%s", stored_rel, STLTAGS_SUFFIX);
+    if (tags_src[0]) {
+        snprintf(tags_tmp, sizeof tags_tmp, "%s/.import-%ld-%u.tags.json", inputs, (long)getpid(), (unsigned)atomic_fetch_add(&counter, 1) + 1);
+        if (!path_copy_file(tags_src, tags_tmp, err, sizeof err)) {
+            if (!existed) remove(stored_abs);
+            op_fail(out, NV_ERR_IO, NULL, "%s", err);
+            return;
+        }
+    }
+    bool tags_problem = false;
+    Body *b = body_load_tagged(stored_abs, tags_tmp[0] ? tags_tmp : NULL, name, units, &ro, e->cfg.max_stl_bytes, e->cfg.max_triangles, &tags_problem, err,
+                               sizeof err);
     if (!b) {
+        if (tags_tmp[0]) remove(tags_tmp);
         if (!existed) remove(stored_abs);
+        if (tags_problem) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "fix the sidecar or the STL (docs/contracts/stl-tags.md), or import the geometry alone with ignore_tags: true",
+                    "cannot import '%s' with the tags of %s: %s", src, tags_src, err);
+            return;
+        }
         NvErr code = strstr(err, "limit") ? NV_ERR_RESOURCE_LIMIT : NV_ERR_GEOMETRY_INVALID;
         op_fail(out, code, "check that the file is a valid ASCII or binary STL", "cannot import '%s': %s", src, err);
         return;
+    }
+    if (tags_tmp[0]) {
+        if (rename(tags_tmp, tags_abs) != 0) {
+            remove(tags_tmp);
+            body_free(b);
+            if (!existed) remove(stored_abs);
+            op_fail(out, NV_ERR_IO, NULL, "cannot store the tags as %s", tags_abs);
+            return;
+        }
+        snprintf(b->tags_file, sizeof b->tags_file, "%s", tags_rel);
     }
     snprintf(b->source_path, sizeof b->source_path, "%s", src);
     snprintf(b->stored_file, sizeof b->stored_file, "%s", stored_rel);
@@ -172,6 +233,7 @@ static void op_geometry_import(Engine *e, JsonValue *p, OpResult *out) {
         for (int i = 0; i < proj->nselections; i++)
             if (!strcmp(proj->selections[i].body, name)) selection_revalidate(b, &proj->selections[i], &sctx);
     }
+    if (!b->tags_file[0] && path_is_file(tags_abs)) remove(tags_abs); /* the sidecar of an earlier import, which this body does not carry */
     char subj[96];
     snprintf(subj, sizeof subj, "bodies/%s/units", name);
     if (usrc != PROV_USER)
@@ -179,7 +241,8 @@ static void op_geometry_import(Engine *e, JsonValue *p, OpResult *out) {
     else
         project_clear_assumptions(proj, subj);
     note_up_axis(proj, b);
-    engine_touch(e, "geometry_import", "imported body %s from %s (%d triangles, unit %s)", name, path_basename(src), b->surf.nt, units);
+    engine_touch(e, "geometry_import", "imported body %s from %s (%d triangles, unit %s%s)", name, path_basename(src), b->surf.nt, units,
+                 b->tags.n ? ", surface tags" : "");
 
     JsonValue *v = json_object();
     json_set(v, "body", body_json(b, true));
@@ -189,6 +252,12 @@ static void op_geometry_import(Engine *e, JsonValue *p, OpResult *out) {
     if (usrc != PROV_USER && !note[0])
         json_push(warn, json_stringf("units_source is '%s' but units_note is empty: record why %s was chosen", provenance_name(usrc), units));
     if (existing) json_push(warn, json_stringf("replaced the previous body '%s'", name));
+    if (b->tags_unused)
+        json_push(warn, json_stringf("the sidecar names %d tag ids that no triangle carries (listed with 0 triangles in diagnostics.surface_tags)", b->tags_unused));
+    if (!b->tags.n && b->attributes_nonzero)
+        json_push(warn, json_stringf("%u records of the STL have a non-zero attribute field; without a sidecar it is not read as surface tags "
+                                     "(some writers store a colour there; docs/contracts/stl-tags.md)",
+                                     b->attributes_nonzero));
     json_set(v, "assumptions", assumptions_json(proj));
     op_succeed(out, v);
 }
@@ -248,6 +317,20 @@ static void op_geometry_place(Engine *e, JsonValue *p, OpResult *out) {
     JsonValue *v = json_object();
     json_set(v, "body", body_json(b, true));
     json_set(v, "stale_selections", stale);
+    /* a table in build-frame coordinates stays where it was while the part moves under it (bctable.h) */
+    JsonValue *moved = json_array();
+    for (int i = 0; i < e->proj->nbcs; i++) {
+        const BoundaryCondition *bc = &e->proj->bcs[i];
+        const Selection *s = project_selection(e->proj, bc->selection);
+        if (s && !strcmp(s->body, b->name) && bc_table_in_build_frame(bc)) json_push(moved, json_string(bc->name));
+    }
+    if (json_len(moved)) {
+        json_set(v, "tabulated_conditions_in_build_frame", moved);
+        json_set_string(v, "tabulated_note", "these conditions tabulate their values along build-frame coordinates, which did not move with the part: check "
+                                             "them (boundary_list), or give their tables \"frame\": \"body\" so they follow the part");
+    } else {
+        json_free(moved);
+    }
     char why[256];
     if (e->proj->mesh.valid && !project_mesh_current(e->proj, why, sizeof why)) json_set_string(v, "mesh", "stale: regenerate with mesh_generate");
     op_succeed(out, v);
@@ -324,12 +407,14 @@ static void op_geometry_repair(Engine *e, JsonValue *p, OpResult *out) {
     Mesh fixed;
     MeshRepairReport rr;
     char err[512];
-    if (!mesh_repair(&b->file_mesh, &ro, &fixed, &rr, err, sizeof err)) {
+    uint16_t *ftag = NULL; /* surface tags travel with the facets: kept ones keep theirs, a filling facet takes its hole's */
+    if (!mesh_repair_tagged(&b->file_mesh, b->tags.n ? b->file_tag : NULL, &ro, &fixed, &ftag, &rr, err, sizeof err)) {
         op_fail(out, NV_ERR_GEOMETRY_INVALID, NULL, "cannot repair '%s': %s", bname, err);
         return;
     }
     if (rr.triangles_out == 0) {
         mesh_free(&fixed);
+        free(ftag);
         op_fail(out, NV_ERR_GEOMETRY_INVALID, NULL, "the repair of '%s' left no triangles", bname);
         return;
     }
@@ -339,17 +424,43 @@ static void op_geometry_repair(Engine *e, JsonValue *p, OpResult *out) {
     if (!path_join(inputs, sizeof inputs, proj->dir, "inputs") ||
         !engine_resolve_write_path(e, NULL, inputs, true, true, inputs, sizeof inputs, err, sizeof err)) {
         mesh_free(&fixed);
+        free(ftag);
         op_fail(out, NV_ERR_PERMISSION, NULL, "cannot write the project inputs folder: %s", err);
         return;
     }
     snprintf(stored_rel, sizeof stored_rel, "inputs/%s-repaired.stl", bname);
     path_join(stored_abs, sizeof stored_abs, proj->dir, stored_rel);
-    if (!mesh_save_stl(stored_abs, &fixed, err, sizeof err)) {
+    if (!mesh_save_stl_attr(stored_abs, &fixed, ftag, err, sizeof err)) {
         mesh_free(&fixed);
+        free(ftag);
         op_fail(out, NV_ERR_IO, NULL, "cannot store the repaired surface: %s", err);
         return;
     }
+    /* the tags the filling facets took, and the repaired file's own sidecar (same names, its count and hash) */
+    char tags_abs[NV_PATH_MAX + 16], tags_rel[300];
+    snprintf(tags_abs, sizeof tags_abs, "%s%s", stored_abs, STLTAGS_SUFFIX);
+    snprintf(tags_rel, sizeof tags_rel, "%s%s", stored_rel, STLTAGS_SUFFIX);
+    JsonValue *added_tags = NULL, *tags_before = b->tags.n ? body_tags_json(b) : NULL;
+    if (b->tags.n) {
+        added_tags = json_object();
+        for (uint32_t t = rr.triangles_out - rr.triangles_added; t < rr.triangles_out; t++) {
+            const char *nm = ftag[t] ? stltags_name(&b->tags, ftag[t]) : "untagged";
+            json_set_int(added_tags, nm ? nm : "?", json_get_int(added_tags, nm ? nm : "?", 0) + 1);
+        }
+        char sha[65], generator[160];
+        snprintf(generator, sizeof generator, "OpenPhysicsAI geometry_repair of body '%s'", bname);
+        if (!sha256_file(stored_abs, sha, NULL) || !stltags_write(tags_abs, &b->tags, fixed.tri_count, sha, generator, err, sizeof err)) {
+            mesh_free(&fixed);
+            free(ftag);
+            json_free(added_tags), json_free(tags_before);
+            op_fail(out, NV_ERR_IO, NULL, "cannot store the tags of the repaired surface: %s", err);
+            return;
+        }
+    } else if (path_is_file(tags_abs)) {
+        remove(tags_abs); /* left by an earlier repair of a tagged body of this name */
+    }
     mesh_free(&fixed);
+    free(ftag);
 
     char units[8];
     snprintf(units, sizeof units, "%s", b->units);
@@ -361,26 +472,32 @@ static void op_geometry_repair(Engine *e, JsonValue *p, OpResult *out) {
     char source_path[NV_PATH_MAX];
     snprintf(source_path, sizeof source_path, "%s", b->source_path);
     SurfaceRepairOptions sro = b->repair;
+    bool tagged = b->tags.n > 0;
 
-    Body *nb = body_load(stored_abs, bname, units, &sro, e->cfg.max_stl_bytes, e->cfg.max_triangles, err, sizeof err);
+    Body *nb = body_load_tagged(stored_abs, tagged ? tags_abs : NULL, bname, units, &sro, e->cfg.max_stl_bytes, e->cfg.max_triangles, NULL, err,
+                                sizeof err);
     if (!nb) {
+        json_free(added_tags), json_free(tags_before);
         op_fail(out, NV_ERR_GEOMETRY_INVALID, NULL, "the repaired surface of '%s' could not be read back: %s", bname, err);
         return;
     }
     snprintf(nb->source_path, sizeof nb->source_path, "%s", source_path);
     snprintf(nb->stored_file, sizeof nb->stored_file, "%s", stored_rel);
+    if (tagged) snprintf(nb->tags_file, sizeof nb->tags_file, "%s", tags_rel);
     nb->role = role;
     nb->place = place;
     nb->units_source = usrc;
     snprintf(nb->units_note, sizeof nb->units_note, "%s", note);
     if (!placement_apply(nb, err, sizeof err)) {
         body_free(nb);
+        json_free(added_tags), json_free(tags_before);
         op_fail(out, NV_ERR_INTERNAL, NULL, "%s", err);
         return;
     }
     project_remove_body(proj, bname);
     if (!project_add_body(proj, nb)) {
         body_free(nb);
+        json_free(added_tags), json_free(tags_before);
         op_fail(out, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory");
         return;
     }
@@ -423,6 +540,14 @@ static void op_geometry_repair(Engine *e, JsonValue *p, OpResult *out) {
     json_set_number(af, "area", rr.area_after);
     json_set_number(af, "volume", rr.volume_after);
     json_set_string(v, "stored_file", stored_rel);
+    if (tagged) { /* the tag areas before and after, and the tags the filling facets took from their holes' boundaries */
+        JsonValue *tg = json_set_object(v, "surface_tags");
+        json_set(tg, "before", tags_before);
+        json_set(tg, "after", body_tags_json(nb));
+        json_set(tg, "added_facets_by_tag", added_tags);
+        json_set_string(tg, "stored_file", tags_rel);
+        json_set_string(tg, "rule", "a kept facet keeps its tag; a facet that fills a hole takes the tag that owns most of the hole's boundary length");
+    }
     json_set(v, "body", body_json(nb, true));
     json_set(v, "diagnostics", body_diagnostics_json(nb));
     json_set_string(v, "scope",

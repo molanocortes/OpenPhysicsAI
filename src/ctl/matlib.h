@@ -38,6 +38,8 @@ typedef enum {
     MATP_E_ACROSS,    /* Pa */
     MATP_TS_ALONG,    /* Pa: tensile strength, the largest stress of the test */
     MATP_TS_ACROSS,   /* Pa */
+    MATP_YIELD_ALONG, /* Pa: yield strength of specimens loaded in the plane of the layers (an LPBF source's XY) */
+    MATP_YIELD_ACROSS,/* Pa: yield strength of specimens loaded along the build direction (Z); lpbf-build.md section 22 */
     MATP_COUNT
 } MatProperty;
 

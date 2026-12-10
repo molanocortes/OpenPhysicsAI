@@ -685,6 +685,18 @@ typedef struct FaceKey {
 
 static int cmp_int(const void *a, const void *b) { return (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b); }
 
+/* path order: earlier first, an element the path never reaches last, ties by index (deterministic) */
+typedef struct PathItem {
+    double t;
+    int e;
+} PathItem;
+static int cmp_path(const void *a, const void *b) {
+    const PathItem *x = a, *y = b;
+    double tx = x->t < 0 ? INFINITY : x->t, ty = y->t < 0 ? INFINITY : y->t;
+    if (tx != ty) return tx < ty ? -1 : 1;
+    return (x->e > y->e) - (x->e < y->e);
+}
+
 static uint64_t face_hash(const int *n) {
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < 4; i++) h = (h ^ (uint64_t)(uint32_t)n[i]) * 1099511628211ULL;
@@ -815,6 +827,14 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         snprintf(err, errlen, "the material needs density, specific heat and conductivity");
         return false;
     }
+    if (P->path_chunks > 1 && M->path_time && !isfinite(P->deposition_rate)) {
+        snprintf(err, errlen, "path-ordered deposition times each chunk by its volume and needs a finite deposition rate");
+        return false;
+    }
+    if (!(P->layer_dwell >= 0) || !isfinite(P->layer_dwell)) {
+        snprintf(err, errlen, "the layer dwell must be a finite time of at least 0 s");
+        return false;
+    }
     size_t nn = (size_t)M->nnodes, ne = (size_t)M->nelems;
     bool ok = false;
     double zmin = INFINITY, zmax = -INFINITY;
@@ -841,6 +861,9 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
     int *emat = NULL;
     ThermalSolver *solver = NULL;
     FffMech *mech = NULL;
+    PathItem *ord = NULL; /* path-ordered deposition (FffProcess.path_chunks) */
+    int *pend = NULL, *sel = NULL;
+    unsigned char *inpend = NULL, *reach = NULL;
     if (!bed || !active || !node_on || !fixed || !layer || !nb || !vol || !T || !T1 || !fixed_T || !vm || !faces || !birth_heat || !node_power) {
         snprintf(err, errlen, "out of memory for the print simulation (%zu elements)", ne);
         goto done;
@@ -856,13 +879,15 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         elem_X(M, (int)e, X);
         vol[e] = hex8_volume(X);
     }
-    mech = fff_mech_new(M, mat, bed, err, errlen);
-    if (!mech) goto done;
-    mech->solver = P->solver, mech->pcg_tol = P->pcg_tol;
-    if (P->bed_toughness > 0 && !fff_mech_set_bed_toughness(mech, P->bed_toughness, NULL, err, errlen)) goto done;
-    if (P->consistent_stress && !fff_mech_set_consistent(mech, true)) {
-        snprintf(err, errlen, "out of memory for the consistent stress update");
-        goto done;
+    if (!P->thermal_only) { /* the thermal history alone has no stress history (lpbf-build.md section 23) */
+        mech = fff_mech_new(M, mat, bed, err, errlen);
+        if (!mech) goto done;
+        mech->solver = P->solver, mech->pcg_tol = P->pcg_tol;
+        if (P->bed_toughness > 0 && !fff_mech_set_bed_toughness(mech, P->bed_toughness, NULL, err, errlen)) goto done;
+        if (P->consistent_stress && !fff_mech_set_consistent(mech, true)) {
+            snprintf(err, errlen, "out of memory for the consistent stress update");
+            goto done;
+        }
     }
     /* material 0 is the part; material 1 + b a support band: orthotropic conductivity (x, y, z) and a density scaled by
      * its capacity fraction, cp unchanged */
@@ -889,8 +914,8 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         tmp_[b + 1].k3 = (ThermalTable){mat->k.n, mat->k.t, kz};
         tmp_[b + 1].rho = (ThermalTable){mat->rho.n, mat->rho.t, rh};
     }
-    if (nb_) {
-        for (size_t e = 0; e < ne; e++) emat[e] = M->support_band[e] >= 0 ? 1 + M->support_band[e] : 0;
+    if (nb_) for (size_t e = 0; e < ne; e++) emat[e] = M->support_band[e] >= 0 ? 1 + M->support_band[e] : 0;
+    if (nb_ && mech) {
         double *sc = malloc(ne * sizeof(double));
         if (!sc) {
             snprintf(err, errlen, "out of memory for the support stiffness");
@@ -942,13 +967,15 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
 
 #define EMIT(stage_, layer_)                                                                                                               \
     do {                                                                                                                                   \
-        fff_mech_von_mises(mech, vm);                                                                                                      \
-        FffFrame fr = {frame_index++, layer_, nlayers, stage_, time, active, T, fff_mech_u(mech), vm, 0, 0, 0, worst};                   \
-        const double *uu = fff_mech_u(mech);                                                                                               \
+        if (mech) fff_mech_von_mises(mech, vm);                                                                                            \
+        FffFrame fr = {frame_index++, layer_, nlayers, stage_, time, active, T, mech ? fff_mech_u(mech) : NULL, vm, 0, 0, 0, worst};     \
+        fr.sum = sum;                                                                                                                      \
+        const double *uu = fr.u;                                                                                                           \
         for (size_t n = 0; n < nn; n++)                                                                                                    \
             if (node_on[n])                                                                                                                \
                 fr.T_max = fmax(fr.T_max, T[n]),                                                                                           \
-                fr.u_max = fmax(fr.u_max, sqrt(uu[3 * n] * uu[3 * n] + uu[3 * n + 1] * uu[3 * n + 1] + uu[3 * n + 2] * uu[3 * n + 2]));  \
+                fr.u_max = uu ? fmax(fr.u_max, sqrt(uu[3 * n] * uu[3 * n] + uu[3 * n + 1] * uu[3 * n + 1] + uu[3 * n + 2] * uu[3 * n + 2])) \
+                              : 0;                                                                                                         \
         for (size_t e = 0; e < ne; e++) fr.vm_max = fmax(fr.vm_max, vm[e]);                                                              \
         sum->worst_energy_balance = fmax(sum->worst_energy_balance, worst);                                                               \
         worst = 0;                                                                                                                         \
@@ -984,12 +1011,12 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
             double *sw = T;                                                                                                                \
             T = T1, T1 = sw;                                                                                                               \
             time += dt, sum->thermal_steps++;                                                                                              \
-            fff_mech_advance(mech, dt);                                                                                                    \
+            if (mech) fff_mech_advance(mech, dt);                                                                                          \
             if (step_fn) step_fn(time, T, active, ctx);                                                                                    \
             if ((i == 0 && (mech_first_)) || i == S - 1 || P->frame_every_substep) {                                                       \
                 t0 = now_s();                                                                                                              \
                 bool skipped_ = false;                                                                                                     \
-                if (!fff_mech_increment_opt(mech, T, P->skip_dt, &skipped_, err, errlen)) goto done;                                        \
+                if (mech && !fff_mech_increment_opt(mech, T, P->skip_dt, &skipped_, err, errlen)) goto done;                               \
                 sum->skipped_increments += skipped_;                                                                                       \
                 t_mech += now_s() - t0;                                                                                                    \
                 EMIT(i == 0 && (mech_first_) ? (stage_first_) : (i == S - 1 ? (stage_last_) : "cooling"), layer_);                       \
@@ -997,12 +1024,99 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         }                                                                                                                                  \
     } while (0)
 
+    const bool by_path = P->path_chunks > 1 && M->path_time;
+    if (by_path) {
+        ord = malloc(ne * sizeof *ord), pend = malloc(ne * sizeof(int)), sel = malloc(ne * sizeof(int));
+        inpend = calloc(ne, 1), reach = calloc(ne, 1);
+        if (!ord || !pend || !sel || !inpend || !reach) {
+            snprintf(err, errlen, "out of memory for the path order");
+            goto done;
+        }
+    }
     for (int k = 0; k < nlayers; k++) {
+        if (by_path) {
+            /* path-ordered deposition (G26 step 1): the layer's elements in the order the slicer's path reaches them, laid
+             * down in chunks of equal count, each heated in and cooled for its own volume over the deposition rate. A chunk
+             * lays what rests on the bed, on printed material or on what it lays itself; the rest waits for the next chunk,
+             * and the last takes all, as the layer at once does. */
+            int nk = 0;
+            for (size_t e = 0; e < ne; e++)
+                if (layer[e] == k) ord[nk].t = M->path_time[e], ord[nk].e = (int)e, nk++;
+            if (!nk) continue;
+            qsort(ord, (size_t)nk, sizeof *ord, cmp_path);
+            int C = P->path_chunks < nk ? P->path_chunks : nk, npend = 0;
+            double t_used = 0;
+            bool first_laid = true;
+            for (int g = 0; g < C; g++) {
+                int lo = (int)((long)g * nk / C), hi = (int)((long)(g + 1) * nk / C);
+                for (int i = lo; i < hi; i++) pend[npend++] = ord[i].e, inpend[ord[i].e] = 1;
+                int nsel = 0, qh = 0;
+                for (int i = 0; i < npend; i++) { /* seeds: on the bed or against printed material */
+                    int e = pend[i], nbed = 0;
+                    bool ok = g == C - 1;
+                    for (int a = 0; a < 8 && !ok; a++) nbed += bed[M->conn[8 * (size_t)e + (size_t)a]] != 0;
+                    ok |= nbed >= 4;
+                    for (int f = 0; f < 6 && !ok; f++) {
+                        int o = nb[6 * (size_t)e + (size_t)f];
+                        ok = o >= 0 && active[o];
+                    }
+                    if (ok) reach[e] = 1, sel[nsel++] = e;
+                }
+                while (qh < nsel) { /* and what rests on them within the chunk */
+                    int e = sel[qh++];
+                    for (int f = 0; f < 6; f++) {
+                        int o = nb[6 * (size_t)e + (size_t)f];
+                        if (o >= 0 && inpend[o] && !reach[o]) reach[o] = 1, sel[nsel++] = o;
+                    }
+                }
+                int keep = 0;
+                for (int i = 0; i < npend; i++) {
+                    int e = pend[i];
+                    if (reach[e]) inpend[e] = 0, reach[e] = 0;
+                    else pend[keep++] = e;
+                }
+                npend = keep;
+                if (!nsel) continue;
+                double Vg = 0;
+                for (int i = 0; i < nsel; i++) {
+                    size_t e = (size_t)sel[i];
+                    active[e] = 1, Vg += vol[e] * (M->support_band && M->support_band[e] >= 0 ? M->band_props[6 * (size_t)M->support_band[e] + 3] : 1.0);
+                    if (mech) fff_mech_activate(mech, (int)e, P->T_nozzle);
+                    for (int a = 0; a < 8; a++) {
+                        int n = M->conn[8 * e + (size_t)a];
+                        if (!node_on[n]) node_on[n] = 1, T[n] = bed[n] ? P->T_bed : P->T_nozzle;
+                    }
+                }
+                memset(birth_heat, 0, nn * sizeof(double));
+                double incoming = 0, initial = 0, correction = 0;
+                for (int i = 0; i < nsel; i++) {
+                    size_t e = (size_t)sel[i];
+                    double supplied = 0;
+                    initial += element_heat(M, (int)e, &tmats[emat ? emat[e] : 0], T, P->T_ambient, P->T_nozzle, birth_heat, &supplied);
+                    incoming += supplied;
+                }
+                for (size_t n = 0; n < nn; n++) correction += birth_heat[n];
+                sum->deposition_heat += incoming, sum->deposition_correction += correction;
+                double largest = fmax(fabs(incoming), fmax(fabs(initial), fabs(correction)));
+                sum->deposition_balance = fmax(sum->deposition_balance, largest > 0 ? fabs(incoming - initial - correction) / largest : 0);
+                birth_pending = true;
+                sum->printed_volume += Vg;
+                REBUILD_FACES();
+                if (!solver && !(solver = thermal_create(&tmod, &topt, err, errlen))) goto done;
+                double tg = Vg / P->deposition_rate;
+                t_used += tg;
+                bool last = g == C - 1, wait = last && t_used < P->min_layer_time;
+                THERMAL_PHASE(tg, true, first_laid ? "deposited" : "chunk deposited", last && !wait ? "layer cooled" : "chunk laid", k);
+                first_laid = false;
+                if (wait) THERMAL_PHASE(P->min_layer_time - t_used, false, "", "layer cooled", k);
+            }
+            continue;
+        }
         double Vk = 0;
         for (size_t e = 0; e < ne; e++) {
             if (layer[e] != k) continue;
             active[e] = 1, Vk += vol[e] * (M->support_band && M->support_band[e] >= 0 ? M->band_props[6 * (size_t)M->support_band[e] + 3] : 1.0);
-            fff_mech_activate(mech, (int)e, P->T_nozzle);
+            if (mech) fff_mech_activate(mech, (int)e, P->T_nozzle);
             for (int a = 0; a < 8; a++) {
                 int n = M->conn[8 * e + (size_t)a];
                 if (!node_on[n]) node_on[n] = 1, T[n] = bed[n] ? P->T_bed : P->T_nozzle;
@@ -1026,6 +1140,7 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         REBUILD_FACES();
         if (!solver && !(solver = thermal_create(&tmod, &topt, err, errlen))) goto done;
         double t_layer = fmax(P->min_layer_time, Vk / P->deposition_rate);
+        if (P->layer_dwell > 0) t_layer += P->layer_dwell; /* the LPBF recoat (section 23); FFF never sets it */
         THERMAL_PHASE(t_layer, true, "deposited", "layer cooled", k);
     }
     for (int i = 0; i < tmod.nfaces; i++) { /* the part's skin after the last layer, as the heat is exchanged over it */
@@ -1042,7 +1157,7 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
     if (P->cooldown_bed_on > 0) THERMAL_PHASE(P->cooldown_bed_on, false, "", "cool-down, bed on", nlayers - 1);
     for (size_t n = 0; n < nn; n++) fixed_T[n] = P->T_ambient;
     if (P->cooldown_bed_off > 0) THERMAL_PHASE(P->cooldown_bed_off, false, "", "cool-down, bed off", nlayers - 1);
-    {
+    if (mech) {
         double rr[3];
         sum->bed_reaction_total = fff_mech_bed_reaction(mech, rr);
         sum->bed_nodes = fff_mech_bed_nodes(mech), sum->bed_peeled = fff_mech_peeled(mech);
@@ -1053,7 +1168,7 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         sum->release_support_reaction = fff_mech_release_reaction(mech);
         EMIT("released", nlayers - 1);
     }
-    if (nb_) { /* the supports come off after the release */
+    if (nb_ && mech) { /* the supports come off after the release */
         int *rm = malloc(ne * sizeof(int)), nrm = 0;
         if (!rm) {
             snprintf(err, errlen, "out of memory removing the supports");
@@ -1078,16 +1193,16 @@ bool fff_simulate(const FffMesh *M, const FffMaterial *mat, const FffProcess *P,
         EMIT("supports removed", nlayers - 1);
     }
     /* off the bed: the free part cools on a surface at ambient (the bed's nodes stay at ambient, as with the bed off) */
-    if (P->cooldown_released > 0) THERMAL_PHASE(P->cooldown_released, false, "", "cool-down, off the bed", nlayers - 1);
-    {
+    if (P->cooldown_released > 0 && mech) THERMAL_PHASE(P->cooldown_released, false, "", "cool-down, off the bed", nlayers - 1);
+    if (mech) {
         const double *uu = fff_mech_u(mech);
         sum->warp_z_max = -INFINITY, sum->warp_z_min = INFINITY;
         for (size_t n = 0; n < nn; n++)
             if (node_on[n]) sum->warp_z_max = fmax(sum->warp_z_max, uu[3 * n + 2]), sum->warp_z_min = fmin(sum->warp_z_min, uu[3 * n + 2]);
     }
-    sum->nlayers = nlayers, sum->frames = frame_index, sum->mech_solves = fff_mech_solves(mech);
-    sum->equilibrium_error_last_solve = fff_mech_equilibrium_error(mech);
-    sum->equilibrium_error_at_release = fff_mech_release_equilibrium_error(mech);
+    sum->nlayers = nlayers, sum->frames = frame_index, sum->mech_solves = mech ? fff_mech_solves(mech) : 0;
+    sum->equilibrium_error_last_solve = mech ? fff_mech_equilibrium_error(mech) : 0;
+    sum->equilibrium_error_at_release = mech ? fff_mech_release_equilibrium_error(mech) : 0;
     sum->total_time = time, sum->seconds_thermal = t_therm, sum->seconds_mech = t_mech;
     sum->elements = M->nelems, sum->nodes = M->nnodes;
     for (size_t e = 0; e < ne; e++)
@@ -1108,5 +1223,6 @@ done:
     free(bed), free(active), free(node_on), free(fixed), free(layer), free(nb), free(vol);
     free(T), free(T1), free(fixed_T), free(vm), free(faces), free(tmats), free(tvals), free(emat);
     free(birth_heat), free(node_power);
+    free(ord), free(pend), free(sel), free(inpend), free(reach);
     return ok;
 }

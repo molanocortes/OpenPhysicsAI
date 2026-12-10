@@ -41,6 +41,38 @@ tests: [tools/gastest.c](../../tools/gastest.c)
 | G6 Mach 2, 20 degree cone | Taylor-Maccoll | 1 degree, 3 % | 0.01 degrees, -0.07 % |
 | G7 blast in a box with a body | exact | < 1e-10 | 1e-12 planar, 3e-14 axisymmetric |
 | G8 Mach 3 past a cylinder | normal-shock entropy, stagnation temperature | 5 %, 2 % at the wall to 90 degrees (amended, see the test) | 2.1 %, 0.07 % |
+| G14 flux through a plane below a height (`gastest g14`) | exact open areas of a pipe, an annulus and fully open rows | 1e-12; 1e-14 against the old formula on fully open rows | 4.4e-16 against the closed form, 2.2e-16 against the old formula (before the correction: FAIL, (a) -1.78 %, see below) |
+
+**G14, the plane flux below a height** (criteria written 2026-11-04 before the first run; the full wording is in
+[tools/gastest.c](../../tools/gastest.c)). `gas_plane_flux_below` measures the mass flow and the momentum flux through
+x = const up to a height y_max (the nozzle bridge's exit plane, [nozzle-flow.md](nozzle-flow.md)). The case builds a
+uniform Mach 2 stream (gas_create, no step, dx = 1/64 m) and measures it at two planes, against the exact open areas:
+(a) axisymmetric, a pipe with its wall at R = 10.3 dx, with y_max = R + 0.4 dx, 0, -1 m (rho u pi R^2) and R - 0.2 dx
+(rho u pi (R - 0.2 dx)^2); (b) the same pipe round a centre body of radius 4.6 dx, with y_max = 4.8 dx
+(rho u pi ((4.8 dx)^2 - (4.6 dx)^2)), 0, and 4.3 dx (zero); (c) the planar twins; all within 1e-12 relative, the
+momentum flux too. (d) A fully open row clipped at y_max gives the old formula's value within 1e-14, so records whose
+clipped row is fully open do not move. It is run once on the code before the correction, to record that (a) fails there.
+
+Run on the code before the correction (2026-11-04, this Mac, `gastest g14`, 36 measurements): **FAIL**, as expected. (a)
+the pipe with y_max = R + 0.4 dx gave 1.78 % too little (the wall's row, open from 10 to 10.3 dx, scaled by 0.69, the
+part of the whole row below y_max), with y_max = R - 0.2 dx 1.40 % too little; (b) the annulus with y_max = 4.8 dx gave
+59.8 % too much, and with y_max = 4.3 dx 1.00 % of the pipe's flow where none passes; (c) planar: 0.874 %, 0.693 %,
+60.0 % and 1.17 %; the whole-plane values (y_max 0 and -1 m) and (d) held, within 4.4e-16 of the closed form and 2.2e-16
+of the old formula. The momentum flux erred by the same fractions.
+
+After the correction (2026-11-04, this Mac, `gastest g14`): **pass**, all 36 measurements within 4.4e-16 of the closed
+form (the annulus clipped below its wall gives exactly zero), and the fully open rows of (d) within 2.2e-16 of the old
+formula. The correction and the records it touches: [nozzle-flow.md](nozzle-flow.md#the-plane-flux-clip-corrected-2026-11-04).
+
+The whole of `gastest` after the correction (2026-11-05, this Mac, detached at background priority on the efficiency
+cores while other sessions held the machine at a load of 8 to 11; 3465 s of wall time): **all passed**, G1 to G12 and
+G14. G1 to G12 never call `gas_plane_flux_below` (only G14 and the scenario measure of `gas_measure.c` do), so they
+cannot move; their printed lines agree: G1 to G8 equal the full run of 2026-10-03 kept in
+[validation/art-gallery/regression.log](../../validation/art-gallery/regression.log) to every printed digit (timings
+aside), for example G3 mass 6.316e-15 and energy 8.930e-14 (the 7e-15 and 2e-14 of the table above are an older run),
+G5 36.96 against 36.94 degrees and 250014 against 250019 Pa. G9 to G12 pass their criteria as written (G9 a stand-off
+of 0.4493 R against Billig's 0.4395 R, +2.24 %, odd-even indicator 9.26e-03; G10 2.2e-16; G11 worst 7.17e-07; G12 a
+spread of 0.000 cells); no earlier full log of G9 to G12 is kept in the repository to compare them with digit by digit.
 
 History worth keeping, because each step was a real defect found by looking at a result:
 
@@ -62,10 +94,14 @@ History worth keeping, because each step was a real defect found by looking at a
 
 `domain` = "gas", `title`, `geometry` (planar, axisymmetric), `gas_constant_j_kgk`, `grid` {`x0_m`, `y0_m`,
 `length_m`, `root_blocks` [nx, ny], `max_level`, `body_level`, `regrid_every`, `refine_above`, `coarsen_below`,
-`refine_jump`}, `boundaries` {`x_low`, `x_high`, `y_low`, `y_high`: inflow, outflow, wall, axis}, `freestream`
+`refine_jump`}, `boundaries` {`x_low`, `x_high`, `y_low`, `y_high`: inflow, outflow, wall, axis, reservoir, ambient},
+`reservoir` and `ambient` (the states a reservoir side and an ambient side take; see [src/lab/gas/README.md](../../src/lab/gas/README.md)),
+`ambient_ramp` (optional: the ambient side's room in time, {`time_s`, `pressure_pa`, `density_kg_m3`}, 2 to 16 knots,
+pressure and density log-linear between them, thrusts referred to the room of the moment; off without it; see the same README),
+`freestream`
 {`mach`, `pressure_pa`, `temperature_k`, `gamma`, `angle_deg`}, `initial` (a state), `regions` [{`box_m` or
 `circle_m`, `state`}], `bodies` [{`circle_m` [cx, cy, r]} or {`polygon_m` [[x, y], ...]}], `run` {`end_time_s`,
-`frames`, `fields`, `cfl`}. A state is a free stream or {`density_kg_m3`, `velocity_m_s` [u, v], `pressure_pa`,
+`frames`, `fields`, `cfl`, `hlle_switch`: jumps (the default) or compressions}. A state is a free stream or {`density_kg_m3`, `velocity_m_s` [u, v], `pressure_pa`,
 `gamma`}.
 
 ## Three-dimensional Euler volume foundation

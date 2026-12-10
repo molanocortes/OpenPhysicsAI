@@ -58,6 +58,25 @@ static JsonValue *patch_json(const Body *b, int pid, const PatchGeom *g) {
     if (bottom && b->bmin[2] <= 1e-9) json_push(tags, json_string("on_build_plate"));
     if (up && g->bmin[2] >= b->bmax[2] - tol) json_push(tags, json_string("top"));
     if (g->normal[2] < -0.707 && !bottom) json_push(tags, json_string("overhang_below_45deg"));
+    if (b->tags.n && b->tri_tag) { /* surface tags of the STL (not the geometric tags above): the area each covers here */
+        int n = b->tags.n;
+        double *area = calloc((size_t)n + 1, sizeof *area);
+        if (area) {
+            for (int k = b->patches.start[pid]; k < b->patches.start[pid + 1]; k++) {
+                int t = b->patches.order[k], slot = b->tri_tag[t] ? stltags_index(&b->tags, b->tri_tag[t]) : -1;
+                area[slot >= 0 ? slot : n] += b->build_area[t];
+            }
+            JsonValue *st = json_set_array(o, "surface_tags");
+            for (int i = 0; i <= n; i++) {
+                if (!(area[i] > 0)) continue;
+                JsonValue *to = json_object();
+                json_set_string(to, "name", i < n ? b->tags.tag[i].name : "(untagged)");
+                json_set_number(to, "area_mm2", 1e6 * area[i]);
+                json_push(st, to);
+            }
+            free(area);
+        }
+    }
     return o;
 }
 
@@ -110,9 +129,13 @@ static void op_surfaces_list(Engine *e, JsonValue *p, OpResult *out) {
     JsonValue *arr = json_set_array(v, "patches");
     for (int i = 0; i < m && i < limit; i++) json_push(arr, patch_json(b, rows[i].id, &geo[rows[i].id]));
     json_set_bool(v, "truncated", m > limit);
+    JsonValue *stags = body_tags_json(b);
+    if (stags) json_set(v, "surface_tags", stags);
     json_set_string(v, "hint",
-                    "Use patch ids, or geometric predicates (facing, plane, extreme, box, near, cylinder), in selection_create. view_render labels patch ids on "
-                    "an image so the user's words or an annotated view can be matched to faces.");
+                    b->tags.n ? "This body carries surface tags from its STL: select them with {\"tag\": NAME} or {\"tag_prefix\": PREFIX} in selection_create "
+                                "(mode triangle for exactly the tagged triangles), alone or with patch ids and geometric predicates."
+                              : "Use patch ids, or geometric predicates (facing, plane, extreme, box, near, cylinder), in selection_create. view_render labels patch "
+                                "ids on an image so the user's words or an annotated view can be matched to faces.");
     free(geo), free(rows);
     op_succeed(out, v);
 }

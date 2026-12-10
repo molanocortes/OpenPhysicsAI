@@ -45,8 +45,9 @@ void thermal_case_hashes(const ThermalCase *c, ThermalCaseHashes *hs) {
     /* mesh: coordinates, connectivity and the body of every element */
     sha256_init(&h);
     h_i(&h, c->nnodes), h_i(&h, c->nelems);
+    if (c->elem_type) h_i(&h, c->elem_type); /* a voxel mesh hashes as it always did */
     sha256_update(&h, c->xyz, 3 * nn * sizeof(double));
-    sha256_update(&h, c->conn, 8 * ne * sizeof(int));
+    sha256_update(&h, c->conn, (size_t)tc_npe(c) * ne * sizeof(int));
     sha256_update(&h, c->elem_body, ne);
     h_done(&h, hs->mesh);
     /* materials: the tables the solvers read, per slot, and which slot every element uses */
@@ -73,6 +74,7 @@ void thermal_case_hashes(const ThermalCase *c, ThermalCaseHashes *hs) {
         h_i(&h, f->elem), h_i(&h, f->face), h_i(&h, f->kind);
         h_d(&h, c->tface_base ? c->tface_base[i] : f->value), h_d(&h, f->ambient);
         h_i(&h, c->tface_bc ? c->tface_bc[i] : -1);
+        if (f->point) sha256_update(&h, f->point, 8 * sizeof(double)); /* values tabulated along the part, point by point */
     }
     h_i(&h, c->nsources);
     for (int k = 0; k < c->nsources; k++) h_i(&h, c->source_bc[k]), h_i(&h, c->source_body[k]), h_d(&h, c->source_magnitude[k]);
@@ -569,7 +571,12 @@ JsonValue *thermal_checkpoint_info_json(const ThermalCheckpoint *ck) {
 
 /* ---- stored frames ----------------------------------------------------------------------------------------------- */
 
-static size_t frame_record_bytes(const ThermalCase *c) { return 16 + (size_t)c->nnodes * 8 * (c->has_mech ? 5 : 1); }
+/* a frame: index, time, temperatures and, for a structural run, displacements, von Mises and (since 2026-10-08, flagged
+ * in header byte 25) the stress tensor */
+static bool frames_stress(const ThermalCase *c) { return c->has_mech && c->mech_stress; }
+static size_t frame_record_bytes(const ThermalCase *c) {
+    return 16 + (size_t)c->nnodes * 8 * (c->has_mech ? (frames_stress(c) ? 11 : 5) : 1);
+}
 
 bool thermal_frames_create(ThermalCase *c, char *err, size_t errlen) {
     if (!c->run_dir[0]) return true; /* runs without a directory (tests) keep frames in memory only */
@@ -586,6 +593,7 @@ bool thermal_frames_create(ThermalCase *c, char *err, size_t errlen) {
     memcpy(hdr + 8, &nn, 8);
     memcpy(hdr + 16, &rec, 8);
     hdr[24] = c->has_mech;
+    hdr[25] = frames_stress(c);
     if (!write_all(f, hdr, sizeof hdr)) {
         fclose(f);
         snprintf(err, errlen, "cannot write %s", path);
@@ -602,6 +610,7 @@ bool thermal_frames_append(ThermalCase *c, int index, char *err, size_t errlen) 
     size_t nn = (size_t)c->nnodes, i = (size_t)index;
     bool ok = write_all(f, &idx, 8) && write_all(f, &c->times[i], 8) && write_all(f, c->T + i * nn, nn * 8);
     if (ok && c->has_mech) ok = write_all(f, c->mech_u + i * 3 * nn, 3 * nn * 8) && write_all(f, c->mech_vm + i * nn, nn * 8);
+    if (ok && frames_stress(c)) ok = write_all(f, c->mech_stress + i * 6 * nn, 6 * nn * 8);
     if (!ok) snprintf(err, errlen, "writing stored frame %d failed (disk full?)", index);
     return ok;
 }
@@ -635,7 +644,12 @@ bool thermal_frames_restore(ThermalCase *c, const ThermalCheckpoint *ck, char *e
         return false;
     }
     memcpy(&nn, hdr + 8, 8), memcpy(&rec, hdr + 16, 8);
-    if (nn != (uint64_t)c->nnodes || rec != frame_record_bytes(c) || (hdr[24] != 0) != c->has_mech) {
+    if (c->mech_stress && !hdr[25]) {
+        /* frames written before stress tensors were stored: the resumed run continues without them, as it began */
+        free(c->mech_stress);
+        c->mech_stress = NULL;
+    }
+    if (nn != (uint64_t)c->nnodes || rec != frame_record_bytes(c) || (hdr[24] != 0) != c->has_mech || (hdr[25] != 0) != frames_stress(c)) {
         fclose(f);
         snprintf(err, errlen, "%s was written for a different mesh or analysis", path);
         return false;
@@ -652,6 +666,7 @@ bool thermal_frames_restore(ThermalCase *c, const ThermalCheckpoint *ck, char *e
         size_t k = (size_t)i;
         bool ok = fread(&idx, 8, 1, f) == 1 && fread(&t, 8, 1, f) == 1 && fread(c->T + k * n, 8, n, f) == n;
         if (ok && c->has_mech) ok = fread(c->mech_u + k * 3 * n, 8, 3 * n, f) == 3 * n && fread(c->mech_vm + k * n, 8, n, f) == n;
+        if (ok && frames_stress(c)) ok = fread(c->mech_stress + k * 6 * n, 8, 6 * n, f) == 6 * n;
         if (!ok || idx != (uint64_t)i || memcmp(&t, &ck->frame_times[i], 8) != 0) {
             fclose(f);
             snprintf(err, errlen, "stored frame %d in %s is missing or does not match the checkpoint (index %llu, time %.17g against %.17g)", i, path,

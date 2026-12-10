@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """cadagenttest.py - GOALS.md G23 step 4: printed-part geometry for agents, through openphysics-mcp as an AI client calls it.
 
-    python3 tools/cadagenttest.py                  A1 and A2: no model, nothing spent
+    python3 tools/cadagenttest.py                  A1, A2 and A4: no model, nothing spent
     python3 tools/cadagenttest.py --real-model     also A3: one turn of Claude Haiku 4.5 through Claude Code (a few cents)
 
 Criteria, written 2026-10-08 before the first run (GOALS.md G23 step 4), amended only openly below them:
@@ -15,6 +15,20 @@ A3 one run with a real model (Claude Haiku 4.5 through Claude Code with openphys
    rounded at 5 mm) with a 1 mm skin and a 30 per cent gyroid core: it makes both with the tools in one turn; the part's
    volume 18400 + 648 pi mm^3 within 1e-6 relative if it built that part; the core's fraction within 0.02 of 0.3; the
    time and the cost reported, the result said as it is
+
+A STEP file through the design chain, criterion written 2026-11-04 before the first run (docs/cad.md), scripted, no
+model:
+A4 through openphysics-mcp over stdio: cad_part with [step (A2's part.step), a cylinder of radius 3 mm through (10, 10),
+   cut, name_faces of the hole's wall "bolt_hole", of the plate's underside "base" and of the boss's top "boss_top"]
+   answers with the volume 19200 + 376 pi mm^3 within 1e-9 relative and its step record says the file's unit mm;
+   geometry_import of its part.stl with the unit the record gives (reader_unit, never typed by this test) makes a body
+   within 0.1 per cent of that volume, its tag table naming bolt_hole, base and boss_top; mesh_generate tet (order 2,
+   3 mm) succeeds; a verification material is assigned; base, selected by its tag, is held fixed and boss_top,
+   selected by its tag, carries a traction of 1 MPa along -z; analysis_run's job succeeds and results_query gives a
+   largest von Mises stress that is finite and above 0. Every call answers ok.
+First run of A4, 2026-11-04: cad_part passed (20381.23884 mm^3 against 20381.23884, the file's unit mm), then the test
+stopped in its own reading of geometry_import's answer (the body's surface_tags is a count; the table is under
+diagnostics); it now reads the table there, the criterion unchanged.
 """
 import json, math, os, pathlib, shutil, subprocess, sys, tempfile, time
 
@@ -153,6 +167,71 @@ def real_model(tmp):
     check(frac is not None and abs(frac - 0.3) <= 0.02, "A3 the core's fraction %s against 0.3" % frac)
 
 
+def a4(tmp, servers, step_path):
+    """A4: anyone's STEP part through the design chain, as an agent would drive it (scripted, no model)"""
+    print("A4 a STEP file through the design chain")
+    m = Mcp(tmp, False)
+    servers.append(m)
+    calls = []
+
+    def ok(name, args):
+        r = m.call(name, args)
+        calls.append((name, bool(r.get("ok"))))
+        if not r.get("ok"):
+            print("        %s: %s" % (name, json.dumps(r.get("error"))[:400]))
+        return r.get("value") or {}
+
+    model = {"features": [
+        {"id": "imp", "op": "step", "path": step_path},
+        {"id": "drill", "op": "cylinder", "radius_mm": 3, "height_mm": 10, "at_mm": [10, 10, -1]},
+        {"id": "holed", "op": "cut", "from": "imp", "remove": ["drill"]},
+        {"id": "n1", "op": "name_faces", "of": "holed", "faces": {"kind": "cylinder", "near_mm": [10, 10, 4]}, "name": "bolt_hole"},
+        {"id": "n2", "op": "name_faces", "of": "n1", "faces": {"extreme": "-z", "kind": "plane"}, "name": "base"},
+        {"id": "n3", "op": "name_faces", "of": "n2", "faces": {"extreme": "+z", "kind": "plane"}, "name": "boss_top"}]}
+    v = ok("cad_part", {"name": "imported", "model": model})
+    vol = (v.get("part") or {}).get("volume_mm3", float("nan"))
+    step = next((f.get("step") for f in v.get("features", []) if f.get("id") == "imp"), None) or {}
+    want = 19200 + 376 * PI
+    check(abs(vol - want) / want < 1e-9 and step.get("file_unit") == "mm",
+          "cad_part [step, cylinder, cut, name_faces x3]: %.10g mm^3 against %.10g; the file's unit %s, read in %s" % (
+              vol, want, step.get("file_unit"), step.get("reader_unit")))
+    unit = step.get("reader_unit")
+    ok("project_create", {"name": "cadstep", "directory": str(tmp / "project-step")})
+    gi = ok("geometry_import", {"path": (v.get("files") or {}).get("stl", ""), "units": unit, "units_source": "user", "name": "imported",
+                                "units_note": "the STEP file's own unit (%s), converted to mm by cad_part's step feature" % step.get("file_unit")})
+    bv = find(gi, "volume_mm3")
+    st = find(gi.get("diagnostics") or {}, "surface_tags")  # the body itself carries only the count of its tags
+    tags = {x.get("name") for x in (st.get("tags", []) if isinstance(st, dict) else [])}
+    check(bv is not None and abs(bv - vol) / vol < 1e-3 and {"bolt_hole", "base", "boss_top"} <= tags,
+          "geometry_import in %s: a body of %s mm^3, tags %s" % (unit, bv, sorted(t for t in tags if t and not t.startswith("F"))))
+    ok("material_define", {"material": {"id": "cadagent_iso", "name": "isotropic verification material", "family": "metal", "status": "user_supplied",
+                                        "provenance": "cadagenttest.py: verification values, not data for any material",
+                                        "youngs_modulus_pa": {"value": 70e9}, "poisson_ratio": {"value": 0.3}, "density_kg_m3": {"value": 2700}}})
+    ok("material_assign", {"body": "imported", "material": "cadagent_iso", "source": "user"})
+    mesh = ok("mesh_generate", {"method": "tet", "surface_size": "3 mm", "order": 2})
+    ok("selection_create", {"name": "base", "query": {"tag": "base"}, "mode": "triangle", "source": "user"})
+    ok("selection_create", {"name": "boss_top", "query": {"tag": "boss_top"}, "mode": "triangle", "source": "user"})
+    ok("boundary_apply", {"name": "held", "kind": "fixed", "selection": "base", "source": "user"})
+    ok("boundary_apply", {"name": "push", "kind": "traction", "selection": "boss_top", "traction": [0, 0, "-1 MPa"], "source": "user"})
+    job = ok("analysis_run", {"label": "an imported STEP part"}).get("job_id")
+    state, smax, unit_s = None, float("nan"), ""
+    for _ in range(120):
+        if not job:
+            break
+        st = ok("job_status", {"job_id": job, "wait_seconds": 10})
+        state = st.get("state")
+        if state not in ("queued", "running"):
+            break
+    if state == "succeeded":
+        q = ok("results_query", {"job_id": job, "quantity": "von_mises", "value_kind": "nodal_average", "top": 1})
+        top = q.get("largest") or []
+        smax, unit_s = (top[0].get("value", float("nan")) if top else float("nan")), q.get("unit", "")
+    bad = [n for n, g in calls if not g]
+    check(not bad and state == "succeeded" and math.isfinite(smax) and smax > 0,
+          "tet mesh (%s elements), held on base, 1 MPa on boss_top: job %s, largest von Mises %s %s; calls not ok: %s" % (
+              ((mesh.get("mesh") or {}).get("elements")), state, smax, unit_s, bad))
+
+
 def main():
     if not MCP.exists() or not (ROOT / "build" / "openphysics-cad").exists():
         print("cadagenttest: openphysics-mcp and build/openphysics-cad must be built (make openphysics-mcp build/openphysics-cad)")
@@ -188,6 +267,7 @@ def main():
         bv = find(gi, "volume_mm3")
         check(pr.get("ok") and gi.get("ok") and bv is not None and abs(bv - vol) / vol < 1e-3,
               "geometry_import: a body of %s mm^3 against the part's %.6g (%s)" % (bv, vol, (gi.get("error") or pr.get("error") or {}).get("message", "")))
+        a4(tmp, servers, files.get("step", ""))
         for s in servers:
             s.stop()
         servers.clear()

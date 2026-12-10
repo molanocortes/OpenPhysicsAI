@@ -37,7 +37,9 @@
  *
  * Creep below the relaxation temperature is optional (FffMaterial.tau_g): each element's accumulated stress then
  * relaxes between increments by exp(-dt / tau(T)), and the released part is redistributed like the reset's.
- * Not modelled: the toolpath inside a simulation layer, creep below the relaxation temperature unless tau_g is given, plasticity, interlayer
+ * The toolpath inside a simulation layer is followed when the slicer's path times are given (FffMesh.path_time,
+ * FffProcess.path_chunks): the layer is laid down in chunks in the path's order, otherwise all at once.
+ * Not modelled: creep below the relaxation temperature unless tau_g is given, plasticity, interlayer
  * bond strength and anisotropy, crystallisation shrinkage, adhesion failure during the print unless the bed is given a
  * toughness (fff_mech_set_bed_toughness), gravity. Supports can be
  * supplied as homogenised bands, with conductivity, density, stiffness and exposed pattern area stated by the caller. */
@@ -86,6 +88,19 @@ typedef struct FffProcess {
     double cooldown_released;
     /* the consistent stress update (fff_mech_set_consistent); false: the incremental (hypoelastic) one */
     bool consistent_stress;
+    /* path-ordered deposition (GOALS.md G26 step 1): with FffMesh.path_time, each simulation layer is laid down in this
+     * many chunks of equal element count, in the order the slicer's path reaches them, each chunk heated in and cooled
+     * for its own volume over the deposition rate; the layer still waits min_layer_time in all. <= 1: the layer at once */
+    int path_chunks;
+    /* the thermal history alone (docs/contracts/lpbf-build.md section 23, the LPBF build's layer-lumped thermal history):
+     * no stress history (no FffMech, so no modulus or expansion table is needed), no bed release and no support removal;
+     * frames carry no displacement (u NULL) and no stress (vm zero), and the run ends after the cool-downs. false: the
+     * print, exactly as always */
+    bool thermal_only;
+    /* s added to the time of every simulation layer laid at once, after max(min_layer_time, volume / deposition_rate):
+     * the LPBF recoat. 0 keeps the FFF timing exactly. deposition_rate may be INFINITY (a layer takes no time for its
+     * volume) except with path-ordered deposition */
+    double layer_dwell;
 } FffProcess;
 
 typedef struct FffMesh {
@@ -107,8 +122,13 @@ typedef struct FffMesh {
      * exactly 1 for a face normal to a grid axis and for one with no triangle (the top of the layer being printed).
      * NULL: every weight 1. Support elements ignore it (their faces carry their pattern's own surface). */
     const double *face_weight;
+    /* optional (GOALS.md G26 step 1): per element, the time (s, any origin) at which the slicer's path lays it down, read
+     * from its G-code; negative: not reached by the path (laid with the layer's last chunk). Used with
+     * FffProcess.path_chunks > 1; NULL or path_chunks <= 1: each layer at once, as always */
+    const double *path_time;
 } FffMesh;
 
+struct FffSummary;
 typedef struct FffFrame {
     int index, layer, nlayers;
     const char *stage;            /* "deposited", "layer cooled", "cool-down, bed on", "cool-down, bed off", "released" */
@@ -119,6 +139,9 @@ typedef struct FffFrame {
     const double *vm;             /* nelems, Pa: mean of the eight Gauss-point von Mises values */
     double T_max, vm_max, u_max;
     double energy_balance;        /* worst relative thermal energy balance since the previous frame */
+    /* the running ledger (lpbf-build.md section 23): deposition_heat, bed_heat and air_heat so far, J relative to the
+     * ambient temperature; the other fields of the summary are filled at the end */
+    const struct FffSummary *sum;
 } FffFrame;
 
 /* return false to stop the simulation */

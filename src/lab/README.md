@@ -15,7 +15,7 @@ Read first:
 |---|---|---|---|
 | `labio.[ch]` | result format | `tools/labtest.c` (L1 to L3) | verified |
 | `gas/gas3d.[ch]`, `gas3d_scenario.c` | double-precision 3D Euler, MC/MUSCL, HLLC, SSP-RK2, periodic volume | `tools/gas3dtest.c` | analytic diagonal sound wave and exact Sod refinement; no bodies/AMR yet |
-| `gas/` | 2D planar and axisymmetric Euler, HLLC, block AMR, cut-cell bodies | `tools/gastest.c` (G1 to G8) | verified against closed forms; one flag entered |
+| [`gas/`](gas/README.md) | 2D planar and axisymmetric Euler, HLLC, block AMR, cut-cell bodies, reservoir and ambient sides | `tools/gastest.c` (G1 to G12) | verified against closed forms; one flag entered |
 | `acoustic/` | 3D FDTD acoustics, impedance walls, sources, receivers | `tools/actest.c` (A1 to A4) | verified against closed forms |
 | `orbit/` | N-body, Gauss-Legendre order 12, 1PN, close-approach tracking | `tools/orbtest.c` (O1 to O4) | verified; against JPL on Apophis |
 | `em/` | 3D Yee FDTD, CPML, TF/SF plane waves, scattering cross-sections | `tools/emtest.c` (E1 to E3) | verified against a cavity and Mie |

@@ -17,6 +17,7 @@
 
 #include "../core/json.h"
 #include "jobs.h"
+#include "../mech/gcodepath.h"
 #include "lpbf_build.h"
 #include "project.h"
 #include "transient_analysis.h"
@@ -53,6 +54,10 @@ typedef struct PrintSettings {
      * of sup; the part may then stand above the plate */
     bool supports;
     LpbfSettings sup;
+    /* path-ordered deposition (GOALS.md G26 step 1): the slicer's G-code, whose path lays each simulation layer down in
+     * path_chunks chunks in its order (src/mech/gcodepath.h); "" or path_chunks <= 1: each layer at once */
+    char toolpath_gcode[1024];
+    int path_chunks;
 } PrintSettings;
 
 /* The job data. ThermalCase is the first member, so a PrintCase * is a ThermalCase *: the result operations get the
@@ -86,6 +91,8 @@ typedef struct PrintCase {
     int bed_nodes, bed_peeled;                      /* the bed that lets go: bonded at the start, peeled by the release */
     bool popped_off;                                /* the peel took the whole bond during the print */
     double peel_penetration;                        /* m below the bed a peeled node went */
+    bool toolpath_used;                             /* the run followed the slicer's path (s.toolpath_gcode) */
+    GcodePathStats toolpath;                        /* what the G-code gave: times, placement, elements reached */
 } PrintCase;
 
 /* errors and warnings receive {code, message, hint?} objects; true when the case can be printed */

@@ -1,0 +1,85 @@
+{
+  "format": "openphysicsai-lpbf-inherent-strains",
+  "version": 1,
+  "about": "Inherent strains for lpbf_build_run, taken with inherent_strain {\"library\": \"<id>\"}. An inherent strain is a calibration of one alloy on one machine with one process and one model setting, not a material property (docs/contracts/lpbf-build.md sections 8 and 15). Only values with a source are here: the repository's own fits against public measurements, each with its dataset, the quantity fitted, the model settings and its record, and published values with a full citation. Nothing fitted on private data is in this file. Strains are in the machine frame (x along the recoater's travel as the part was laid, z the build direction) and dimensionless; a negative value is a contraction.",
+  "not_included": [
+    "Setien, Chiumenti, van der Veen, San Sebastian (2019), Empirical methodology to determine inherent strains in additive manufacturing, Computers and Mathematics with Applications 78(7) 2282-2295, doi:10.1016/j.camwa.2018.05.015, publishes for Ti-6Al-4V twin cantilevers (50 um layers, 200 C preheat) only the normalised tensor (longitudinal -1, transversal -0.33, vertical 0, Eq. 11), not its magnitude, so it gives no value to build with. Read 2026-10-29."
+  ],
+  "strains": [
+    {
+      "id": "in625_eos_m270_amb2018_bridge",
+      "title": "IN625, EOS M270, 20 um layers: isotropic, fitted on NIST AM-Bench 2018 bridge's free-end ridge",
+      "alloy": "IN625",
+      "material_ids": ["in625_lpbf"],
+      "machine": "EOS M270 (NIST AM-Bench 2018 build)",
+      "printed_layer_um": 20,
+      "exx": -3.790e-3,
+      "eyy": -3.790e-3,
+      "ezz": -3.790e-3,
+      "isotropic": true,
+      "provenance": "calibrated",
+      "fitted_with": {
+        "operation": "lpbf_build_run",
+        "mode": "layer_by_layer",
+        "simulation_layer_mm": 0.5,
+        "element_size_mm": 0.5,
+        "mechanics": "elastic (no plasticity)",
+        "plate": "rigid, every node of the plate plane held",
+        "supports": "none",
+        "cut": "the bottom element row of the legs removed from 20 mm from the pointed end on, kerf 0.3 mm assumed"
+      },
+      "calibration": {
+        "dataset": "NIST AM-Bench AMB2018-01, part AMB2018-01-IN625-CBM-B1-P3 (public measurement)",
+        "quantity": "the free-end (square-end) ridge's vertical deflection after the cut minus before, mean of three CMM points across its top (y 1.2, 2.5 and 3.8 mm)",
+        "measured_mm": 1.276,
+        "method": "the elastic build is linear in the strain: one build at -1e-3 moved the ridge 0.3367 mm, so 1.276 mm fixes -3.790e-3; the build at that strain gave 1.276000 mm (1.1e-12 from the measurement)",
+        "date": "2026-10-08"
+      },
+      "tested_blind": {
+        "dataset": "NIST AM-Bench AMB2022-01, part AMB2022-01-IN718-AMMT-B7-P2: IN718 on NIST's AMMT at 40 um layers",
+        "result": "the six ridges' deflection after the cut predicted -0.006, 0.023, 0.152, 0.385, 0.742 and 1.287 mm against measured -0.0025, 0.0154, 0.1826, 0.5232, 1.0583 and 1.8088 mm: the shape along the part right, the scale about 29 % low (median absolute error 29.4 %, criterion 15 %, not met)",
+        "criteria_met": false
+      },
+      "record": "GOALS.md G20 step 3 (calibrated and scored 2026-10-08); tools/g20_bridge.py",
+      "applies_to": "IN625 on an EOS M270 at 20 um layers, with a 0.5 mm simulation layer and 0.5 mm elements, elastic. Another alloy, machine or layer thickness changes it: on IN718, AMMT, 40 um it came out about 29 % low."
+    },
+    {
+      "id": "in718_ammt_amb2022_bridge",
+      "title": "IN718, NIST AMMT, 40 um layers: isotropic, fitted on NIST AM-Bench 2022 bridge's free-end ridge (after its blind test)",
+      "alloy": "IN718",
+      "material_ids": ["in718_lpbf"],
+      "machine": "NIST Additive Manufacturing Metrology Testbed (AMMT), AM-Bench 2022 build",
+      "printed_layer_um": 40,
+      "exx": -5.327e-3,
+      "eyy": -5.327e-3,
+      "ezz": -5.327e-3,
+      "isotropic": true,
+      "provenance": "calibrated",
+      "fitted_with": {
+        "operation": "lpbf_build_run",
+        "mode": "layer_by_layer",
+        "simulation_layer_mm": 0.5,
+        "element_size_mm": 0.5,
+        "mechanics": "elastic (no plasticity)",
+        "plate": "rigid, every node of the plate plane held",
+        "supports": "none",
+        "cut": "the bottom element row of the legs removed from 20 mm from the pointed end on, kerf 0.3 mm assumed"
+      },
+      "calibration": {
+        "dataset": "NIST AM-Bench AMB2022-01, part AMB2022-01-IN718-AMMT-B7-P2 (public measurement)",
+        "quantity": "ridge 6, the free-end ridge (centre at X_sq 0.5 mm), vertical deflection after the cut minus before, at the centre of its top",
+        "measured_mm": 1.8088,
+        "method": "rescaled, not run at this value: the elastic build is linear in the strain (checked to 1.1e-12 on the 2018 bridge), and the blind prediction at -3.790e-3 gave 1.287 mm for this ridge, so -3.790e-3 x 1.8088 / 1.287 = -5.327e-3. The prediction was recorded to 1 um, which leaves 0.04 % in the value",
+        "date": "2026-10-29, from the numbers recorded on 2026-10-08"
+      },
+      "in_sample_check": "at this scale ridges 3, 4 and 5 of the same part read +17, +3 and -1.5 % (GOALS.md G20 step 3): the shape along the part, on the data it was fitted to, not a prediction",
+      "tested_blind": {
+        "dataset": "none: no other public IN718 build of this kind was available",
+        "result": "never tested on a build it was not fitted to",
+        "criteria_met": null
+      },
+      "record": "GOALS.md G20 step 3 (the scored prediction and the measurements, 2026-10-08); this entry, 2026-10-29",
+      "applies_to": "IN718 on NIST's AMMT at 40 um layers, with a 0.5 mm simulation layer and 0.5 mm elements, elastic. For IN718 on another machine it is the closest sourced value here and still an assumption: state it as such."
+    }
+  ]
+}

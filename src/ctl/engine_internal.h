@@ -8,6 +8,7 @@
 #include "jobs.h"
 #include "ops.h"
 #include "project.h"
+#include "runindex.h"
 
 enum { IDEM_SLOTS = 256, JOURNAL_SLOTS = 256, VIEW_SLOTS = 32 };
 
@@ -56,6 +57,7 @@ struct Engine {
     unsigned view_counter;
     const OpCaller *caller;
     JobManager *jobs; /* own locking; never touched by the worker through the engine */
+    RunIndex *runs;   /* run directories on disk (earlier sessions, other processes); own locking */
 };
 
 /* all of these expect the engine lock to be held */

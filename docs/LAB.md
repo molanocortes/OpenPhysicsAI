@@ -11,8 +11,11 @@ app). The lab computes in three dimensions first; the older two-dimensional resu
 and references.
 
 Most of it runs on macOS and Linux alike. Some of it needs macOS for now: the app; the flag and the heart valve, whose sheets
-live in the Metal GPU flow engine; and the physics kernel and 3D magnetics (the 3D motors and the induction heating),
-which solve with Apple's Accelerate. [What works where](release/INSTALL.md#what-works-where)
+live in the Metal GPU flow engine; and 3D magnetics (the 3D motors and the induction heating) and the physics kernel's
+convecting fields, which solve with Apple's Accelerate. The rest of the kernel is set up to build on Linux since
+2026-11-07, on the engine's own sparse Cholesky, verified on macOS through it and not yet built or run on Linux, where
+it links only with `make PHYSICS_KERNEL=1` after `make mfem` until then.
+[What works where](release/INSTALL.md#what-works-where)
 
 ## In three dimensions
 

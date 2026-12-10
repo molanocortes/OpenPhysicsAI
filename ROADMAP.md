@@ -11,6 +11,34 @@ log and is kept with its private records; this page gives each goal's aim and st
 
 States: **done**, **in progress**, **open**.
 
+## Where the work stands (2026-12-10)
+
+For anyone who picks the project up from here, person or agent. The last work was three rounds of improvements made on
+2026-11-04 to 2026-11-08, each package with its criteria written first, reviewed twice and merged after `make
+test-quick` passed; their records are in [docs/release/GATES.md](docs/release/GATES.md) and the documents each names.
+
+- Metal printing (LPBF): the service stage, scan-strategy inherent strain, best-fit deviation, directional yield, a
+  support failure index and a lumped thermal history per layer ([docs/contracts/lpbf-build.md](docs/contracts/lpbf-build.md)
+  sections 19 to 23). All verified against closed forms; none of the new stages is validated by measurement yet.
+- The engine: a supernodal sparse Cholesky, STEP import, order-of-accuracy and CalculiX cross-checks, and the shape
+  sensitivity of compliance by the discrete adjoint ([docs/analysis.md](docs/analysis.md)).
+- The physics kernel has a built-in sparse solver besides Apple's Accelerate ([docs/lab/kernel.md](docs/lab/kernel.md));
+  its Linux run (S7) has not been made, so on Linux it links only with `PHYSICS_KERNEL=1`.
+- For agents: background runs with `run_status`, compact served schemas, `campaign_report`, pictures by path, every MCP
+  tool exercised by a test ([docs/mcp-clients.md](docs/mcp-clients.md)), and a Python client in `python/`.
+- Test gates: every tracked scenario is started and its frames checked finite (`make test-scenarios`); `make
+  test-quick` runs 37 steps in about 270 s on the development laptop, short of its 150 s aim.
+
+Next, in the order that matters most:
+
+1. The real-agent trial: a fresh model given only the MCP server and one brief, its success counted without help
+   ([challenges/agents/README.md](challenges/agents/README.md)). It is the project's main claim and is not yet measured.
+2. Validation by measurement of one complete path, an agent designing a metal-printed part and checking it, rather
+   than more physics.
+3. The checks that need a Linux machine: the kernel's S7, the finest meshes of the order-of-accuracy study and the
+   OpenFOAM comparisons ([docs/compute-nodes.md](docs/compute-nodes.md)).
+4. The open tasks of [TASKS.md](TASKS.md), each written as a prompt with its acceptance test.
+
 ## The physics lab (from 2026-09-25)
 
 **G0. Baseline** (done). The build and the session test tier green before any lab work.

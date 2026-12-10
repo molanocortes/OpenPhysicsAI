@@ -32,6 +32,24 @@ static bool on_progress(void *ctx, int it, double value) {
     return true;
 }
 
+/* the shape sensitivity's adjoint solve (the displacement objective, a second complete solve): its progress within 0.90 to
+ * 0.92 (where the stress recovery follows) under its own stage, so the job never goes back, and the same cancel check */
+static bool on_progress_adjoint(void *ctx, int it, double value) {
+    Progress *pr = ctx;
+    if (job_cancel_requested(pr->job)) return false;
+    char stage[160];
+    if (it % 10 == 0) {
+        double f = value > 0 && value < 1 ? log(value) / log(pr->tol) : 0;
+        f = f < 0 ? 0 : (f > 1 ? 1 : f);
+        snprintf(stage, sizeof stage, "shape sensitivity: adjoint iterative solve, iteration %d, relative residual %.2e", it, value);
+        job_progress(pr->job, 0.90 + 0.02 * f, stage);
+    } else {
+        snprintf(stage, sizeof stage, "shape sensitivity: adjoint direct solve, factorisation %.0f%%", 100 * value);
+        job_progress(pr->job, 0.90 + 0.02 * value, stage);
+    }
+    return true;
+}
+
 void static_results_derive(StaticResults *r) {
     const StaticModel *m = &r->model;
     free(r->node_vm), free(r->elem_vm);
@@ -58,6 +76,7 @@ void static_results_free(void *data) {
     if (r->printed && r->printed_free) r->printed_free(r->printed);
     json_free(r->build_warnings);
     json_free(r->summary);
+    static_shape_free(r->shape);
     free(r);
 }
 
@@ -103,6 +122,7 @@ JsonValue *static_summary_json(const StaticResults *r) {
     json_set_string(o, "analysis", "static_structural");
     json_set(o, "model", static_model_summary_json(m));
     if (r->strength) json_set(o, "strength", json_clone(r->strength)); /* a printed part's strength criterion (G17) */
+    if (r->shape && r->shape->json) json_set(o, "shape_sensitivity", json_clone(r->shape->json)); /* analysis_run sensitivity */
 
     JsonValue *sv = json_set_object(o, "solver");
     json_set_string(sv, "method", s->stats.method);
@@ -115,6 +135,14 @@ JsonValue *static_summary_json(const StaticResults *r) {
         json_set_int(sv, "factor_nonzeros", s->stats.factor_nnz);
         json_set_number(sv, "factor_mb", s->stats.factor_mb);
         json_set_number(sv, "pivot_ratio", s->stats.max_pivot > 0 ? s->stats.min_pivot / s->stats.max_pivot : 0);
+    }
+    if (s->stats.amg_levels > 0) { /* smoothed-aggregation multigrid (src/fem/amg.h); its setup is part of seconds */
+        JsonValue *mg = json_set_object(sv, "multigrid");
+        json_set_int(mg, "levels", s->stats.amg_levels);
+        json_set_number(mg, "operator_complexity", s->stats.amg_operator_complexity);
+        json_set_number(mg, "grid_complexity", s->stats.amg_grid_complexity);
+        json_set_number(mg, "setup_seconds", s->stats.amg_setup_seconds);
+        json_set_number(mg, "memory_mb", s->stats.amg_mb);
     }
 
     double umax = -1, amax[3] = {0, 0, 0};
@@ -245,6 +273,36 @@ JsonValue *static_summary_json(const StaticResults *r) {
         json_set_string(ro, "condition", m->bc[i].name);
         json_set(ro, "force_n", json_vec3(f[0], f[1], f[2]));
         json_set_int(ro, "nodes", nodes);
+        const SaBcInfo *b = &m->bc[i];
+        if (b->kind == BC_COUPLED && b->couple >= 0 && b->couple < s->ncouple) {
+            /* the shared displacement, and the resultant along d the coupled nodes carry (the applied force) */
+            double fd = 0;
+            for (int a = 0; a < b->nnode_list; a++)
+                for (int k = 0; k < 3; k++) fd += b->direction[k] * s->reaction[3 * (size_t)b->node_list[a] + k];
+            json_set_number(ro, "shared_displacement_mm", 1e3 * s->couple_w[b->couple]);
+            json_set_number(ro, "resultant_along_direction_n", fd);
+        }
+        if (b->kind == BC_CYCLIC) { /* what the neighbouring sectors exert through each cut */
+            double fa[3] = {0, 0, 0}, fb[3] = {0, 0, 0};
+            for (int a = 0; a < b->nnode_list; a++)
+                for (int k = 0; k < 3; k++) fa[k] += s->reaction[3 * (size_t)b->node_list[a] + k];
+            for (int a = 0; a < b->nnode_list_b; a++)
+                for (int k = 0; k < 3; k++) fb[k] += s->reaction[3 * (size_t)b->node_list_b[a] + k];
+            json_set(ro, "side_a_force_n", json_vec3(fa[0], fa[1], fa[2]));
+            json_set(ro, "side_b_force_n", json_vec3(fb[0], fb[1], fb[2]));
+            json_set_number(ro, "tie_gap_max_mm", 1e3 * b->gap_max);
+        }
+        if (b->kind == BC_FRICTIONLESS && b->sliding) {
+            /* the force the support carries along its normals, over all its nodes (a node it shares with an earlier support
+             * is counted there in force_n, but its normal share belongs here) */
+            double fn = 0;
+            for (int q = b->slide0; q < b->slide0 + b->nslide && q < m->cset.nslide; q++) {
+                const CmapSlide *sl = &m->cset.slide[q];
+                for (int k = 0; k < 3; k++) fn += sl->n[k] * s->reaction[3 * (size_t)sl->node + k];
+            }
+            json_set_string(ro, "held", "normal of each node (rotated frames)");
+            json_set_number(ro, "normal_force_n", fn);
+        }
         json_push(rx, ro);
     }
     JsonValue *ld = json_set_array(o, "loads");
@@ -309,7 +367,7 @@ bool static_job_run(Job *job, void *data, char *code, size_t codelen, char *err,
     ThreadPool *pool = pool_create(threads > 0 ? threads : 1);
     Progress pr = {job, m->settings.pcg_tol > 0 ? m->settings.pcg_tol : 1e-10};
     HexModel hmod = {m->nnodes, m->nelems, m->xyz, m->conn, m->elem_mat, m->nmat, m->mat, m->settings.formulation, NULL, .elem_type = m->elem_type};
-    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}};
+    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}, &m->cset};
     SolidOptions opt = {m->settings.solver, pr.tol, 0, 0, pool, on_progress, &pr};
     bool ok;
     if (r->printed && r->printed_solve) { /* a printed part: the orthotropic solver and its strength criterion */
@@ -318,8 +376,19 @@ bool static_job_run(Job *job, void *data, char *code, size_t codelen, char *err,
         ok = r->printed_solve(r, code, codelen, err, errlen);
         if (!ok && !code[0]) snprintf(code, codelen, "SOLVER_FAILED");
         if (!ok) return false;
-    } else
+    } else {
         ok = solid_solve(&hmod, &L, &opt, &r->sol, err, errlen);
+        if (ok && r->sol.stats.converged && r->shape) { /* analysis_run sensitivity: never fails the run (static_shape.c) */
+            job_progress(job, 0.90, r->shape->objective ? "shape sensitivity: the adjoint solve and the gradient" : "shape sensitivity: the gradient");
+            SolidOptions aopt = opt;
+            aopt.progress = on_progress_adjoint;
+            static_shape_compute(r, &hmod, &L, &aopt);
+            if (job_cancel_requested(job)) { /* cancelled during the adjoint: the job ends cancelled, not with a silent block */
+                ok = false;
+                snprintf(err, errlen, "cancelled during the shape sensitivity");
+            }
+        }
+    }
     if (pool) pool_destroy(pool);
     if (!ok) {
         const char *c = "SOLVER_FAILED";

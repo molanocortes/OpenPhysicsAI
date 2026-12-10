@@ -98,3 +98,17 @@ state on the plate is unaffected.
 **Amendment, 2026-09-27: the cylinder head removed.** The part and its runs were removed from the repository for
 copyright, by the owner's decision. M6 and the numbers on the head above stay as the record of what was measured on
 2026-09-19; they can no longer be rerun from this repository.
+
+**Amendment, 2026-10-09: the constraints of removed coarse elements.** The release of 2026-09-19 covered a hanging node
+that only removed elements used. It did not cover the other side of the same interface: a constraint owned by a coarse
+**support** element whose node the part keeps using (fine part elements standing on a coarse support, which the mesh
+makes wherever the part is thin above wide supports). Such a constraint carried the part's force at its node to the
+support's corners; when the support was removed the constraint went with it and that force was never released, and
+where a master was used by supports only the lost force did not even balance. A private design study's nozzle spike found it (GOALS.md
+G19 step 9): 5 281 N at the 3-2-1 holds of a freed part that should carry none. The rule now: **a constraint belongs to
+its coarse owner and leaves with it**, releasing the force it carried in the last equilibrium (-T on its node, +w T on
+each master) unless a remaining owner ties the node to the same masters; a constraint whose owner stays keeps carrying
+what the removed elements leave on its node, as on 2026-09-19. The interface tear-off counts these forces too, and its
+part's nodes include the hanging nodes on the part's coarse faces. Verified by V12 in
+[lpbf-build.md section 14](lpbf-build.md#14-the-release-on-an-adaptive-mesh-2026-10-09); M1 to M5 unchanged. Adaptive
+builds with supports removed made before this change carry the fault in their separated state and in their tear-off.

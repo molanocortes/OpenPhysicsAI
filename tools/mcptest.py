@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """mcptest.py - protocol-level tests of openphysics-mcp over stdio.
 
-The client below is written independently with the Python standard library (it does not reuse the C JSON code),
-so it checks the server against the MCP 2025-11-25 specification from the outside. It is a protocol test, NOT a
+The client is written independently with the Python standard library (it does not reuse the C JSON code), so it
+checks the server against the MCP 2025-11-25 specification from the outside. Since 2026-11-07 it lives in the Python
+package python/openphysicsai (session.py, docs/python.md), unchanged, and Client below is its name here. It is a protocol test, NOT a
 test with a real AI client; see docs/mcp-clients.md for the real-client integration check.
 
 Run from the repository root after `make am`:
@@ -10,7 +11,6 @@ Run from the repository root after `make am`:
 """
 import json
 import os
-import select
 import shutil
 import signal
 import struct
@@ -60,109 +60,65 @@ def box_stl(path, sx, sy, sz):
             f.write(b"\0\0")
 
 
-# The limit on each response (changed 2026-10-08 with the owner's leave, GOALS.md G16): `timeout` seconds while the
-# machine has a core to spare. When it is oversubscribed, its 1-minute load average above its core count, the same work
-# takes that much longer, so the limit stretches by the load over the cores, at most BUSY_MAX times, and the client says
-# so on stderr. A hung or runaway server still fails; on an idle machine nothing changes.
-BUSY_MAX = 10.0
+# The client, and the limit on each response that stretches on a busy machine (GOALS.md G16, 2026-10-08), live in the
+# Python package since 2026-11-07 (python/openphysicsai/session.py, docs/python.md): this file's Client grew into it, with
+# its behaviour unchanged, and keeps its name here for the scripts that import it.
+sys.path.insert(0, str(ROOT / "python"))
+from openphysicsai.session import BUSY_MAX, StdioSession, busy_factor  # noqa: E402
 
 
-def busy_factor():
-    """the 1-minute load average over the cores, between 1 and BUSY_MAX"""
-    try:
-        return min(BUSY_MAX, max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1)))
-    except (OSError, AttributeError):
-        return 1.0
-
-
-class Client:
-    busy = staticmethod(busy_factor)   # how much slower than an idle machine a response may come (a test replaces it)
+class Client(StdioSession):
+    """openphysics-mcp ($OPENPHYSICS_BIN, else this checkout) with the arguments given, over stdio; request() returns
+    the JSON-RPC answer as it came. The protocol checks below use it, and so do 53 scripts of the repository."""
+    label = "mcptest"
+    client_name, client_version = "mcptest", "1.0"
 
     def __init__(self, args, env=None):
-        self.proc = subprocess.Popen([str(MCP)] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=env)
-        self.next_id = 1
-        self.buf = b""
-        self.all_lines = []
-
-    def send_raw(self, data: bytes):
-        self.proc.stdin.write(data)
-        self.proc.stdin.flush()
-
-    def send(self, obj):
-        self.send_raw(json.dumps(obj, separators=(",", ":")).encode() + b"\n")
-
-    def recv(self, timeout=20.0):
-        start, factor = time.time(), 1.0
-        fd = self.proc.stdout.fileno()
-        while b"\n" not in self.buf:
-            left = start + timeout * factor - time.time()
-            if left <= 0:
-                busy = self.busy()
-                if busy > factor:   # oversubscribed: the same work takes longer, so wait that much longer
-                    factor = busy
-                    continue
-                raise TimeoutError(f"no response from openphysics-mcp after {time.time() - start:.1f} s (limit {timeout:g} s"
-                                   + (f", stretched {factor:.2f} times for a busy machine" if factor > 1 else "") + ")")
-            r, _, _ = select.select([fd], [], [], left)
-            if not r:
-                continue
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                raise EOFError("openphysics-mcp closed stdout")
-            self.buf += chunk
-        if factor > 1:
-            print(f"mcptest: a response took {time.time() - start:.1f} s against the {timeout:g} s limit, accepted because the "
-                  f"machine was busy (the limit stretched {factor:.2f} times, its load average over its cores)", file=sys.stderr, flush=True)
-        line, self.buf = self.buf.split(b"\n", 1)
-        self.all_lines.append(line)
-        return json.loads(line)
-
-    def request(self, method, params=None):
-        rid = self.next_id
-        self.next_id += 1
-        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.send(msg)
-        resp = self.recv()
-        assert resp.get("id") == rid, f"response id {resp.get('id')} != {rid}: {resp}"
-        return resp
-
-    def notify(self, method, params=None):
-        msg = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.send(msg)
-
-    def initialize(self, version="2025-11-25"):
-        r = self.request("initialize", {"protocolVersion": version, "capabilities": {},
-                                        "clientInfo": {"name": "mcptest", "version": "1.0"}})
-        self.notify("notifications/initialized")
-        return r
-
-    def call(self, name, args=None):
-        params = {"name": name}
-        if args is not None:
-            params["arguments"] = args
-        return self.request("tools/call", params)
-
-    def close(self, timeout=10):
-        try:
-            self.proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            code = None
-        err = self.proc.stderr.read().decode(errors="replace")
-        return code, err
+        super().__init__([str(MCP)] + list(args), env=env)
 
 
 def structured(resp):
     return resp["result"].get("structuredContent")
+
+
+def list_all(c):
+    """every page of tools/list"""
+    tools, cursor = [], None
+    while True:
+        r = c.request("tools/list", {"cursor": cursor} if cursor else None)
+        tools += r["result"]["tools"]
+        cursor = r["result"].get("nextCursor")
+        if not cursor:
+            return tools
+
+
+def declared_siblings():
+    """the operations that declare "served": {"same_as": SIBLING} in the two schema files (docs/mcp-clients.md K2)"""
+    out = {}
+    for f in ("src/ctl/ops_schema.json", "src/mech/mech_ops_schema.json"):
+        for o in json.loads((ROOT / f).read_text())["operations"]:
+            if "served" in o:
+                out[o["name"]] = o["served"]["same_as"]
+    return out
+
+
+def ctl_raw(sock, method, params=None):
+    """one request on the control socket, the answer as parsed JSON"""
+    import socket as _socket
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    s.connect(str(sock))
+    msg = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params is not None:
+        msg["params"] = params
+    s.sendall((json.dumps(msg) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(1 << 20)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf)
 
 
 def close(a, b, tol=1e-9):
@@ -296,6 +252,52 @@ def main():
     project_dir = ws / "mcp_demo"
     check((project_dir / "project.json").exists(), "project.json on disk")
 
+    # Compact schemas (docs/mcp-clients.md, "Compact schemas"), criteria K2, K4 and K5, written 2026-11-07 before the
+    # first run of the change. K2: a declared operation keeps every top-level key, required and additionalProperties; each
+    # key it serves differently is {type (the full one's), description "as in SIBLING"} where the sibling's full key is
+    # byte for byte its own, and its description names the sibling; an undeclared operation is served as its full schema.
+    # K4: the refusals of setup_validate and lpbf_compensate carry the sibling's issue text. K5: engine_op under --lean
+    # gives the full schema, as --full-schemas serves it.
+    print("== compact schemas: a key shared with a sibling is served once")
+    declared = declared_siblings()
+    check({"setup_validate": "analysis_run", "study_run": "study_check", "lpbf_compensate": "lpbf_build_run",
+           "lpbf_supports_generate": "lpbf_build_run", "lpbf_calibrate": "lpbf_build_run"}.items() <= declared.items(),
+          f"K2: the declared siblings ({declared})")
+    served = {t["name"]: t for t in list_all(c)}
+    cf = Client(["--embedded", "--full-schemas"] + common)
+    cf.initialize()
+    full = {t["name"]: t for t in list_all(cf)}
+    cf.close()
+    check(set(served) == set(full), f"K2: --full-schemas lists the same {len(full)} tools")
+    same = [n for n in full if n not in declared and json.dumps(served[n]) == json.dumps(full[n])]
+    check(len(same) == len(full) - len(declared), f"K2: every undeclared tool is served exactly as with --full-schemas ({len(same)} of {len(full) - len(declared)})")
+    for n, sib in sorted(declared.items()):
+        s, fs, ss = served[n]["inputSchema"], full[n]["inputSchema"], full[sib]["inputSchema"].get("properties", {})
+        check(list(s["properties"]) == list(fs["properties"]) and s.get("required") == fs.get("required") and
+              s.get("additionalProperties") == fs.get("additionalProperties"), f"K2: {n} keeps its {len(fs['properties'])} keys, required and additionalProperties")
+        stubs = [k for k, v in s["properties"].items() if json.dumps(v) != json.dumps(fs["properties"][k])]
+        bad = [k for k in stubs if set(s["properties"][k]) - {"type", "description"} or s["properties"][k]["description"] != f"as in {sib}" or
+               s["properties"][k].get("type") != fs["properties"][k].get("type") or json.dumps(ss.get(k)) != json.dumps(fs["properties"][k])]
+        check(stubs and not bad, f"K2: {n} serves {len(stubs)} keys as in {sib}, each the sibling's own byte for byte ({bad or 'all'})")
+        check(served[n]["description"].startswith(full[n]["description"]) and f'"as in {sib}"' in served[n]["description"][len(full[n]["description"]):],
+              f"K2: {n}'s description names {sib}")
+    for name, sib, args, word in (("setup_validate", "analysis_run", {"analysys": "static_structural"}, "analysys"),
+                                  ("lpbf_compensate", "lpbf_build_run", {"supports": {"rule": "no_such_rule"}}, "no_such_rule")):
+        e1, e2 = structured(c.call(name, args))["error"], structured(c.call(sib, args))["error"]
+        check(e1["code"] == e2["code"] == "INVALID_PARAMS" and word in e1["message"] and e1["message"] == e2["message"].replace(sib, name, 1),
+              f"K4: {name} refuses {json.dumps(args)} with {sib}'s issue text ({e1['message']})")
+    cl = Client(["--embedded", "--lean"] + common)
+    cl.initialize()
+    ops = structured(cl.call("engine_ops", {"match": "lpbf"}))["value"]["operations"]
+    check({"lpbf_build_run", "lpbf_compensate"} <= {o["name"] for o in ops}, "K5: engine_ops finds the LPBF operations")
+    for n in ("setup_validate", "lpbf_compensate", "study_run"):
+        v = structured(cl.call("engine_op", {"name": n}))["value"]
+        check(json.dumps(v["input_schema"]) == json.dumps(full[n]["inputSchema"]) and v["description"] == full[n]["description"],
+              f"K5: engine_op {n} gives the full schema ({len(json.dumps(v['input_schema']))} characters)")
+    e = structured(cl.call("engine_call", {"name": "setup_validate", "arguments": {"analysys": "static_structural"}}))["error"]
+    check(e["code"] == "INVALID_PARAMS" and "analysys" in e["message"], f"K5: engine_call validates against the full grammar ({e['message']})")
+    cl.close()
+
     print("== stdout purity and shutdown")
     for line in c.all_lines:
         obj = json.loads(line)
@@ -332,6 +334,26 @@ def main():
             break
         time.sleep(0.05)
     check(ready.exists(), "openphysics-server ready")
+    # K7 (docs/mcp-clients.md, "Compact schemas", written 2026-11-07 before the first run): through the server the bridge
+    # lists the served schemas the embedded engine lists, and with --full-schemas the full ones; ops.list gives the full
+    # schemas without parameters and the served ones with {"schemas": "served"}
+    for extra, want, label in (([], served, "served"), (["--full-schemas"], full, "full")):
+        cb = Client(["--connect", str(sock)] + extra)
+        cb.initialize()
+        got = {t["name"]: t for t in list_all(cb)}
+        cb.close()
+        check(got.keys() == want.keys() and all(json.dumps(got[n]) == json.dumps(want[n]) for n in want),
+              f"K7: the bridge lists the {label} schemas, as the embedded engine does ({len(got)} tools)")
+    for params, want, label in ((None, full, "full"), ({"schemas": "served"}, served, "served")):
+        r = ctl_raw(sock, "ops.list", params)
+        got = {o["name"]: o for o in r["result"]["operations"]}
+        check(all(json.dumps(o["input_schema"]) == json.dumps(want[n]["inputSchema"]) and o["description"] == want[n]["description"]
+                  for n, o in got.items()) and set(got) == {n for n in want if not n.startswith("campaign_")},
+              f"K7: ops.list {params} gives the {label} schemas ({len(got)} operations)")
+    for bad in ("some", 1, True, None, {}):
+        r = ctl_raw(sock, "ops.list", {"schemas": bad})
+        check(r.get("error", {}).get("code") == -32602,
+              f"K7: ops.list refuses schemas {json.dumps(bad)}, which is neither \"full\" nor \"served\" ({r.get('error')})")
     c = Client(["--connect", str(sock)])
     c.initialize()
     r = c.call("project_create", {"name": "bridged"})

@@ -330,3 +330,36 @@ direct run's design (compliance within 1e-6, densities within 1e-4, the same ite
 lattice (corner 6)"); (e) the same 30 iterations, compliances 2.7e-13 apart, densities 7.2e-12, 672 multigrid
 iterations in 31 solves; (f) block-Jacobi 378 iterations in 1.40 s, multigrid 11 in 0.68 s. With T5, 64 checks pass in
 96 s.
+
+## 9. Amendment 5, 2026-10-29: the voxel multigrid beside the platform's solvers
+
+**Why.** The platform of GOALS.md G22 (smoothed-aggregation multigrid, the linear constraint map) and this contract's
+amendment 4 were written on separate branches, and both gave the number 3 to a new `SolidSolver`. They met in one
+code on 2026-10-29, when the G19 and G22 branches were merged on the 0.4.0 code.
+
+**What.** `src/fem/solid.h` lists AUTO, DIRECT, PCG, MG, PCG_AMG, PCG_JACOBI: `SOLID_SOLVER_MG` keeps the 3 it was
+released with, the platform's two follow it. AUTO is the platform's (the direct solver up to 250 000 equations when
+the factor fits and the mesh has no hanging nodes, else conjugate gradients with smoothed-aggregation multigrid), so
+on the problems this contract's checks solve with AUTO, all small, it chooses the direct solver as before; it never
+chooses MG, which `build/gendesign` and `build/topotest` still ask for by name. Above 250 000 equations, or with
+hanging nodes, the operation's `solver: auto` now takes that multigrid where 0.4.0 took block-Jacobi; no check of this
+contract solves such a model, so that case is not verified here (noted by the merge's review, 2026-10-29). Two
+refusals are added to the ones of amendment 4, in the same spirit (refused with the reason, never solved otherwise):
+a model with sliding, coupled or tied conditions of the constraint map (its levels know only the plain x y z unknowns of the lattice's nodes), and a
+tetrahedral mesh (before, MG on a tetrahedral mesh fell through to that path's iterative solver). The operations
+cannot select MG; a project's static settings that hold a 3 were written by the unreleased platform, where it meant
+PCG_AMG, and are read so (`src/ctl/static_io.c`). Both refusals are checked by `build/cmaptest` C10 and the reading by
+`build/resultstest` R6, criteria written before their first runs: on the surface node C10 passes its four checks
+(multigrid equals the direct solve within 1.4e-14 on a plain 16 x 16 x 16 block) and R6 its seven.
+
+**Criterion** (set in the merge's brief before the merged code's first run, written here after it): `build/topotest` prints every number it printed on the
+0.4.0 code, timings and their ratios aside, and passes; `build/gendesign run OUT --h 4 --iters 12 --threads 3` gives
+the same final compliance to every printed digit.
+
+**Measured** on the surface node (Linux, clang -O2, a load average of 9 to 18 from other work), the 0.4.0 code with the
+LPBF V12 fix (fleet/base 1849425) against the merged code (c4fd1cc): `topotest` 64 passed, 0 failed on both, and its
+output differs only in timings and in (f)'s speed-up (1.7 and 1.4 times, the same 378 and 11 iterations and the same
+3.4e-12 between the answers). `gendesign` (8 222 elements, 12 iterations, 13 solves, multigrid) gives the final
+compliance 0.1997173766 J on both, the same iteration count and stop reason; its energy mismatch, a round-off
+residual, reads 1.34827e-12 and 1.34855e-12, because the merged solver folds the reactions through the constraint
+map. Pass.

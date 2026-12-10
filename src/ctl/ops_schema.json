@@ -1,5 +1,5 @@
 {
-  "$comment": "OpenPhysicsAI additive-manufacturing control contract. Single source of truth: embedded in every binary, served as the MCP tool input schemas, and used to validate every request from the terminal, the UI, the control socket and MCP. Quantity fields accept a number in the unit given by x-unit, or a string with an explicit unit such as \"0.2 mm\" or \"60 degC\". Coordinates are in the build frame unless stated otherwise: right-handed, +Z is the build direction, origin at the centre of the build plate's top surface.",
+  "$comment": "OpenPhysicsAI additive-manufacturing control contract. Single source of truth: embedded in every binary, served as the MCP tool input schemas, and used to validate every request from the terminal, the UI, the control socket and MCP. Quantity fields accept a number in the unit given by x-unit, or a string with an explicit unit such as \"0.2 mm\" or \"60 degC\". Coordinates are in the build frame unless stated otherwise: right-handed, +Z is the build direction, origin at the centre of the build plate's top surface. An operation may declare \"served\": {\"same_as\": OPERATION} beside its input: tool lists then serve each key it shares with that operation, schema for schema, as \"as in OPERATION\" (docs/mcp-clients.md, Compact schemas); its requests are still validated against its full input.",
   "contract": "navier-am",
   "contract_version": "0.6.0",
   "$defs": {
@@ -149,6 +149,83 @@
         }
       },
       "additionalProperties": false
+    },
+    "value_table": {
+      "type": "object",
+      "description": "A piecewise-linear table of a coordinate s along the part: the value at a point is linear between the two table points around its s. A point outside [first at_mm, last at_mm] is refused, never extrapolated (docs/analysis.md).",
+      "properties": {
+        "along": {
+          "$ref": "#/$defs/table_coordinate"
+        },
+        "at_mm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 4096,
+          "description": "Strictly increasing values of the coordinate s, in mm."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 4096,
+          "description": "The value at each s, in the unit stated beside the table."
+        }
+      },
+      "required": [
+        "along",
+        "at_mm",
+        "values"
+      ],
+      "additionalProperties": false
+    },
+    "table_coordinate": {
+      "type": "object",
+      "description": "The coordinate s (mm) a table runs along, exactly one of: axis (s = x, y or z); direction with origin_mm (s = (x - origin) . direction, the direction normalised); polyline_mm (s = the arc length from the first vertex of the point of the polyline closest to x; before the first vertex and beyond the last, s continues along the end segments). frame build (default): build-frame coordinates; body: the STL's own coordinates in mm, which move with the part when it is placed.",
+      "properties": {
+        "axis": {
+          "type": "string",
+          "enum": [
+            "x",
+            "y",
+            "z"
+          ]
+        },
+        "direction": {
+          "$ref": "#/$defs/direction"
+        },
+        "origin_mm": {
+          "$ref": "#/$defs/point_mm"
+        },
+        "polyline_mm": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point_mm"
+          },
+          "minItems": 2,
+          "maxItems": 4096
+        },
+        "frame": {
+          "type": "string",
+          "enum": [
+            "build",
+            "body"
+          ],
+          "default": "build"
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "table_unit": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 31,
+      "description": "The unit of the table's values, always stated, e.g. W/(m^2*K), degC, K, W/m^2, MPa."
     },
     "selection_query": {
       "type": "object",
@@ -409,6 +486,17 @@
           ],
           "additionalProperties": false,
           "description": "The patch under a pixel of a view rendered by this server."
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Triangles whose STL facet carries the surface tag of this name, exactly (a body imported with a sidecar of surface tags, docs/contracts/stl-tags.md). In patch mode whole patches are taken by coverage; use mode triangle for exactly the tagged triangles."
+        },
+        "tag_prefix": {
+          "type": "string",
+          "maxLength": 63,
+          "description": "Triangles whose surface tag's name begins with this prefix, e.g. \"channel:\" for every channel; \"\" takes every tagged triangle."
         }
       },
       "additionalProperties": false
@@ -1220,6 +1308,17 @@
             "additionalProperties": false,
             "default": {}
           },
+          "tags_file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Surface tags (docs/contracts/stl-tags.md): the sidecar naming the tag ids a binary STL carries in each triangle's attribute field. Default: NAME.stl.tags.json beside the STL when it exists. Without a sidecar the attribute fields are not read as tags (some writers store a colour there). A sidecar that does not match the file is refused."
+          },
+          "ignore_tags": {
+            "type": "boolean",
+            "default": false,
+            "description": "Import the geometry without the sidecar of surface tags beside it."
+          },
           "replace": {
             "type": "boolean",
             "default": false,
@@ -1316,7 +1415,7 @@
       "name": "geometry_diagnostics",
       "title": "Geometry diagnostics",
       "kind": "query",
-      "description": "Detailed geometry report for a body: topology (open and non-manifold edges, holes with size and location, winding, components, nested shells), repairs applied, unit plausibility, and optional expensive checks: self-intersections between faces that share no vertex, and local wall thickness from inward ray casts. Lengths are reported in mm in the build frame.",
+      "description": "Detailed geometry report for a body: topology (open and non-manifold edges, holes with size and location, winding, components, nested shells), repairs applied, unit plausibility, and optional expensive checks: self-intersections between faces that share no vertex, and local wall thickness from inward ray casts. Lengths are reported in mm in the build frame. A body imported with surface tags reports diagnostics.surface_tags: per tag its id, name, triangles and area in mm2, and the untagged rest.",
       "input": {
         "type": "object",
         "properties": {
@@ -1393,7 +1492,7 @@
       "name": "surfaces_list",
       "title": "List surface patches",
       "kind": "query",
-      "description": "Lists the face-like patches recovered from the STL triangles of a body (STL has no named CAD faces): id, type (planar, cylindrical with radius and hole/boss, other), area, centroid, outward normal, facing (up/down/side), bounds, adjacent patches and tags such as bottom, top, on_build_plate and overhang. Use the ids or geometric predicates to create selections.",
+      "description": "Lists the face-like patches recovered from the STL triangles of a body (STL has no named CAD faces): id, type (planar, cylindrical with radius and hole/boss, other), area, centroid, outward normal, facing (up/down/side), bounds, adjacent patches and tags such as bottom, top, on_build_plate and overhang. Use the ids or geometric predicates to create selections. A body imported with surface tags (docs/contracts/stl-tags.md) also lists surface_tags: each tag's area and triangles, and per patch the area of each tag on it.",
       "input": {
         "type": "object",
         "properties": {
@@ -2014,7 +2113,7 @@
       "name": "mesh_generate",
       "title": "Generate the volume mesh",
       "kind": "mutation",
-      "description": "Builds the volume mesh of all part and support bodies. method voxel (the default, and the mesh every print analysis needs): a layer-aligned voxel mesh of 8-node hexahedra whose boundary is a staircase; the response quantifies volume and area errors and boundary distances against the STL, maps selections onto mesh faces and warns about thin walls. method tet: a conforming tetrahedral mesh by isosurface stuffing (docs/contracts/tet-mesh.md), 10-node quadratic elements by default, whose surface nodes lie on the STL; sharp edges are rounded at the surface cell scale, walls thinner than 1.5 cells are refined locally, and the response reports the dihedral angles, aspect ratio, distance of the surface to the STL and the volume error. Only static structural analyses run on it. Element sizes are numerical choices: confirm results by halving them.",
+      "description": "Builds the volume mesh of all part and support bodies. method voxel (the default, and the mesh every print analysis needs): a layer-aligned voxel mesh of 8-node hexahedra whose boundary is a staircase; the response quantifies volume and area errors and boundary distances against the STL, maps selections onto mesh faces and warns about thin walls. method tet: a conforming tetrahedral mesh by isosurface stuffing (docs/contracts/tet-mesh.md), 10-node quadratic elements by default, whose surface nodes lie on the STL; sharp edges are rounded at the surface cell scale, walls thinner than 1.5 cells are refined locally, and the response reports the dihedral angles, aspect ratio, distance of the surface to the STL and the volume error. Static structural, transient_thermal and thermomechanical analyses run on it (heat conduction on the curved tetrahedra, with the thermal strain at every quadrature point of the structural solve); conjugate heat transfer, thermal interfaces and the print analyses need the voxel mesh. Element sizes are numerical choices: confirm results by halving them.",
       "input": {
         "type": "object",
         "properties": {
@@ -2136,7 +2235,7 @@
       "name": "boundary_apply",
       "title": "Apply a boundary condition",
       "kind": "mutation",
-      "description": "Applies a support, a load or a thermal condition. Mechanical: fixed (all displacements zero), displacement (components in mm; omitted or null components stay free), frictionless_support (zero normal displacement on a flat face normal to x, y or z), force (total N, distributed by area), pressure (MPa, positive pushes into the surface), traction (MPa vector), gravity (acceleration vector, whole model, no selection). Thermal, used by thermal and thermomechanical analyses and ignored by static_structural: temperature, heat_flux, convection and radiation on a selection, heat_source on a body. Use only the supports, loads and coefficients the user stated; set source accordingly.",
+      "description": "Applies a support, a load or a thermal condition. Mechanical: fixed (all displacements zero), displacement (components in mm; omitted or null components stay free), frictionless_support (zero normal displacement on any surface: the component normal to a flat face along x, y or z, otherwise the normal of each node in a rotated frame, so a symmetry plane may lie at any angle and a support may be curved), cyclic_symmetry (selection is one cut of a periodic sector, cyclic.partner_selection the other, the first turned by the angle about the axis; displacements and temperatures of the second cut are tied to the first, turned, so one sector stands for the whole ring), coupled_displacement (every node of the selection moves by one shared amount along coupled.direction, free otherwise; coupled.force is the resultant along it, 0 by default: the free end of a long body in generalized plane strain), force (total N, distributed by area), pressure (MPa, positive pushes into the surface), traction (MPa vector), gravity (acceleration vector, whole model, no selection). Thermal, used by thermal and thermomechanical analyses and ignored by static_structural: temperature, heat_flux, convection and radiation on a selection, heat_source on a body. Use only the supports, loads and coefficients the user stated; set source accordingly.",
       "input": {
         "type": "object",
         "properties": {
@@ -2157,11 +2256,17 @@
               "heat_flux",
               "convection",
               "radiation",
-              "heat_source"
+              "heat_source",
+              "cyclic_symmetry",
+              "coupled_displacement"
             ]
           },
           "selection": {
             "$ref": "#/$defs/name"
+          },
+          "point": {
+            "$ref": "#/$defs/point_mm",
+            "description": "fixed and displacement only, instead of selection: hold the one mesh node nearest to this point (mm, build frame), so that rigid motion is removed without holding a surface (a 3-2-1 support). The result reports the node used and its distance from the point."
           },
           "displacement": {
             "type": "object",
@@ -2214,11 +2319,25 @@
           "pressure": {
             "type": [
               "number",
-              "string"
+              "string",
+              "object"
             ],
             "x-unit": "MPa",
             "x-dimension": "pressure",
-            "description": "Positive pushes into the surface."
+            "description": "Positive pushes into the surface. Or a pressure that varies along the part: {\"table\": {\"along\": {\"axis\": \"z\"}, \"at_mm\": [0, 40], \"values\": [6, 2]}, \"unit\": \"MPa\"}, evaluated at every quadrature point of the mesh faces and never extrapolated.",
+            "properties": {
+              "table": {
+                "$ref": "#/$defs/value_table"
+              },
+              "unit": {
+                "$ref": "#/$defs/table_unit"
+              }
+            },
+            "required": [
+              "table",
+              "unit"
+            ],
+            "additionalProperties": false
           },
           "traction": {
             "type": "array",
@@ -2259,11 +2378,25 @@
           "heat_flux": {
             "type": [
               "number",
-              "string"
+              "string",
+              "object"
             ],
             "x-unit": "W/m^2",
             "x-dimension": "heat_flux",
-            "description": "Heat flux into the body; negative cools."
+            "description": "Heat flux into the body; negative cools. Or a flux that varies along the part: {\"table\": {...}, \"unit\": \"W/m^2\"} ($defs value_table), evaluated at every quadrature point of the mesh faces and never extrapolated.",
+            "properties": {
+              "table": {
+                "$ref": "#/$defs/value_table"
+              },
+              "unit": {
+                "$ref": "#/$defs/table_unit"
+              }
+            },
+            "required": [
+              "table",
+              "unit"
+            ],
+            "additionalProperties": false
           },
           "convection": {
             "type": "object",
@@ -2271,18 +2404,48 @@
               "coefficient": {
                 "type": [
                   "number",
-                  "string"
+                  "string",
+                  "object"
                 ],
                 "x-unit": "W/(m^2*K)",
-                "x-dimension": "heat_transfer_coefficient"
+                "x-dimension": "heat_transfer_coefficient",
+                "description": "A number, or a coefficient that varies along the part: {\"table\": {\"along\": {\"axis\": \"x\"}, \"at_mm\": [0, 100], \"values\": [800, 2400]}, \"unit\": \"W/(m^2*K)\"}.",
+                "properties": {
+                  "table": {
+                    "$ref": "#/$defs/value_table"
+                  },
+                  "unit": {
+                    "$ref": "#/$defs/table_unit"
+                  }
+                },
+                "required": [
+                  "table",
+                  "unit"
+                ],
+                "additionalProperties": false
               },
               "ambient": {
                 "type": [
                   "number",
-                  "string"
+                  "string",
+                  "object"
                 ],
                 "x-unit": "degC",
-                "x-dimension": "temperature"
+                "x-dimension": "temperature",
+                "description": "A temperature, or one that varies along the part: {\"table\": {...}, \"unit\": \"degC\"}.",
+                "properties": {
+                  "table": {
+                    "$ref": "#/$defs/value_table"
+                  },
+                  "unit": {
+                    "$ref": "#/$defs/table_unit"
+                  }
+                },
+                "required": [
+                  "table",
+                  "unit"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -2290,7 +2453,7 @@
               "ambient"
             ],
             "additionalProperties": false,
-            "description": "Newton cooling h (T - ambient). The coefficient is a correlation value: use the one the user gives, or state the assumption."
+            "description": "Newton cooling h (T - ambient). The coefficient is a correlation value: use the one the user gives, or state the assumption. Either value may vary along the part as a table (value_table); the analysis reports the integrals of h dA and h ambient dA its mesh faces apply beside the same over the STL surface in closed form."
           },
           "radiation": {
             "type": "object",
@@ -2324,6 +2487,76 @@
             "x-unit": "W/m^3",
             "x-dimension": "volumetric_power",
             "description": "Volumetric heating of a whole body."
+          },
+          "cyclic": {
+            "type": "object",
+            "description": "cyclic_symmetry: the partner cut and the axis. The partner is the selection turned by the angle, right-handed about axis_direction; the angle is measured from the selections when omitted.",
+            "properties": {
+              "partner_selection": {
+                "$ref": "#/$defs/name"
+              },
+              "axis_origin": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "number",
+                    "string"
+                  ],
+                  "x-unit": "mm",
+                  "x-dimension": "length"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "axis_direction": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "angle": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "x-unit": "deg",
+                "x-dimension": "angle"
+              }
+            },
+            "required": [
+              "partner_selection",
+              "axis_origin",
+              "axis_direction"
+            ],
+            "additionalProperties": false
+          },
+          "coupled": {
+            "type": "object",
+            "description": "coupled_displacement: the shared direction and the resultant force along it.",
+            "properties": {
+              "direction": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "force": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "x-unit": "N",
+                "x-dimension": "force"
+              }
+            },
+            "required": [
+              "direction"
+            ],
+            "additionalProperties": false
           },
           "body": {
             "$ref": "#/$defs/name",
@@ -2611,6 +2844,7 @@
       "title": "Validate the analysis setup",
       "kind": "query",
       "description": "Checks, without changing anything, that the chosen analysis can be solved: current mesh, materials with the properties that analysis needs, valid selections and boundary conditions, no conflicts, loads mapped onto the mesh, and (for static analyses) no unconstrained rigid-body motion. Returns errors with hints, warnings, the model summary, assumptions and, when ready, the specification hash.",
+      "served": {"same_as": "analysis_run"},
       "input": {
         "type": "object",
         "properties": {
@@ -2621,10 +2855,12 @@
               "static_structural",
               "transient_thermal",
               "thermomechanical",
-              "conjugate_heat_transfer"
+              "conjugate_heat_transfer",
+              "steady_thermal",
+              "steady_thermomechanical"
             ],
             "default": "static_structural",
-            "description": "conjugate_heat_transfer: a resolved laminar flow (lattice Boltzmann, steady, computed once) through a fluid body carries heat away from the solid bodies it touches; the fluid's energy is transported by advection (SUPG) and exchanged with the solids through their shared nodes, with no convection coefficient. Needs flow; coupling and structural_response are optional."
+            "description": "conjugate_heat_transfer: a resolved laminar flow (lattice Boltzmann, steady, computed once) through a fluid body carries heat away from the solid bodies it touches; the fluid's energy is transported by advection (SUPG) and exchanged with the solids through their shared nodes, with no convection coefficient. Needs flow; coupling and structural_response are optional. steady_thermal: the temperature with no time (the long-time limit of transient_thermal under the same conditions), iterated to convergence on temperature-dependent conductivity and radiation (max_iterations, temperature_tolerance), with the heat in and out through every condition in watts; refused when a part has no prescribed temperature, convection or radiation to lose heat to, and when a condition has a time schedule. steady_thermomechanical: the same, then the structure solved once on that temperature. Neither takes time settings (end_time, time_step, ...)."
           },
           "end_time": {
             "type": [
@@ -2657,7 +2893,8 @@
               "lumped",
               "consistent"
             ],
-            "default": "lumped"
+            "default": "lumped",
+            "description": "lumped: row sums on hex8 and tet4 elements, HRZ diagonal scaling on tet10 (positive at every node); consistent: the full capacity matrix, the more accurate choice on 10-node tetrahedra."
           },
           "initial_temperature": {
             "type": [
@@ -2997,7 +3234,7 @@
       "title": "Run an analysis",
       "kind": "mutation",
       "idempotent": true,
-      "description": "Validates the setup and starts the solve as a background job. static_structural solves the elastic problem; transient_thermal steps heat conduction with the thermal conditions (needs end_time and time_step); thermomechanical additionally solves the structure at every stored time with the thermal strain from the stress-free temperature; conjugate_heat_transfer computes a steady laminar flow through a fluid body once and couples the fluid's energy with the solids it touches (partitioned or monolithic), optionally with their thermal expansion. Returns at once with job_id, run directory and specification hash; an identical analysis already queued or running is returned instead of a duplicate. Poll job_status; jobs and results survive client disconnects.",
+      "description": "Validates the setup and starts the solve as a background job. static_structural solves the elastic problem; transient_thermal steps heat conduction with the thermal conditions (needs end_time and time_step); thermomechanical additionally solves the structure at every stored time with the thermal strain from the stress-free temperature (both run on the voxel mesh or on the tetrahedral one, where the thermal strain is taken at every quadrature point of the structural element); conjugate_heat_transfer computes a steady laminar flow through a fluid body once and couples the fluid's energy with the solids it touches (partitioned or monolithic), optionally with their thermal expansion; steady_thermal solves the temperature without time, iterated to convergence, and reports the heat through every condition in watts; steady_thermomechanical adds the structure on that temperature. Returns at once with job_id, run directory and specification hash; an identical analysis already queued or running is returned instead of a duplicate. Poll job_status; jobs and results survive client disconnects.",
       "input": {
         "type": "object",
         "properties": {
@@ -3008,10 +3245,12 @@
               "static_structural",
               "transient_thermal",
               "thermomechanical",
-              "conjugate_heat_transfer"
+              "conjugate_heat_transfer",
+              "steady_thermal",
+              "steady_thermomechanical"
             ],
             "default": "static_structural",
-            "description": "conjugate_heat_transfer: a resolved laminar flow (lattice Boltzmann, steady, computed once) through a fluid body carries heat away from the solid bodies it touches; the fluid's energy is transported by advection (SUPG) and exchanged with the solids through their shared nodes, with no convection coefficient. Needs flow; coupling and structural_response are optional."
+            "description": "conjugate_heat_transfer: a resolved laminar flow (lattice Boltzmann, steady, computed once) through a fluid body carries heat away from the solid bodies it touches; the fluid's energy is transported by advection (SUPG) and exchanged with the solids through their shared nodes, with no convection coefficient. Needs flow; coupling and structural_response are optional. steady_thermal: the temperature with no time (the long-time limit of transient_thermal under the same conditions), iterated to convergence on temperature-dependent conductivity and radiation (max_iterations, temperature_tolerance), with the heat in and out through every condition in watts; refused when a part has no prescribed temperature, convection or radiation to lose heat to, and when a condition has a time schedule. steady_thermomechanical: the same, then the structure solved once on that temperature. Neither takes time settings (end_time, time_step, ...)."
           },
           "end_time": {
             "type": [
@@ -3044,7 +3283,8 @@
               "lumped",
               "consistent"
             ],
-            "default": "lumped"
+            "default": "lumped",
+            "description": "lumped: row sums on hex8 and tet4 elements, HRZ diagonal scaling on tet10 (positive at every node); consistent: the full capacity matrix, the more accurate choice on 10-node tetrahedra."
           },
           "initial_temperature": {
             "type": [
@@ -3109,7 +3349,19 @@
               "direct",
               "iterative"
             ],
-            "default": "auto"
+            "default": "auto",
+            "description": "The structure's linear solver in its older, coarser form (iterative: block-Jacobi conjugate gradients; on TET10 the two-level preconditioner). linear_solver supersedes it."
+          },
+          "linear_solver": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "direct",
+              "pcg_jacobi",
+              "pcg_amg"
+            ],
+            "default": "auto",
+            "description": "The linear solver of the structure and of the heat conduction. direct: sparse Cholesky (refused when its factor would exceed the memory guard). pcg_jacobi: conjugate gradients with the diagonal (nodal 3 x 3 blocks for the structure). pcg_amg: conjugate gradients with smoothed-aggregation algebraic multigrid (Vanek, Mandel and Brezina 1996; the rigid-body modes for the structure), whose iteration count barely grows as the mesh is refined. auto: the structure is solved directly up to 250000 equations when the factor fits and with pcg_amg above; heat conduction of 5000 equations or more uses pcg_amg for a steady solve and for a transient step that reuses the multigrid hierarchy of an unchanged matrix (a fixed step of a linear problem), and otherwise starts with Jacobi and continues with pcg_amg when Jacobi needs more than 100 iterations. The answer does not depend on the choice beyond the solver tolerance; the summary reports the method, iterations and, for multigrid, its levels and complexity."
           },
           "tolerance": {
             "type": "number",
@@ -3117,6 +3369,31 @@
             "maximum": 0.0001,
             "default": 1e-10,
             "description": "Relative residual of the iterative solver."
+          },
+          "sensitivity": {
+            "type": "object",
+            "description": "static_structural on a tetrahedral mesh (TET4, TET10): the shape sensitivity by the discrete adjoint, the derivative of an objective with respect to every node's position (docs/analysis.md, \"Shape sensitivity\"). compliance: J = f^T u, the loads' and gravity's external work, self-adjoint (no second solve); displacement: J = the area-weighted mean of u . direction over the selection's faces (results_quantities' mean_along_direction), with a second complete solve for its adjoint. The job summary's shape_sensitivity gives J, the adjoint's cost and two self-checks (translation, dilation); results_query and results_render show the field shape_sensitivity (the change of J per unit outward normal motion per unit area of the surface: positive where adding material raises J); results_quantities gives, per requested region, the change of J for moving that selection's faces outward. Refused, by name: voxel meshes, pressures tabulated along the part, nonzero prescribed displacements, frictionless supports in rotated frames, coupled and cyclic conditions, printed (orthotropic) materials, and any analysis other than static_structural.",
+            "properties": {
+              "objective": {
+                "type": "string",
+                "enum": [
+                  "compliance",
+                  "displacement"
+                ]
+              },
+              "selection": {
+                "$ref": "#/$defs/name",
+                "description": "displacement: the selection whose area-weighted mean displacement is the objective."
+              },
+              "direction": {
+                "$ref": "#/$defs/direction",
+                "description": "displacement: the direction of the mean displacement."
+              }
+            },
+            "required": [
+              "objective"
+            ],
+            "additionalProperties": false
           },
           "label": {
             "type": "string",
@@ -3527,7 +3804,7 @@
       "title": "Job status",
       "kind": "query",
       "engine_lock": false,
-      "description": "State (queued, running, succeeded, failed, cancelled, paused; 'interrupted' for a run of an earlier session that stopped with a checkpoint), progress, stage, the last checkpoint and structured error details (failure class, last accepted time, checkpoint availability, recovery options); when succeeded, the result summary. wait_seconds blocks until the job ends or the time passes.",
+      "description": "State (queued, running, succeeded, failed, cancelled, paused; for a job of an earlier session or another process also interrupted, when the process that ran it ended first, unknown, for a run without a record or summary, and unreadable, with the reason), progress, stage, the last checkpoint and structured error details (failure class, last accepted time, checkpoint availability, recovery options); when succeeded, the result summary. Jobs of earlier sessions and other processes are found in the run directories of the open project and of every project in the workspace, and reported with state_basis, how their state was established. wait_seconds blocks until a job of this session ends or the time passes.",
       "input": {
         "type": "object",
         "properties": {
@@ -3670,14 +3947,14 @@
       "title": "List jobs",
       "kind": "query",
       "engine_lock": false,
-      "description": "Jobs of this server session, newest first.",
+      "description": "Jobs of this server session and of the run directories on disk (the open project's runs folder and every <workspace>/<project>/runs), newest first by job id, one entry per job id with its state, spec_hash, run directory and project. A job of an earlier session or of another process is reported from its run directory: from its record (job.json) and, while the record says queued or running, from whether a live process still holds the run directory's lock (interrupted otherwise); a run without a record is succeeded only when its summary.json exists. A damaged or partial run directory is listed with the state unreadable and the reason.",
       "input": {
         "type": "object",
         "properties": {
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 64,
+            "maximum": 1000,
             "default": 32
           }
         },
@@ -3689,7 +3966,7 @@
       "title": "Query results",
       "kind": "query",
       "engine_lock": false,
-      "description": "Statistics (min, max, mean, percentiles) and locations of the largest (and for signed quantities the smallest) values of a result over the whole model, a body or a selection. Locations flag supported nodes, where stresses are singular. For transient analyses it reports the chosen quantity at one stored time (time_s or time_index), optionally with its history.",
+      "description": "Statistics (min, max, mean, percentiles) and locations of the largest (and for signed quantities the smallest) values of a result over the whole model, a body or a selection. Locations flag supported nodes, where stresses are singular. For transient analyses it reports the chosen quantity at one stored time (time_s or time_index), optionally with its history. A selection is the one recorded with the run, or any current selection of the open project when the project's current mesh is the job's mesh (it is then mapped onto the job's mesh at query time; another mesh is refused as STALE_REFERENCE). Jobs of earlier sessions are found on disk.",
       "input": {
         "type": "object",
         "properties": {
@@ -3707,9 +3984,11 @@
               "stress",
               "principal_stress",
               "strain",
-              "temperature"
+              "temperature",
+              "equivalent_plastic_strain",
+              "shape_sensitivity"
             ],
-            "description": "Default: von_mises for static analyses, temperature for transient ones."
+            "description": "Default: von_mises for static analyses, temperature for transient ones. An LPBF build (lpbf_build_run) has displacement, von_mises, stress and principal_stress (per element, the mean of its Gauss-point tensors) and, with plasticity, equivalent_plastic_strain; no temperature. shape_sensitivity: a static run with analysis_run sensitivity, at the surface nodes only (mJ/mm^3 for the compliance, mm/mm^3 for a mean displacement; drawn undeformed unless deformation_scale is a number)."
           },
           "component": {
             "type": "string",
@@ -3831,7 +4110,7 @@
       "title": "Probe results at points",
       "kind": "query",
       "engine_lock": false,
-      "description": "Interpolates displacement and stress at points (mm, build frame, undeformed geometry) and reports the containing element's Gauss-point von Mises range. For transient analyses it interpolates the temperature (and, for thermomechanical runs, displacement and stress) at one stored time, with an optional history.",
+      "description": "Interpolates results at points (mm, build frame, undeformed geometry): the displacement vector, the full stress tensor of the nodal-average field (MPa, Voigt order xx, yy, zz, xy, yz, zx, tensor shear components), the principal stresses with their directions, von Mises and Tresca, and for static results the containing element's Gauss-point von Mises range. Transient analyses add the temperature and give these at one stored time (time_s or time_index) and, with history, at every stored time; thermomechanical and conjugate runs with structural_response carry the stress tensor. Up to 100 000 points per call, inline (points_mm) or from a file (points_file: CSV x,y,z in mm, or a .npy float64 array of shape (N, 3)); points are located with a spatial grid. Up to 2000 points (and 10 000 point-times with history) come back inline; more, or any call with output_file, are written to a .npy or .csv file whose path, columns and SHA-256 are returned. The reply's conventions object states every definition.",
       "input": {
         "type": "object",
         "properties": {
@@ -3847,7 +4126,20 @@
               "$ref": "#/$defs/point_mm"
             },
             "minItems": 1,
-            "maxItems": 64
+            "maxItems": 100000,
+            "description": "Points [x, y, z] in mm. Give points_mm or points_file."
+          },
+          "points_file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "A file of points within the server's read roots: CSV with one point x,y,z in mm per line (a header line and lines starting with # are skipped), or a .npy file of float64, C order, shape (N, 3) in mm. At most 100 000 points."
+          },
+          "output_file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Write the values to this .npy (float64, shape (rows, columns)) or .csv file within the server's write roots instead of returning them inline; the reply names the columns and their units. Without it, an output too large to return inline goes to probes/ in the run directory."
           },
           "time_s": {
             "type": "number",
@@ -3866,8 +4158,7 @@
           }
         },
         "required": [
-          "job_id",
-          "points_mm"
+          "job_id"
         ],
         "additionalProperties": false
       }
@@ -3911,7 +4202,7 @@
       "title": "Render a result",
       "kind": "query",
       "engine_lock": false,
-      "description": "Renders a nodal-average result on the (magnified) deformed mesh with a legend, the undeformed outline and a marker at the maximum; returns the PNG, the exact camera and the legend range. An image is not evidence of correctness: check the summary checks. Transient analyses render a stored time (time_s or time_index).",
+      "description": "Renders a nodal-average result on the (magnified) deformed mesh with a legend, the undeformed outline and a marker at the maximum; returns the PNG, the exact camera and the legend range. An image is not evidence of correctness: check the summary checks. Transient analyses render a stored time (time_s or time_index). An lpbf_compensate job answers the picture it drew of one build (iteration, default its best build) with that build's numbers.",
       "input": {
         "type": "object",
         "properties": {
@@ -3921,6 +4212,11 @@
             "maxLength": 63,
             "description": "Job id from analysis_run or job_list."
           },
+          "iteration": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "An lpbf_compensate job: the build whose picture is answered (0 the nominal build); default the job's best build."
+          },
           "quantity": {
             "type": "string",
             "enum": [
@@ -3929,9 +4225,11 @@
               "stress",
               "principal_stress",
               "strain",
-              "temperature"
+              "temperature",
+              "equivalent_plastic_strain",
+              "shape_sensitivity"
             ],
-            "description": "Default: von_mises for static analyses, temperature for transient ones."
+            "description": "Default: von_mises for static analyses, temperature for transient ones. An LPBF build (lpbf_build_run) has displacement, von_mises, stress and principal_stress (per element, the mean of its Gauss-point tensors) and, with plasticity, equivalent_plastic_strain; no temperature. shape_sensitivity: a static run with analysis_run sensitivity, at the surface nodes only (mJ/mm^3 for the compliance, mm/mm^3 for a mean displacement; drawn undeformed unless deformation_scale is a number)."
           },
           "component": {
             "type": "string",
@@ -4041,7 +4339,7 @@
       "kind": "mutation",
       "idempotent": true,
       "engine_lock": false,
-      "description": "Writes results files with SHA-256 hashes. Static runs export VTU, nodal CSV and the summary; transient runs export one VTU per stored time with a series.pvd collection, a CSV history and the summary.",
+      "description": "Writes results files with SHA-256 hashes. Static runs export VTU, nodal CSV and the summary; transient runs export one VTU per stored time with a series.pvd collection, a CSV history and the summary. Format npz writes results.npz, a NumPy archive (numpy.load(path, allow_pickle=False)) of the node coordinates, element connectivity and type, element bodies, boundary faces with the STL triangle each maps to, every stored field at every stored time with the times (displacement, temperature, nodal and Gauss-point stress, von Mises, reactions where stored) and the faces of each selection recorded with the run, all in SI units, with a metadata member naming every array, its shape and unit (docs/contracts/results-npz.md). Exports are deterministic: the same job gives the same bytes in any session.",
       "input": {
         "type": "object",
         "properties": {
@@ -4058,11 +4356,12 @@
               "enum": [
                 "vtu",
                 "csv",
-                "summary"
+                "summary",
+                "npz"
               ]
             },
             "minItems": 1,
-            "maxItems": 3,
+            "maxItems": 4,
             "default": [
               "vtu",
               "csv",
@@ -4110,6 +4409,7 @@
       "kind": "mutation",
       "idempotent": true,
       "description": "Checks the definition as study_check does and, only when it is ready, writes the study directory (request.json, the immutable resolved study.json with its hash) and starts one background job that sets up each design as an ordinary project, meshes and solves it at every element size, runs the declared sensitivities, and writes evidence.json and report.md (the Engineering Evidence Record). Returns the job id at once; job_status shows progress by design and mesh. A study that needs input fails with the questions in details.",
+      "served": {"same_as": "study_check"},
       "input": {
         "type": "object",
         "properties": {

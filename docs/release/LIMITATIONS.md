@@ -63,7 +63,14 @@
   (`release/evaluation/ai-client/RESULTS.md`).
 - **External users:** none. No usability or user-testing claim is made.
 - **Independent solver:** CalculiX 2.23 reproduced OpenPhysicsAI's assembled problems (cantilever, brackets A and B) to about
-  1e-7, and an independently built cantilever to 0.0015 %. The comparison covers these cases and meshes only.
+  1e-7, and an independently built cantilever to 0.0015 %. Since 2026-11-04 the same holds element for element on
+  tetrahedra: a TET10 and a TET4 cantilever, a TET10 plate with a hole on symmetry planes and the TET10 cantilever under
+  gravity agree with C3D10 and C3D4 within 4e-7 on energy, displacement and every integration-point stress, and the
+  three cantilevers within 4e-7 on their support reactions too (`tools/ccxtettest.py`, docs/release/REFERENCE_CASES.md).
+  The plate's criterion is its energy; of its reactions, the y = 0 plane's near-zero total (0.34 N) differs by 1.5e-5
+  of itself, which is 2.5e-9 of the 2000 N applied. The comparison covers these cases and meshes only; isotropic
+  materials only, and runs with cyclic or coupled conditions, sliding supports in rotated frames or the printed
+  orthotropic model are refused.
   CalculiX's direct solver crashed on the largest bracket deck; its iterative solver was used for that one case (see
   `EVIDENCE.md`).
 - **Validation against measurements:** none. A physical test protocol with a measurement template and analysis

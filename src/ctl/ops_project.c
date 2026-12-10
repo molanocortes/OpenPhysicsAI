@@ -16,7 +16,9 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
     json_set_string(v, "implementation_stage",
                     "projects; STL import with diagnostics, units and build placement; surface patches and named selections (also picked "
                     "on rendered views); material library and project materials; voxel hex8 volume meshes; static linear-elastic structural "
-                    "analysis as background jobs with result queries, engineering quantities, probes, images and VTU/CSV export; comparison "
+                    "analysis as background jobs with result queries, engineering quantities, probes (up to 100 000 points per call, with the "
+                    "full stress tensor), images and VTU/CSV/NumPy npz export, the jobs of earlier sessions and other processes found in the "
+                    "workspace's run directories; comparison "
                     "studies of two to four designs under equivalent mounting and load with a refinement study, sensitivities and an "
                     "Engineering Evidence Record; transient thermal, one-way thermomechanical and conjugate heat transfer analyses; FDM/FFF layer-deposition "
                     "thermal stress and release (mech_print_run); calibrated inherent-strain LPBF builds (lpbf_build_run).");
@@ -52,15 +54,44 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
 
     mech_capabilities_json(v); /* mech-integration */
 
+    /* the outside engines under the same roof (GOALS.md G26, docs/engines.md): separate programs, reached through
+     * openphysics-mcp's tools; whether each is installed is asked of its machine by engines_status, not assumed here */
+    JsonValue *eng = json_set_object(v, "engines");
+    json_set_string(eng, "note", "each a separate program, pinned in tools/engines/engines.json, never linked into this engine; "
+                                 "engines_status (openphysics-mcp) says where each is installed and what its smoke case answered");
+    static const char *const ENG[][5] = {
+        {"freecad", "1.1.3", "LGPL-2.0-or-later", "this Mac", "cad_freecad"},
+        {"prusaslicer", "2.9.6", "AGPL-3.0", "this Mac", "print_slice"},
+        {"orcaslicer", "2.4.2", "AGPL-3.0", "this Mac", "its G-code read by mech_print_run's toolpath"},
+        {"code_aster", "18.1.8", "GPL-3.0", "a compute node", "struct_aster"},
+        {"moose", "2026.09.25", "LGPL-2.1", "a compute node", "lab_moose"},
+        {"openfoam", "14 (Foundation)", "GPL-3.0", "a compute node", "flow_foam"},
+        {"additivefoam", "2.0.0", "GPL-3.0", "a compute node", "tools/engines/additivefoam.py"},
+        {"exaca", "2.1.0", "BSD-3-Clause", "a compute node", "tools/engines/additivefoam.py (its temperature history)"},
+    };
+    JsonValue *el = json_set_array(eng, "list");
+    for (size_t i = 0; i < sizeof ENG / sizeof ENG[0]; i++) {
+        JsonValue *o = json_object();
+        json_set_string(o, "name", ENG[i][0]);
+        json_set_string(o, "version", ENG[i][1]);
+        json_set_string(o, "licence", ENG[i][2]);
+        json_set_string(o, "runs_on", ENG[i][3]);
+        json_set_string(o, "reached_by", ENG[i][4]);
+        json_push(el, o);
+    }
+
     JsonValue *analyses = json_set_array(v, "analyses");
     JsonValue *an = json_object();
     json_set_string(an, "name", "static_structural");
     json_set_string(an, "status", "available");
     json_set_string(an, "physics", "small-strain linear elasticity; isotropic materials evaluated at a reference temperature");
     json_set_string(an, "elements", "8-node hexahedra on layer-aligned voxel meshes: Wilson-Taylor incompatible modes (default) or full integration");
-    json_set_string(an, "solvers", "sparse Cholesky with nested dissection (default up to 250000 equations) or block-Jacobi conjugate gradients");
+    json_set_string(an, "solvers",
+                    "sparse Cholesky with nested dissection (default up to 250000 equations) or conjugate gradients with smoothed-aggregation "
+                    "algebraic multigrid (the default above; linear_solver pcg_amg) or with nodal block-Jacobi (pcg_jacobi)");
     static const char *const SUPPORTS[] = {"fixed", "displacement", "frictionless_support (flat faces normal to x, y or z)", NULL};
-    static const char *const LOADS[] = {"force (total, distributed by area)", "pressure", "traction", "gravity", NULL};
+    static const char *const LOADS[] = {"force (total, distributed by area)", "pressure", "pressure tabulated along an axis, a direction or a polyline",
+                                        "traction", "gravity", NULL};
     static const char *const OUTPUTS[] = {"displacement", "stress and strain tensors at Gauss points and averaged at nodes", "principal and von Mises stress",
                                           "reaction forces and moments per support",
                                           "results_quantities: area-weighted mean displacement of a selection along a direction; work-conjugate displacement and "
@@ -86,11 +117,18 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
     json_set_string(th, "physics",
                     "enthalpy form of the energy balance d(rho h)/dt = div(K grad T) + q; conduction with temperature-dependent or "
                     "anisotropic conductivity, latent heat of melting through an equilibrium liquid fraction");
-    json_set_string(th, "elements", "8-node hexahedra on layer-aligned voxel meshes; conductivity evaluated at the Gauss points (or per element on request)");
+    json_set_string(th, "elements",
+                    "8-node hexahedra on layer-aligned voxel meshes; conductivity evaluated at the Gauss points (or per element on request). "
+                    "On a tetrahedral mesh (mesh_generate method tet) transient_thermal and thermomechanical run on 4- and 10-node tetrahedra "
+                    "with curved six-node faces: conduction at 14 points per tet10, consistent or lumped capacity (row sums; HRZ diagonal "
+                    "scaling on tet10), latent heat, flux, convection and radiation integrated over the curved faces with no area factor, "
+                    "volumetric sources, and the thermal strain at every quadrature point of the structural element; conjugate heat "
+                    "transfer and thermal interfaces stay on the voxel mesh");
     json_set_string(th, "solvers",
                     "theta method (backward Euler or Crank-Nicolson) with fixed steps or adaptive steps (step-doubling error estimate in "
                     "temperature and enthalpy, PI step controller, rejected steps rolled back); Aitken-relaxed Picard iteration on the "
-                    "nonlinearities; Jacobi-preconditioned conjugate gradients on the temperature correction of each iteration");
+                    "nonlinearities; conjugate gradients on the temperature correction of each iteration, preconditioned by Jacobi or by "
+                    "smoothed-aggregation multigrid, or sparse Cholesky (linear_solver)");
     JsonValue *tsx = json_set_object(th, "time_stepping");
     json_set_string(tsx, "fixed", "available: steps of time_step, landing on stored times and schedule changes");
     json_set_string(tsx, "adaptive",
@@ -134,6 +172,8 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
                                           "temperature (prescribed)",
                                           "heat_flux (W/m^2 into the body)",
                                           "convection (coefficient and ambient)",
+                                          "heat flux, convection coefficient and ambient as tables along an axis, a direction or a polyline, evaluated at every "
+                                          "face quadrature point at its true position on the STL and never extrapolated (docs/analysis.md)",
                                           "radiation (grey body to one ambient temperature)",
                                           "heat_source (volumetric, W/m^3)",
                                           "moving Gaussian source with an absorption depth (core API)",
@@ -183,6 +223,38 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
     JsonValue *tmn = json_set_array(tm, "not_included");
     for (int i = 0; TM_NOT[i]; i++) json_push(tmn, json_string(TM_NOT[i]));
     json_push(analyses, tm);
+
+    JsonValue *sth = json_object();
+    json_set_string(sth, "name", "steady_thermal");
+    json_set_string(sth, "status", "available");
+    json_set_string(sth, "physics",
+                    "steady heat conduction: div(K grad T) + q = 0 with the transient analysis' conditions held forever, temperature-dependent "
+                    "conductivity and radiation iterated to convergence; the long-time limit of transient_thermal");
+    json_set_string(sth, "solvers",
+                    "Picard iteration with a Newton linearisation of radiation and Aitken relaxation (max_iterations, temperature_tolerance); "
+                    "conjugate gradients with smoothed-aggregation multigrid by default above 5000 equations, Jacobi, or sparse Cholesky");
+    static const char *const ST_OUT[] = {"the temperature field as one stored state, read by results_query, results_probe, results_render and results_export",
+                                         "the iterations, the last temperature change and the linear solver's work",
+                                         "the energy balance in watts: heat in and out through every condition, sources per body, heat across interfaces",
+                                         NULL};
+    static const char *const ST_CHK[] = {"refused when a part cannot lose heat (no prescribed temperature, convection or radiation reaches it)",
+                                         "refused with time settings or a scheduled condition (a steady state has no time)",
+                                         "heat in against heat out (relative_imbalance)", NULL};
+    static const char *const ST_NOT[] = {"the approach to the steady state (run transient_thermal)", "conjugate heat transfer (no steady variant)", NULL};
+    const char *const *sl[3] = {ST_OUT, ST_CHK, ST_NOT};
+    static const char *const ST_KEYS[3] = {"outputs", "checks", "not_included"};
+    for (int l = 0; l < 3; l++) {
+        JsonValue *arr = json_set_array(sth, ST_KEYS[l]);
+        for (int i = 0; sl[l][i]; i++) json_push(arr, json_string(sl[l][i]));
+    }
+    json_push(analyses, sth);
+    JsonValue *stm = json_object();
+    json_set_string(stm, "name", "steady_thermomechanical");
+    json_set_string(stm, "status", "available");
+    json_set_string(stm, "physics",
+                    "steady_thermal, then the structure solved once on that temperature: thermal strain from the stress-free temperature and the "
+                    "modulus at the local temperature (one-way, linear elastic)");
+    json_push(analyses, stm);
 
     JsonValue *ch = json_object();
     json_set_string(ch, "name", "conjugate_heat_transfer");
@@ -260,7 +332,7 @@ static void op_capabilities_get(Engine *e, JsonValue *params, OpResult *out) {
 
     JsonValue *lims = json_set_array(v, "model_limitations");
     static const char *LIMITS[] = {
-        "STL files contain triangles only: no units, face names, materials, tolerances or process data. These must be supplied or recorded as assumptions.",
+        "STL files contain triangles only: no units, face names, materials, tolerances or process data. These must be supplied or recorded as assumptions. Face names can travel with a binary STL as surface tags in a sidecar (docs/contracts/stl-tags.md).",
         "No automatic hole filling: open or non-manifold STL surfaces are reported, not silently closed.",
         "Self-intersection checks skip faces that share a vertex; folded neighbouring faces are not detected.",
         "Wall thickness is estimated by inward ray casts from sampled faces; it is a diagnostic, not a measurement.",

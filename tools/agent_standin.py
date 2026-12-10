@@ -14,54 +14,17 @@ Run by Agent mode, e.g. with the command line:  python3 tools/agent_standin.py
 """
 import json
 import os
-import select
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from openphysicsai import Client, JobFailed  # noqa: E402  (the repository's Python client, docs/python.md)
 
 
 def say(text):
     print(text, flush=True)
-
-
-class Mcp:
-    def __init__(self, command, args):
-        self.p = subprocess.Popen([command] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.buf = b""
-        self.next = 1
-
-    def request(self, method, params=None, timeout=120):
-        rid = self.next
-        self.next += 1
-        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
-        if params is not None:
-            msg["params"] = params
-        self.p.stdin.write(json.dumps(msg).encode() + b"\n")
-        self.p.stdin.flush()
-        deadline = time.time() + timeout
-        while True:
-            while b"\n" not in self.buf:
-                left = deadline - time.time()
-                if left <= 0:
-                    raise TimeoutError(method)
-                r, _, _ = select.select([self.p.stdout.fileno()], [], [], left)
-                if r:
-                    chunk = os.read(self.p.stdout.fileno(), 1 << 20)
-                    if not chunk:
-                        raise EOFError("the MCP server closed")
-                    self.buf += chunk
-            line, self.buf = self.buf.split(b"\n", 1)
-            resp = json.loads(line)
-            if resp.get("id") == rid:
-                return resp
-
-    def call(self, name, args):
-        r = self.request("tools/call", {"name": name, "arguments": args})
-        res = r.get("result", {})
-        return res.get("structuredContent") or {}, bool(res.get("isError"))
 
 
 def main():
@@ -72,10 +35,8 @@ def main():
         say("no MCP configuration was passed: Agent mode did not set $OPENPHYSICS_MCP_CONFIG")
         return 2
     server = json.loads(Path(cfg_path).read_text())["mcpServers"]["openphysics"]
-    mcp = Mcp(server["command"], server.get("args", []))
-    mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "agent-standin", "version": "1"}})
-    mcp.p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-    mcp.p.stdin.flush()
+    mcp = Client.command([server["command"]] + server.get("args", []), stderr=subprocess.DEVNULL, timeout=120,
+                         client_name="agent-standin", client_version="1")
     say(f"I was asked: {prompt.splitlines()[0] if prompt else '(nothing)'}")
     stl = str(ROOT / "samples" / "cantilever.stl")
     steps = [
@@ -94,26 +55,24 @@ def main():
     job = None
     for name, args, words in steps:
         say(words)
-        out, err = mcp.call(name, args)
-        if err:
-            say(f"that was refused: {json.dumps(out)[:300]}")
+        r = mcp.call(name, args, raise_error=False)
+        if not r.ok:
+            say(f"that was refused: {json.dumps(r.structured)[:300]}")
             return 1
-        value = out.get("value", out)
+        value = r.value if isinstance(r.value, dict) else {}
         job = value.get("job_id", job)
     say("I wait for the build to finish.")
-    while True:
-        out, err = mcp.call("job_status", {"job_id": job, "wait_seconds": 20})
-        value = out.get("value", out)
-        if value.get("state") in ("succeeded", "failed", "cancelled"):
-            break
+    try:
+        value = mcp.job_wait(job, poll_s=20)
+    except JobFailed as e:
+        value = e.status
     if value.get("state") != "succeeded":
         say(f"the build did not finish: {value.get('state')}")
         return 1
     res = (value.get("summary") or {}).get("results", {})
     say(f"The tip rises {res.get('tip_uz_after_cut_mm', float('nan')):.3f} mm once the part is cut off the plate "
         f"({res.get('tip_uz_before_cut_mm', float('nan')):.3f} mm while it is still on it).")
-    mcp.p.stdin.close()
-    mcp.p.wait(timeout=10)
+    mcp.close()
     return 0
 
 

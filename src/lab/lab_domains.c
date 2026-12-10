@@ -9,6 +9,7 @@
 
 #include "gas/gas.h"
 #include "gas/gas_scenario.h"
+#include "gas/gas_measure.h"
 #include "labio.h"
 
 static double now(void) {
@@ -49,10 +50,20 @@ static bool run_gas(const JsonValue *root, const char *out, bool quiet, LabRunIn
         gas_scenario_free(&sc);
         return false;
     }
+    GasMeasure *gm = NULL;
+    if (sc.measure || sc.spec.nbleeds) {
+        gm = gas_measure_create(&sc, g, err, errlen);
+        if (!gm) {
+            gas_free(g);
+            gas_scenario_free(&sc);
+            return false;
+        }
+    }
     char *hdr = gas_header_json(&sc.spec, sc.title);
     LabWriter *w = lab_create(out, hdr, err, errlen);
     free(hdr);
     if (!w) {
+        gas_measure_free(gm);
         gas_free(g);
         gas_scenario_free(&sc);
         return false;
@@ -62,13 +73,16 @@ static bool run_gas(const JsonValue *root, const char *out, bool quiet, LabRunIn
     for (int f = 0; f <= sc.frames && ok; f++) {
         double target = sc.end_time * f / sc.frames;
         while (gas_time(g) < target * (1 - 1e-12)) {
-            if (gas_step(g, target) <= 0) {
+            double dt = gas_step(g, target);
+            if (dt <= 0) {
                 snprintf(err, errlen, "gas: the step failed at t = %g s", gas_time(g));
                 ok = false;
                 break;
             }
+            if (gm) gas_measure_step(gm, g, dt);
         }
         if (!ok) break;
+        if (gm) gas_measure_frame(gm, g);
         lab_frame_begin(w, gas_time(g));
         gas_write_frame(g, w, sc.fields);
         if (!lab_frame_end(w)) {
@@ -86,9 +100,17 @@ static bool run_gas(const JsonValue *root, const char *out, bool quiet, LabRunIn
     gas_stats(g, &st);
     info->frames = lab_frames_written(w);
     info->steps = gas_steps(g);
+    char msum[1200] = "";
+    if (gm) {
+        char mpath[1024];
+        snprintf(mpath, sizeof mpath, "%s.measure.json", out);
+        char sm[1100] = "";
+        if (gas_measure_write(gm, mpath, sm, sizeof sm)) snprintf(msum, sizeof msum, ",%s", sm);
+        gas_measure_free(gm);
+    }
     snprintf(info->diagnostics, sizeof info->diagnostics,
-             "{\"end_time_s\":%.9g,\"leaves\":%d,\"cells\":%ld,\"levels\":%d,\"min_density_kg_m3\":%.6g,\"min_pressure_pa\":%.6g}", gas_time(g),
-             st.leaves, st.cells, st.levels_used, st.min_rho, st.min_p);
+             "{\"end_time_s\":%.9g,\"leaves\":%d,\"cells\":%ld,\"levels\":%d,\"min_density_kg_m3\":%.6g,\"min_pressure_pa\":%.6g%s}", gas_time(g),
+             st.leaves, st.cells, st.levels_used, st.min_rho, st.min_p, msum);
     if (!lab_close(w) && ok) {
         snprintf(err, errlen, "write error on %s", out);
         ok = false;

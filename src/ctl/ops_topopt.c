@@ -125,7 +125,7 @@ static bool topo_job_run(Job *job, void *data, char *code, size_t codelen, char 
     int threads = cpu_perf_count();
     ThreadPool *pool = pool_create(threads > 0 ? threads : 1);
     HexModel hmod = {m->nnodes, m->nelems, m->xyz, m->conn, m->elem_mat, m->nmat, m->mat, m->settings.formulation, NULL, m->elem_type};
-    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}};
+    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}, &m->cset};
     TopoProgress pr = {job, t->set.max_iter};
     SolidOptions opt = {m->settings.solver, m->settings.pcg_tol > 0 ? m->settings.pcg_tol : 1e-10, 0, 0, pool, NULL, NULL};
     t->set.progress = topo_progress;

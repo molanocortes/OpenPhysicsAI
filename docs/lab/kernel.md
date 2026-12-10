@@ -17,14 +17,18 @@ computers.
 
 ## Run it
 
-On macOS only, for now. MFEM builds on Linux too, but the kernel's `src/lab/kernel/kn_lu.c` (and 3D magnetics'
-`src/lab/magnet/spdirect.c`) solve with the sparse direct solvers of Apple's Accelerate framework, so on Linux `labrun`
-answers "the physics kernel needs macOS for now" and `make mfem` does not change that. A portable sparse solver in
-their place is open work ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md)).
+Wherever MFEM is built (`make mfem`). On macOS the kernel's symmetric systems are factorised by Apple's Accelerate;
+elsewhere, and on macOS with `OPENPHYSICS_SPARSE=builtin`, by the engine's own supernodal Cholesky (since 2026-11-07,
+[below](#without-accelerate-the-built-in-sparse-solver-2026-11-07)). That backend was verified on macOS against
+Accelerate; its first run on Linux is still to be made (it waits for the compute node or CI), so until then the
+kernel links there only when asked: `make PHYSICS_KERNEL=1` after `make mfem` (since 2026-11-08). A field that convects,
+or one with a full diffusion tensor, needs a non-symmetric LU, Accelerate's for now, so on Linux such a scenario is
+refused by name before its mesh is built (none of the nine `kernel_*` examples convects; kerneltest's K14 does), and
+so is 3D magnetics ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md)).
 
 ```bash
 make mfem                       # once per clone, if build/third_party/mfem-4.8/libmfem.a is not there: fetches and builds MFEM (BSD), see docs/THIRD_PARTY.md
-make build/labrun
+make build/labrun                # on Linux: make PHYSICS_KERNEL=1 build/labrun (above)
 build/labrun examples/lab/kernel_heated_ring.json out.lab
 build/labfilm out.lab --out pictures --field von_mises --light
 ```
@@ -194,7 +198,8 @@ vertices.
   mesh is refined: a singularity of the model there, not a strength), `max_principal_pa` and `min_principal_pa` with
   their places (the most tension and the most compression, searched the same way: what a brittle part such as glass,
   a ceramic or cast iron fails by), `max_displacement_component_m`,
-  `min_temperature_k`, `max_temperature_k`, the factor's size and the times.
+  `min_temperature_k`, `max_temperature_k`, the factor's size (`factor_mb`), `sparse_solver` (which backend
+  factorised it, and in what order) and the times.
 - `boundaries.<name>`: `faces`, `area_m2`, `reaction_n` (where something is held: the residual of the unconstrained
   system, so the reactions balance the loads to round-off), `mean_displacement_m`, `heat_in_w` (held: from the
   residual; convection and flux: from the condition), `mean_temperature_k`.
@@ -281,6 +286,220 @@ corner, side and centre nodes, and the multipliers stop at the tolerance with a 
 Assembly is the slow part on large meshes: a problem whose matrices do not change in time is assembled and factored once
 and its loads too when nothing in them varies; a coefficient that depends on a field is assembled again at every
 iteration (on hexahedra with p + 1 Gauss points a direction, on tetrahedra with MFEM's own rules).
+
+## Without Accelerate: the built-in sparse solver (2026-11-07)
+
+Every symmetric system of the kernel goes through `src/lab/magnet/spdirect.h`. Until 2026-11-07 its only backend was
+Apple's Accelerate, so the kernel linked on macOS only. The built-in backend factorises with the engine's own supernodal
+Cholesky (`src/fem/snchol`, verified by mechtest C1 and directsolvetest S1 to S5), in a nested-dissection order: by the
+unknowns' coordinates when the caller gives them (the kernel does, for its H1 spaces: `snchol_nd_nodes`, the static
+solves' order), and otherwise by the matrix's graph alone (`snchol_nd_graph`, new: recursive bisection by a level of a
+breadth-first level structure from a pseudo-peripheral vertex, George 1973 and George and Liu 1981, the separator
+numbered last). It is what Linux uses; on macOS `OPENPHYSICS_SPARSE=builtin` selects it, so that one Mac can run both.
+On Linux the kernel links only when asked, `make PHYSICS_KERNEL=1` after `make mfem`, until S7 below has passed there
+(since 2026-11-08; the note under S7).
+The variable reaches every caller of `spdirect.h`; since the review of 2026-11-07 `labrun` then refuses 3D magnetics
+before its mesh, as other systems do, and `mag3dtest` and `eddy3dtest`, which call 3D magnetics directly, are not run
+with it.
+It has no pivoting: a pivot that is not positive is refused with its equation, where Accelerate falls back to a pivoted
+LDL^T; the indefinite factorisation (`spd_factor_indefinite`, 3D induction) and the non-symmetric LU of `kn_lu.c` (a
+field that convects, or a full diffusion tensor) are refused by name. So 3D magnetics stays macOS only, and so do the
+kernel's convecting fields. The run record names what factorised its systems (`results.sparse_solver`): the backend,
+the factorisation and the order of each kind of factor the run made, so that a fall back to the graph order or to
+Accelerate's LDL^T shows (since the review of 2026-11-07; before, it named the backend selected).
+
+Criteria, written on 2026-11-07 before the built-in backend's first run and not to be changed without a dated note:
+
+- S1 the graph order (`tools/spdirecttest.c`): `snchol_nd_graph` returns a permutation, every index once, on (a) the
+  27-point pattern of a 16 x 16 x 16 grid numbered at random, (b) the same with three unknowns per node on a 10 x 10 x
+  10 grid, numbered at random by node, (c) two disjoint 8 x 8 x 8 grids in one matrix, (d) (a) with 50 more rows that
+  hold only their diagonal. On (a) and (b) its factor (snchol's nonzeros of L) is no larger than that of the grid's
+  lexicographic numbering, a band order. Its ratio to the coordinate order's factor on the same grid is printed, not
+  judged (the kernel gives coordinates; the graph order serves callers that have none).
+- S2 the solve (`tools/spdirecttest.c`): on (a) as a matrix (the grid's graph Laplacian plus 1e-2 on the diagonal) and
+  on a linear-elastic stiffness of 8 x 8 x 8 trilinear hexahedra (`hex8_stiffness`, E 1, nu 0.3, one face held), in
+  each order: the built-in solution's normwise backward error |b - A x| / (|A| |x| + |b|) (infinity norms) under 1e-13,
+  and on macOS its distance to Accelerate's solution under 1e-9 of that solution's 2-norm. The negated Laplacian, the
+  Laplacian without its shift (singular) and any call of `spd_factor_indefinite` are refused with a message and no
+  factor.
+- S3 kerneltest both ways, on this Mac: `build/kerneltest` passes every case it counts with its own criterion
+  unchanged, once on Accelerate and once with `OPENPHYSICS_SPARSE=builtin`, and the verdicts of the two runs are the same
+  case for case (K7 printed and not counted in both). On the built-in backend K14 (convection, the LU) is refused before
+  its mesh is built, by a message naming its field; that refusal is checked and printed as "K14 not run", never as a
+  pass of K14's criterion.
+- S4 the examples both ways: the nine `examples/lab/kernel_*.json` at full length through `build/labrun`. The eight that
+  do not convect (all nine, by the note below), on Accelerate and on the built-in backend: every number of
+  `OUT.lab.kernel.json` agrees, |a - b| at
+  most 1e-8 of max(|a|, M) where M is the largest magnitude of the same key in the Accelerate record (1e-6 for
+  `kernel_ball_on_block`, contact, whose Newton and multiplier counts may differ); times (keys ending `_s`, `seconds`),
+  `factor_mb` and `sparse_solver` are left out, and so are the places of extremes (keys ending `_at_m`), judged through
+  their values, since round-off breaks a tie between symmetric points; every other count equal, except that a loop
+  stopped by a tolerance (a fixed point's iterations) may take one more or one fewer. `build/labdiff` of the
+  two results: every field within 1e-8 of its largest magnitude (1e-6 for the contact case). `kernel_heated_ring`
+  (convection) is refused on the built-in backend with the message of S3.
+  Note 2026-11-07, before S4's first run, after reading the record of `kernel_busbar_joule` from the af54646 build:
+  `solver.last_change` and `solver.last_relative_change` are the fixed point's last update, the difference of two
+  nearly equal iterates (1.1e-9 K beside 424 K there), which round-off moves by far more than 1e-8 of itself. They are
+  printed and not judged; the fixed point is judged by `solver.converged` (equal) and its iterations (one more or one
+  fewer, as above). Nothing else of S4 changes.
+  Note 2026-11-07, after S4's first run, which failed as written in three places, none of them a difference between the
+  two solvers: (i) `kernel_c_ring`'s frames differed by 3.84e-8 of the von Mises field's largest value, 1 Pa on a
+  value near 1.1e7 Pa: one step of single precision, in which the frames are stored (`src/lab/labio.h`), and the
+  af54646 build's own two runs differ by one such step in another field of the same example; (ii)
+  `kernel_glass_quench`'s and (iii) `kernel_heated_ring`'s reactions, every one of them round-off (1e-11 N and 1e-8 N
+  on bodies held only against rigid motion and loaded by heat alone, whose reactions are zero), so that M, their
+  largest, is round-off too; the af54646 build's own two runs scatter them by up to 14 %. And the premise about
+  `kernel_heated_ring` was wrong: its "convection" is a boundary's heat transfer coefficient, not a convecting field,
+  so it is symmetric and was compared like the other eight; no example has a convecting field, and the refusal is
+  checked by S3 alone. Amended from this date, the first run's verdicts kept beside the new ones: a frame passes within
+  2^-23 (1.2e-7) of its field's largest magnitude, one single-precision step (1e-6 still for contact); a reaction or a
+  contact force (`reaction_n`, `force_n`) is judged against the larger of M and its boundary's area times the body's
+  largest von Mises stress, the force that boundary carries at the body's peak stress. The records' 1e-8 and every
+  other rule stand, and S5 covers all nine.
+  Note 2026-11-07, at the package's review, before the comparison was judged again on the kept results (`--reuse`, no
+  new run of the examples): two narrowings, applied to S4 as written and as amended, and so to S6, which judges by S4's
+  comparison. (i) "The same key" is read as the same place in the record with its list indices taken together
+  (`series.*.integral.T`, `boundaries.wall.reaction_n.*`), not as the last name alone, which the first run used: there
+  unrelated quantities shared one scale (a time series' `integral.T`, near 1e-3 K m^3, was judged against probe
+  temperatures near 1e3 K, and the contact's count of points, 625, against far larger numbers also named `points`), so
+  that 1e-8 could not fail on them. (ii) The floor of the reactions is kept only where its reason holds: a boundary's
+  `reaction_n` or `force_n` is judged against its area times the body's largest von Mises stress only where that
+  boundary's largest component in the first record is below 1e-6 of that product, a reaction that is itself round-off;
+  every other reaction is judged against max(|a|, M) as written. In the kept records the reactions that carry a load
+  are 5.7e-5 (`kernel_ball_on_block`'s symmetry planes) to 2.4e-2 (`kernel_c_ring`) of that product, and the round-off
+  ones of `kernel_glass_quench` and `kernel_heated_ring` 1e-15 to 5e-14 of it; the amendment above applied the floor
+  to every reaction, which let one that carries a load differ by up to 8e-6 of itself (`kernel_bracket_a_plain`'s
+  wall), and by up to 1.7e-2 of itself with contact. Both narrowings tighten the comparison; nothing else changes.
+- S5 the factor's size: on each of those eight examples the built-in factor (8 bytes a stored double of L, padding
+  included) at most 3 times Accelerate's (`factor_mb`, its `factorSize_Double`). Factor and solve times of both are
+  printed, not judged.
+- S6 unchanged on Accelerate: the default backend's kerneltest output and the eight records equal those of a build of
+  af54646 in every number but times (the kernel only passes coordinates that Accelerate does not read). A number in
+  which two runs of the af54646 build already differ is judged by S4's tolerance instead, and that spread is printed.
+  Note 2026-11-07, after S6's first run, which failed as written on three of the nine examples: Accelerate does not
+  repeat itself bit for bit. One matrix of 13 824 and one of 32 768 unknowns, each factorised and solved six times in
+  one process by the same code, gave six different solutions; the two af54646 runs differ from each other in 22 to
+  2458 numbers of each example's record. Two runs cannot name every number that scatters: in `kernel_fuel_rod`,
+  `kernel_ball_on_block` and `kernel_glass_quench` the new build differed from both af54646 runs in numbers on which
+  those two happened to agree, by 2e-15, 9e-12 and 6e-9 of their scale. Amended from this date: every number is judged
+  by S4's tolerance (as amended above), against each af54646 run, and the af54646 runs' own difference is printed
+  beside it; in kerneltest's printed output, every line that differs must differ only in digits that two af54646 runs
+  also leave unequal, or in numbers that are round-off by their own criterion (an error or an imbalance under 1e-9).
+- S7 Linux, waiting for the Surface node or CI (not run on 2026-11-07): with `make mfem`, `build/kerneltest` and
+  `build/labrun` link without Accelerate (libmfem.a and the C++ runtime only); kerneltest passes every case but K14,
+  which is refused by name; `labrun examples/lab/kernel_cantilever.json` runs; 3D magnetics answers that it needs
+  macOS. What this Mac can check of it: the non-Apple branches of `spdirect.c` and `kn_lu.c` compile with
+  `-DSPDIRECT_NO_ACCELERATE`, and `make -n UNAME=Linux` prints a kerneltest link line with `libmfem.a`, without
+  `Accelerate`. For the run there (the review of 2026-11-07): on a Linux clone where `make mfem` has run, `lab.mk`
+  adds the kernel, `libmfem.a` and the C++ runtime to every core program, where before 2026-11-07 MFEM was ignored off
+  macOS; a kernel that does not compile or link there stops the whole build, not the kernel alone. So the run builds
+  plain `make` first, then the kernel's tests.
+  Note 2026-11-08, at the fix of the review's findings, before S7 has run: the risk the note above names is removed
+  instead of worked around. Off macOS `lab.mk` adds the kernel, `libmfem.a` and the C++ runtime only when
+  `PHYSICS_KERNEL=1` is given as well (`build/gen/lab_backends.h` sets `OPENPHYSICS_HAS_MFEM` by the same rule), so a
+  Linux clone with MFEM built keeps building its headless programs as before 2026-11-07, and a kernel scenario there
+  says "build MFEM first (make mfem), then make PHYSICS_KERNEL=1". The run there is `make mfem`, then `make
+  PHYSICS_KERNEL=1 build/kerneltest build/labrun` (and `make PHYSICS_KERNEL=1 test-lab3d`, which runs kerneltest only
+  with it; the variable goes on every make there, since a plain `make` relinks without the kernel); what S7 judges
+  does not change. When S7 has passed, the gate goes and the kernel links wherever MFEM is
+  built, as on macOS.
+
+Results of 2026-11-07, on this Mac (M2, 8 GB) at background priority with a load average of 7 to 10 from other
+sessions; branch improve/kernel-portable-solver, compared with a build of af54646:
+
+- S1 passed on its first run: a permutation on (a) to (d); entries of L on the 16^3 grid 634 631 by the graph order,
+  1 052 416 by the lexicographic band order, 538 239 by coordinates (graph / coordinates 1.18); with three unknowns a
+  node 762 198, 905 100 and 624 507 (1.22), a node's unknowns kept together. The order of the 4096 unknowns took 0.06 s.
+- S2 passed on its first run: backward errors 2.8e-16 to 1.2e-15; distance to Accelerate's solution 1.3e-15 and
+  2.7e-15 (Laplacian, by coordinates and by graph), 4.9e-15 and 5.3e-15 (elasticity); factors 1.00 to 1.23 times
+  Accelerate's. The negated and the singular Laplacian (a pivot of -9.2e-13 against a diagonal of 11) and
+  `spd_factor_indefinite` were refused with their messages.
+- S3 passed: every counted verdict the same on both backends (24 of them), K14 refused before its mesh with no result
+  file. Every physical number kerneltest prints is the same to the digits it prints; the lines that differ hold
+  round-off (K4's stress-free block 3.7e-6 against 4.0e-6 Pa, K6's L2 error 1.406e-15 against 1.422e-15 m, K21's axial
+  stress around 1e-4 Pa). Accelerate 278.7 s and a peak memory footprint of 2.37 GB; built-in 1208.6 s and 4.51 GB
+  (K9's cubic brackets have the largest factors: 1.5 and 2.4 GB built-in in their examples below).
+- S4 failed as written in the three places of the note above and passed as amended. S5 passed on all nine. S6 failed
+  as written on three examples and passed as amended (its note). Per example (`tools/kernel_backends.py`, records in
+  `build/kernel_backends.json` of the run; the worst differences as judged again at the review on the same results,
+  `build/kernel_backends-review.json`, by the narrowed comparison of its note):
+
+| Example | records, worst difference | frames (labdiff) | factor, MB: Accelerate / built-in | factor and solve, s: Accelerate / built-in | two af54646 runs, worst difference |
+|---|---|---|---|---|---|
+| `kernel_ball_on_block` (contact) | 1.6e-11 | 0 | 162.6 / 179.4 (1.10) | 11.0 / 38.6 | 1.7e-11 |
+| `kernel_bracket_a_plain` | 2.0e-11 | 2.8e-9 | 802.2 / 1527.9 (1.90) | 16.1 / 150.5 | 2.0e-12 |
+| `kernel_bracket_b_chamfer` | 4.2e-12 | 2.3e-11 | 1095.7 / 2383.4 (2.18) | 28.5 / 331.7 | 5.5e-13 |
+| `kernel_busbar_joule` | 1.7e-11 | 0 | 1.1 / 1.4 (1.30) | 29.7 / 27.0 | 4.0e-13 |
+| `kernel_c_ring` | 6.6e-11 | 3.8e-8 | 428.2 / 833.8 (1.95) | 7.2 / 52.1 | 5.8e-12 |
+| `kernel_cantilever` | 8.4e-11 | 7.5e-10 | 8.0 / 10.0 (1.24) | 0.12 / 0.28 | 3.3e-11 |
+| `kernel_fuel_rod` | 6.4e-15 | 0 | 0.9 / 1.4 (1.50) | 0.15 / 0.23 | 1.6e-15 |
+| `kernel_glass_quench` | 5.4e-9 | 6.9e-9 | 109.0 / 117.5 (1.08) | 10.0 / 20.0 | 4.8e-9 |
+| `kernel_heated_ring` | 7.0e-12 | 8.5e-14 | 514.2 / 1253.6 (2.44) | 14.2 / 179.4 | 2.9e-12 |
+
+  The built-in factor is larger (the coordinate order is a plane-cut dissection, Accelerate's METIS a graph
+  partitioner) and its dense kernels are the engine's own C, not Accelerate's BLAS: the large cubic and quadratic
+  parts factorise 7 to 12 times slower here. In kerneltest the af54646 build's own two runs differ in 13 printed
+  lines, all of them round-off; the new build on Accelerate differs from them only in such lines (one more: K21's
+  axial stress at 10 s and 20 mm, -2.22e-4 against -2.17e-4 Pa, round-off by K21's own criterion, 1e-6 of 343 MPa).
+- The review of 2026-11-07 (its note under S4). The kept results of the nine examples, judged again by the narrowed
+  comparison without a new run (`tools/kernel_backends.py --reuse --work build/kb`, `build/kernel_backends-review.json`):
+  every amended verdict of S4, S5 and S6 passes. The worst record differences grew where a scale had been shared
+  (`kernel_busbar_joule` 5.3e-12 to 1.7e-11, `kernel_bracket_a_plain` 1.2e-11 to 2.0e-11, `kernel_c_ring` 4.8e-11 to
+  6.6e-11; the table above gives the new figures) and are unchanged elsewhere; the reactions of `kernel_glass_quench`
+  and `kernel_heated_ring` are the only ones floored, every reaction that carries a load is judged against its own
+  boundary's largest. As written, the same verdicts fail as before (S4 on those two examples' reactions, which are
+  now up to 60 times their own scale apart, and on `kernel_c_ring`'s frames; S6 on three examples). Then, with the
+  review's build (the record naming what factorised, 3D magnetics refused on the built-in backend):
+  `kernel_cantilever`, `kernel_fuel_rod` and `kernel_ball_on_block` ran again on both backends and on the af54646
+  build (`build/kernel_backends-review-run.json`), every amended verdict passing, worst record differences 9.2e-11,
+  5.2e-15 and 1.6e-11; the built-in records and frames identical in every number but times to the kept ones; and
+  `sparse_solver` reads "Accelerate: Cholesky, METIS order" and "built-in: supernodal Cholesky, nested dissection by
+  the unknowns' coordinates". `labrun` with `OPENPHYSICS_SPARSE=builtin` refused `pm_motor_3d`, `pm_motor_3d_drive`
+  and `induction_gear` before their mesh, within 0.5 s and without a result file; `eddy3dtest`, which calls 3D
+  magnetics directly and is not meant for the variable, stopped at I1 on the refused indefinite factorisation, exit 1
+  in 42 s, as the review had found. `build/kerneltest` on Accelerate
+  passed in 307.1 s with a peak memory footprint of 2.37 GB, K14 (Accelerate's LU) among its passes, every verdict
+  as before and its printed lines different only in round-off (as in S6's note); `tools/spdirect_noaccel.py` passed 5
+  of 5 again. kerneltest on the built-in backend was not run again: the review changes no number it computes there.
+- S7, the part this Mac can check, passed: the non-Apple branches of `spdirect.c` and `kn_lu.c` compile with
+  `-DSPDIRECT_NO_ACCELERATE`, without a warning and with no Accelerate symbol in their objects; `make -n UNAME=Linux
+  build/kerneltest` links `kernel.o`, `kn_lu.o`, `spdirect.o`, `libmfem.a`, `-lstdc++` and `-lm`, and no
+  Accelerate, Metal or 3D magnetics; `make -n UNAME=Linux test-lab3d` runs `magnet3dtest` and `kerneltest`. Since
+  the gate of 2026-11-08 (the note under S7) those two lines need `PHYSICS_KERNEL=1` as well, and print the same
+  with it; without it the kerneltest line has `kn_scenario.o` and `spdirect.o` but no kernel object, no `libmfem.a`
+  and no `-lstdc++`, and `test-lab3d` runs `magnet3dtest` alone. The Linux build and run themselves have not been
+  made: they wait for the Surface node or CI (`make mfem`, then `make PHYSICS_KERNEL=1 build/kerneltest build/labrun`,
+  `./build/kerneltest`, `./build/labrun examples/lab/kernel_cantilever.json out.lab`, and `python3
+  tools/kernel_backends.py` there, which then compares the built-in backend with itself).
+- Beyond S7 as written (not a criterion; added on 2026-11-07 when the run was resumed after a usage limit): those two
+  non-Apple objects linked into `spdirecttest` and `labrun` on this Mac, so that the code a Linux build compiles is
+  run here (`python3 tools/spdirect_noaccel.py`, 32 s at background priority). `spdirecttest` passed without
+  Accelerate (it said so: S1 and S2 on the built-in backend alone); `kernel_cantilever` (elasticity) and
+  `kernel_fuel_rod` (the scenario's own fields, in time) gave records equal in all 46 and 133 numbers but times, and
+  frames with a largest relative difference of 0, to `build/labrun` with `OPENPHYSICS_SPARSE=builtin`, which runs the
+  same code chosen at run time; kerneltest's K14 scenario was refused before its mesh with the Linux message ("needs
+  macOS for now") and no result file. Its expectation of identical numbers was first seen in an exploratory run the
+  same day, so it confirms and does not test a prediction. It does not replace the Linux run: the compiler, the C
+  library and the processor there are another system's.
+- The fix of the review's findings, 2026-11-08, on this Mac at background priority. No criterion changed. (i)
+  `tools/kernel_backends.py` excused more than S4 says: the contact's `factorizations` beside its Newton and
+  multiplier counts, and one more or one fewer on any key named `iterations` or `iterations_max`. It now excuses only
+  `results.contact.newton_iterations` and `multiplier_updates`, and the fixed point's `solver.iterations_max`. The
+  kept results judged again (`--reuse --keep --work build/kb`, `build/kernel_backends-fix.json`): every verdict as at
+  the review, as written and as amended, the log different only in the contact's factorizations (4 against 4) moving
+  from "not judged" to judged; no first run had them unequal. Three examples ran again with the fixed build on both
+  backends and on the af54646 build (`build/kernel_backends-fix-run.json`): `kernel_ball_on_block`,
+  `kernel_cantilever` and `kernel_fuel_rod` pass every amended verdict, worst record differences 1.6e-11, 8.6e-11 and
+  5.2e-15. (ii) `kn_lu_available`, which kerneltest calls since this package, lived in `kn_lu.c`, linked only with
+  MFEM, so `build/kerneltest` no longer linked in a clone without MFEM; it now lives in `spdirect.c`, part of every
+  build, with the same two messages under the same gate. kerneltest linked from the commands `make -n
+  MFEM_DIR=/nonexistent` prints, with no kernel object and no `libmfem.a` (and refused each case it was asked, "build
+  MFEM first"); with MFEM, `kerneltest K14` passed on Accelerate (root-mean-square error 2.509e-6, as before) and was
+  refused by name with `OPENPHYSICS_SPARSE=builtin` ("K14 not run"); `spdirecttest` passed with output equal but for
+  times; `spdirect_noaccel.py` passed 5 of 5; `mag3dtest`, `eddy3dtest` and `motor3dtest` linked again. (iii) The
+  Linux gate of the note under S7: `make -n UNAME=Linux build/kerneltest` prints no kernel object, `libmfem.a` or
+  `-lstdc++` without `PHYSICS_KERNEL=1`, and the line of S7's Mac part with it. `make test-quick` (QUICK_JOBS=2,
+  through the wave's limiter) passed all 33 steps in 264 s (`build/test-quick-fix.log`).
 
 ## Not yet
 

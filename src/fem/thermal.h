@@ -1,4 +1,4 @@
-/* thermal.h - transient heat conduction on hexahedral (hex8) meshes
+/* thermal.h - transient heat conduction on hexahedral (hex8) and tetrahedral (tet4, tet10) meshes
  *
  * Solves the enthalpy form of the energy balance
  *     d(rho h)/dt = div(K grad T) + q,      q_flux = -K grad T
@@ -7,7 +7,12 @@
  *   - boundary faces with heat flux, convection h (T - Ta) or radiation eps sigma (T^4 - Ta^4),
  *   - volumetric sources per element and a moving Gaussian source (power, radius, absorption depth, timed path).
  * Time integration: theta method (theta = 1 backward Euler, 0.5 Crank-Nicolson; both unconditionally stable for the
- * linear problem), lumped (row-sum) or consistent capacity; dt <= 0 solves the steady state.
+ * linear problem), lumped (row-sum; HRZ diagonal scaling on tet10) or consistent capacity; dt <= 0 solves the steady state.
+ *
+ * Elements (ThermalModel.elem_type): the 8-node hexahedron of the voxel meshes, and the 4-node and 10-node tetrahedra of
+ * tet.h with their curved six-node faces. One solver serves all three; the element kinds differ only in their shape
+ * functions, quadrature rules and lumping, described in thermal.c. Advection and open faces are implemented on
+ * hexahedra only.
  *
  * Constitutive evaluation (THERMAL_PROP_QUADRATURE, the default): the conductivity tensor is evaluated at every Gauss
  * point from the temperature interpolated there, so a temperature-dependent or anisotropic conductivity is integrated
@@ -43,6 +48,7 @@
 #include <stddef.h>
 
 #include "../threads.h"
+#include "cmap.h"
 
 #define THERMAL_SIGMA 5.670374419e-8 /* Stefan-Boltzmann constant, W/(m^2 K^4) */
 #define THERMAL_DH_MIN 1e-9          /* K: below this temperature change the secant capacity falls back to dH/dT */
@@ -92,10 +98,18 @@ typedef enum { THERMAL_FLUX = 0, THERMAL_CONVECTION = 1, THERMAL_RADIATION = 2, 
 
 typedef struct ThermalFace {
     int elem;
-    unsigned char face; /* hex8 local face 0..5 */
+    unsigned char face; /* hex8 local face 0..5; on a tetrahedron the local face 0..3, opposite corner `face` (tet.h) */
     unsigned char kind; /* ThermalFaceKind */
     double value;       /* flux W/m^2 into the body | h W/(m^2 K) | emissivity | unused (open) */
     double ambient;     /* K, for convection and radiation; the temperature of entering fluid (open) */
+    /* values that vary over the face (flux and convection only; NULL: value and ambient hold over the whole face), owned
+     * by the caller, at the np points of the face's own rule (thermal_face_points gives them in order): there the flux or
+     * the coefficient is value * point[p] and the ambient point[np + p] (K). On a hexahedral face np = 4 and p = 2 gs + gt
+     * is the point (s, t) = ((2 gs - 1), (2 gt - 1)) / sqrt(3) of the bilinear map through the face's corners
+     * HEX8_FACE_NODES[face][q] at (s, t) = (-1,-1), (1,-1), (1,1), (-1,1): the 2 x 2 rule every hexahedral face integral
+     * of this solver uses. On a tetrahedral face np = 16 (TET4) or 36 (TET10), the collapsed Gauss rule of
+     * thermal_tet_rule. A constant point[] gives the constant face exactly; value stays the multiplier a schedule scales. */
+    const double *point;
 } ThermalFace;
 
 /* Gaussian surface source with exponential absorption:
@@ -123,7 +137,7 @@ typedef struct ThermalInterfaceNode {
 typedef struct ThermalModel {
     int nnodes, nelems;
     const double *xyz;           /* 3*nnodes (m) */
-    const int *conn;             /* 8*nelems */
+    const int *conn;             /* 8*nelems (hex8), 4 or 10 per element for tetrahedra (elem_type) */
     const int *elem_mat;         /* nelems, NULL: material 0 */
     int nmat;
     const ThermalMaterial *mat;
@@ -156,6 +170,18 @@ typedef struct ThermalModel {
      * BiCGSTAB/ILU(0) instead of conjugate gradients. The velocity may change between steps. */
     const double *velocity;
     const unsigned char *advect;
+    /* Trailing on purpose (designated and positional initialisers stay valid). The element type of tet.h's SolidElemType:
+     * 0 (the default) the 8-node hexahedron, SOLID_ELEM_TET4 (1) or SOLID_ELEM_TET10 (2) the tetrahedra, conn then holding
+     * 4 or 10 nodes per element in tet.h's order and ThermalFace.face the tetrahedral local face. Advection (velocity,
+     * open faces) is refused on tetrahedra. */
+    int elem_type;
+    /* Trailing on purpose. Ties of cyclic periodicity (cmap.h, read as scalars: R is ignored): T of the tied node =
+     * sum w T of its masters. A tied node carries no unknown: element matrices touching it are folded onto its masters
+     * (T^T A T), so the system stays symmetric positive definite, and its temperature follows them after every solve. A
+     * tied node may not carry a prescribed temperature (hold its masters instead). 0 ties (the default): the solver runs
+     * exactly as before. Not combined with interfaces or advection. */
+    int ntie;
+    const CmapTie *ties;
 } ThermalModel;
 
 enum { THERMAL_MAX_GROUPS = 32 };
@@ -185,9 +211,24 @@ typedef struct ThermalOptions {
      * THERMAL_STAB_NONE: plain Galerkin (oscillates when the cell Peclet number u h / (2 alpha) exceeds 1; for comparison). */
     int advection_stabilization;
     ThreadPool *pool;
+    /* the solver of the symmetric systems (advected ones always use BiCGSTAB/ILU(0)); ThermalLinearSolver below */
+    int linear_solver;
 } ThermalOptions;
 
 enum { THERMAL_STAB_SUPG = 0, THERMAL_STAB_NONE = 1 };
+
+/* THERMAL_LINEAR_AUTO (default), for systems of at least THERMAL_AMG_MIN_EQUATIONS equations (smaller ones: Jacobi):
+ *   conjugate gradients with smoothed-aggregation multigrid (amg.h) for a steady solve, and for a transient step whose
+ *   matrix is the one the kept hierarchy was built from (a fixed step of a linear problem); otherwise Jacobi first, and
+ *   when it needs more than THERMAL_JACOBI_PROBE iterations the solve continues from its iterate with multigrid.
+ *   Capacity-dominated transient steps stay with Jacobi, which converges in tens of iterations there.
+ * THERMAL_LINEAR_JACOBI, THERMAL_LINEAR_AMG: conjugate gradients with that preconditioner.
+ * THERMAL_LINEAR_DIRECT: sparse Cholesky in a nested-dissection order of the nodes, refused above 60 million factor
+ *   entries.
+ * A multigrid hierarchy or a factor is kept while the assembled matrix stays the same to the bit (a linear transient of
+ * fixed step, the iterations of a linear steady solve) and rebuilt when it changes. */
+typedef enum { THERMAL_LINEAR_AUTO = 0, THERMAL_LINEAR_JACOBI, THERMAL_LINEAR_AMG, THERMAL_LINEAR_DIRECT } ThermalLinearSolver;
+enum { THERMAL_AMG_MIN_EQUATIONS = 5000, THERMAL_JACOBI_PROBE = 100 };
 
 /* why a step failed: decides whether a smaller step can help */
 typedef enum {
@@ -226,7 +267,7 @@ typedef struct ThermalStepStats {
      * divergence_energy: advection + inflow - (enthalpy_inflow - enthalpy_outflow): zero for a solenoidal velocity
      *                   that does not cross closed walls, so it measures the mass-conservation error of the field */
     double advection_energy, inflow_energy, enthalpy_inflow, enthalpy_outflow, divergence_energy;
-    const char *linear_method; /* "pcg/jacobi" or "bicgstab/ilu0" */
+    const char *linear_method; /* "pcg/jacobi", "pcg/amg", "sparse cholesky" or "bicgstab/ilu0" (the last solve's) */
     /* per-group energies of the step (J; W for a steady solve), when the model carries group labels */
     double group_stored[THERMAL_MAX_GROUPS], group_source[THERMAL_MAX_GROUPS];
     double group_boundary[THERMAL_MAX_GROUPS], group_prescribed[THERMAL_MAX_GROUPS];
@@ -240,6 +281,18 @@ typedef struct ThermalStepStats {
     double source_scale;
     double seconds;
     double seconds_assembly, seconds_solve, seconds_energy;
+    /* (trailing) the linear solves of the step: multigrid hierarchies built and factorisations done in it, the time they
+     * took (part of seconds_solve), and the last hierarchy's levels and operator complexity */
+    int amg_setups, factorizations;
+    double seconds_setup;
+    int amg_levels;
+    double amg_operator_complexity;
+    /* gross heat of every face group and node group (J; W for a steady solve): what entered the body through it and
+     * what left it (both positive); group_boundary and group_prescribed are their differences */
+    double group_boundary_in[THERMAL_MAX_GROUPS], group_boundary_out[THERMAL_MAX_GROUPS];
+    double group_prescribed_in[THERMAL_MAX_GROUPS], group_prescribed_out[THERMAL_MAX_GROUPS];
+    bool nonlinear;     /* the step iterated on a temperature-dependent property, a latent heat or radiation */
+    double last_change; /* K: the largest temperature correction of the last iteration (the convergence measure) */
 } ThermalStepStats;
 
 typedef struct ThermalSolver ThermalSolver;
@@ -291,3 +344,22 @@ double thermal_theta(const ThermalSolver *s);
  * with T0 as the initial guess. Loads, activity and prescribed values may change between calls. */
 bool thermal_step(ThermalSolver *s, const ThermalModel *m, const double *T0, double *T1, double t, double dt, ThermalStepStats *st, char *err,
                   size_t errlen);
+
+/* ---- inspection, for verification ---------------------------------------------------------------------------------- */
+
+/* the quadrature rule the tetrahedral path integrates with: the volume rule of elem_type (face false; points as volume
+ * coordinates L0..L3, weights summing to 1/6) or its face rule (face true; barycentrics in L[0..2], L[3] = 0, weights
+ * summing to 1/2). Returns the number of points (at most 36), 0 for hex8 or an unknown type. */
+int thermal_tet_rule(int elem_type, bool face, double (*L)[4], double *w);
+/* the integrals of element e for unit properties, exactly as the solver forms them: the Laplacian K and the consistent
+ * capacity M (npe x npe, row-major), the lumped capacity weights ML (row sums for hex8 and tet4, HRZ for tet10) and the
+ * row sums RS (the integral of each shape function), each may be NULL. Returns npe, 0 for an inverted element. */
+int thermal_element_matrices(const ThermalModel *m, int e, double *K, double *M, double *ML, double *RS);
+/* area of boundary face `face` of element e as the face integrals see it (the curved six-node face of tet10) */
+double thermal_face_area(const ThermalModel *m, int e, int face);
+enum { THERMAL_FACE_MAX_POINTS = 36 };
+/* the points at which a boundary face is integrated, in the order of ThermalFace.point: the 2 x 2 Gauss points of a
+ * hexahedral face, the 4 x 4 (TET4) or 6 x 6 (TET10, on the curved face) collapsed Gauss points of a tetrahedral one.
+ * x: their positions (m); wa: weight times area element (m^2), which sum to the face's area. Returns their number (at
+ * most THERMAL_FACE_MAX_POINTS), 0 for an unknown element type, element or face. */
+int thermal_face_points(const ThermalModel *m, int e, int face, double (*x)[3], double *wa);

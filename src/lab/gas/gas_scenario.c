@@ -63,6 +63,8 @@ static int boundary_kind(const char *s) {
     if (!strcmp(s, "outflow")) return GAS_OUTFLOW;
     if (!strcmp(s, "wall")) return GAS_WALL;
     if (!strcmp(s, "axis")) return GAS_AXIS;
+    if (!strcmp(s, "reservoir")) return GAS_RESERVOIR;
+    if (!strcmp(s, "ambient")) return GAS_AMBIENT;
     return -1;
 }
 
@@ -108,10 +110,48 @@ bool gas_scenario_parse(const JsonValue *root, GasScenario *sc, char *err, size_
     for (int k = 0; k < 4; k++) {
         int b = boundary_kind(json_get_str(bc, SIDES[k], s->axisymmetric && k == 2 ? "axis" : "outflow"));
         if (b < 0) {
-            snprintf(err, errlen, "boundaries.%s is inflow, outflow, wall or axis", SIDES[k]);
+            snprintf(err, errlen, "boundaries.%s is inflow, outflow, wall, axis, reservoir or ambient", SIDES[k]);
             return false;
         }
         s->boundary[k] = b;
+    }
+    /* the room behind ambient sides (gas.h, GAS_AMBIENT): a state at rest, required when a side is ambient */
+    bool any_amb = false;
+    for (int k = 0; k < 4; k++) any_amb |= s->boundary[k] == GAS_AMBIENT;
+    const JsonValue *amb = json_get(root, "ambient");
+    if (any_amb || amb) {
+        if (!amb) {
+            snprintf(err, errlen, "ambient: a state at rest (pressure_pa, density_kg_m3 or temperature_k, gamma) is required by ambient sides");
+            return false;
+        }
+        if (!read_state(amb, s->gas_constant, &s->ambient, err, errlen, "ambient")) return false;
+        if (s->ambient.u != 0 || s->ambient.v != 0) {
+            snprintf(err, errlen, "ambient: the room is at rest (no velocity_m_s, or mach 0)");
+            return false;
+        }
+    }
+    /* the room in time (gas.h, GasSpec.nramp; GOALS.md G19 step 11): knots from the ambient's own state, log-linear in
+     * time between them; without this key the room is the ambient at every time */
+    const JsonValue *ramp = json_get(root, "ambient_ramp");
+    if (ramp) {
+        const JsonValue *rt = json_get(ramp, "time_s"), *rp = json_get(ramp, "pressure_pa"), *rr = json_get(ramp, "density_kg_m3");
+        size_t n = json_len(rt);
+        if (!any_amb || n < 2 || n > GAS_MAX_RAMP || json_len(rp) != n || json_len(rr) != n || !json_get_numbers(rt, s->ramp_t, n) ||
+            !json_get_numbers(rp, s->ramp_p, n) || !json_get_numbers(rr, s->ramp_rho, n)) {
+            snprintf(err, errlen, "ambient_ramp: time_s, pressure_pa and density_kg_m3 (2 to %d knots each, the first the ambient's own "
+                     "pressure and density) with an ambient side", GAS_MAX_RAMP);
+            return false;
+        }
+        for (size_t k = 0; k < n; k++)
+            if (!(s->ramp_t[k] >= 0) || (k > 0 && !(s->ramp_t[k] > s->ramp_t[k - 1])) || !(s->ramp_p[k] > 0) || !(s->ramp_rho[k] > 0)) {
+                snprintf(err, errlen, "ambient_ramp: times from 0 on and increasing, pressures and densities above 0");
+                return false;
+            }
+        if (fabs(s->ramp_p[0] / s->ambient.p - 1.0) > 1e-12 || fabs(s->ramp_rho[0] / s->ambient.rho - 1.0) > 1e-12) {
+            snprintf(err, errlen, "ambient_ramp: the first knot is the ambient's own pressure and density");
+            return false;
+        }
+        s->nramp = (int)n;
     }
     const JsonValue *fs = json_get(root, "freestream");
     if (fs) {
@@ -171,10 +211,114 @@ bool gas_scenario_parse(const JsonValue *root, GasScenario *sc, char *err, size_
         }
         s->nbodies++;
     }
+    bool any_res = false;
+    for (int k = 0; k < 4; k++) any_res |= s->boundary[k] == GAS_RESERVOIR;
+    const JsonValue *res = json_get(root, "reservoir");
+    if (any_res || res) {
+        double p0 = json_get_num(res, "pressure_pa", -1), T0 = json_get_num(res, "temperature_k", -1);
+        s->res_gamma = json_get_num(res, "gamma", 1.4);
+        if (!(p0 > 0) || !(T0 > 0) || !(s->res_gamma > 1.0 && s->res_gamma < 3.0) || !(s->gas_constant > 0)) {
+            snprintf(err, errlen, "reservoir: pressure_pa, temperature_k (totals) and gamma, and gas_constant_j_kgk, are required");
+            return false;
+        }
+        s->res_p0 = p0;
+        s->res_rho0 = p0 / (s->gas_constant * T0);
+    }
+    const JsonValue *prof = json_get(root, "initial_profile");
+    if (prof) {
+        const JsonValue *px = json_get(prof, "x_m"), *py = json_get(prof, "y_max_m"), *pm = json_get(prof, "mach");
+        size_t n = json_len(px);
+        if (!(s->res_p0 > 0) || n < 2 || n > 256 || json_len(py) != n || json_len(pm) != n || !json_get_numbers(px, s->prof_x, n) ||
+            !json_get_numbers(py, s->prof_y, n) || !json_get_numbers(pm, s->prof_M, n)) {
+            snprintf(err, errlen, "initial_profile: x_m, y_max_m and mach (2 to 256 each, x increasing) with a reservoir");
+            return false;
+        }
+        for (size_t k = 1; k < n; k++)
+            if (!(s->prof_x[k] > s->prof_x[k - 1])) {
+                snprintf(err, errlen, "initial_profile.x_m must increase");
+                return false;
+            }
+        s->nprof = (int)n;
+    }
+    const JsonValue *bls = json_get(root, "bleeds");
+    for (size_t i = 0; bls && i < json_len(bls); i++) {
+        if (s->nbleeds == GAS_MAX_BLEEDS) {
+            snprintf(err, errlen, "at most %d bleeds", GAS_MAX_BLEEDS);
+            return false;
+        }
+        const JsonValue *b = json_at(bls, i);
+        GasBleed *bl = &s->bleeds[s->nbleeds];
+        double v[4];
+        bl->body = (int)json_get_int(b, "body", 0);
+        if (!json_get_numbers(json_get(b, "box_m"), v, 4) || bl->body < 0 || bl->body >= s->nbodies) {
+            snprintf(err, errlen, "bleeds[%zu]: body (an index into bodies) and box_m [x0, y0, x1, y1] are required", i);
+            return false;
+        }
+        bl->x0 = v[0], bl->y0 = v[1], bl->x1 = v[2], bl->y1 = v[3];
+        bl->mass_flux = json_get_num(b, "mass_flux_kg_m2s", 0);
+        sc->bleed_flow[s->nbleeds] = json_get_num(b, "mass_flow_kg_s", 0);
+        bl->t0 = json_get_num(b, "temperature_k", -1);
+        bl->gamma = json_get_num(b, "gamma", 1.4);
+        bl->gas_constant = json_get_num(b, "gas_constant_j_kgk", s->gas_constant);
+        bl->angle = json_get(b, "angle_deg") ? json_get_num(b, "angle_deg", 0) * M_PI / 180 : NAN;
+        if (!(bl->t0 > 0) || !(bl->gamma > 1) || !(bl->gas_constant > 0) || (!(bl->mass_flux > 0) && !(sc->bleed_flow[s->nbleeds] > 0))) {
+            snprintf(err, errlen, "bleeds[%zu]: temperature_k (total), gamma, gas_constant_j_kgk and mass_flux_kg_m2s or mass_flow_kg_s are required", i);
+            return false;
+        }
+        s->nbleeds++;
+    }
+    const JsonValue *me = json_get(root, "measure");
+    if (me) {
+        sc->measure = true;
+        sc->ambient_pa = json_get_num(me, "ambient_pressure_pa", s->initial.p);
+        const JsonValue *pl = json_get(me, "planes_x_m");
+        for (size_t i = 0; pl && i < json_len(pl) && i < 16; i++) {
+            const JsonValue *v = json_at(pl, i);
+            if (!v || v->type != JSON_NUMBER) {
+                snprintf(err, errlen, "measure.planes_x_m: numbers (m)");
+                return false;
+            }
+            sc->planes_x[sc->nplanes++] = v->u.number;
+        }
+        const JsonValue *py = json_get(me, "planes_y_max_m");
+        for (size_t i = 0; py && i < json_len(py) && i < 16; i++) {
+            const JsonValue *v = json_at(py, i);
+            sc->planes_ymax[i] = v && v->type == JSON_NUMBER ? v->u.number : 0.0;
+        }
+        if (json_get(me, "thrust_box_m")) {
+            if (!json_get_numbers(json_get(me, "thrust_box_m"), sc->thrust_box_m, 4)) {
+                snprintf(err, errlen, "measure.thrust_box_m is [x0, y0, x1, y1]");
+                return false;
+            }
+            sc->thrust_box = true;
+        }
+        sc->average_from = json_get_num(me, "average_from_s", 0);
+        sc->probe_offset_cells = json_get_num(me, "probe_offset_cells", 1.0);
+        const JsonValue *wp = json_get(me, "wall_probes");
+        for (size_t i = 0; wp && i < json_len(wp) && sc->nprobes < GAS_MAX_BODIES; i++) {
+            const JsonValue *o = json_at(wp, i);
+            int b = (int)json_get_int(o, "body", -1);
+            if (b < 0 || b >= s->nbodies || s->bodies[b].kind != GAS_BODY_POLYGON) {
+                snprintf(err, errlen, "measure.wall_probes[%zu]: body must be a polygon body", i);
+                return false;
+            }
+            sc->probe_body[sc->nprobes] = b;
+            sc->probe_points[sc->nprobes] = (int)json_get_int(o, "points", 100);
+            sc->nprobes++;
+        }
+    }
     const JsonValue *run = json_get(root, "run");
     sc->end_time = json_get_num(run, "end_time_s", -1);
     sc->frames = (int)json_get_int(run, "frames", 60);
     s->cfl = json_get_num(run, "cfl", 0.4);
+    /* where HLLE replaces HLLC (gas.h, GasHlleSwitch): "jumps" (the default, as before 2026-10-08) or "compressions" */
+    const char *hs = json_get_str(run, "hlle_switch", "jumps");
+    if (!strcmp(hs, "jumps")) s->hlle_switch = GAS_HLLE_JUMPS;
+    else if (!strcmp(hs, "compressions")) s->hlle_switch = GAS_HLLE_COMPRESSIONS;
+    else {
+        snprintf(err, errlen, "run.hlle_switch is jumps (the default) or compressions");
+        return false;
+    }
     snprintf(sc->fields, sizeof sc->fields, "%s", json_get_str(run, "fields", "rho,p,mach,solid"));
     if (!(sc->end_time > 0) || sc->frames < 1) {
         snprintf(err, errlen, "run: end_time_s > 0 and frames >= 1 are required");

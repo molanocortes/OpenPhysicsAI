@@ -23,7 +23,7 @@ static bool little_endian(void) {
     return *(unsigned char *)&x == 1;
 }
 
-enum { MAX_ARRS = 24 + 2 * SA_MAX_SETS };
+enum { MAX_ARRS = 29 + 2 * SA_MAX_SETS };
 
 /* The per-face weights (GOALS.md G22) are kept in a results file only where a force or traction load's faces carry
  * unequal ones: static_load_work reproduces any other load from its faces' own areas, and a file without them keeps the
@@ -70,10 +70,17 @@ static int array_table(StaticResults *r, ArrDesc *a, bool weights) {
     ADD("node_vm", 'd', nn, &r->node_vm);
     ADD("elem_vm", 'd', ne, &r->elem_vm);
     ADD("concave_seg", 'd', 6 * (size_t)m->nconcave, &m->concave_seg);
+    if (m->face_tri) ADD("face_tri", 'i', nf, &m->face_tri); /* written since 2026-10-08, declared by has_face_tri */
     if (r->has_strength) { /* a printed part's failure index (G17); absent from every other results file */
         ADD("gp_index", 'd', (size_t)sa_ngp(m) * ne, &r->gp_index);
         ADD("node_index", 'd', nn, &r->node_index);
         ADD("gp_mode", 'b', (size_t)sa_ngp(m) * ne, &r->gp_mode);
+    }
+    if (r->shape && r->shape->grad) { /* the shape sensitivity (analysis_run sensitivity); absent from every other results file */
+        ADD("shape_gradient", 'd', 3 * nn, &r->shape->grad);
+        ADD("shape_density", 'd', nn, &r->shape->density);
+        ADD("shape_surface", 'b', nn, &r->shape->kind);
+        if (r->shape->ndir > 0) ADD("shape_load_dir", 'd', (size_t)r->shape->ndir, &r->shape->dir); /* the pressures' applied directions */
     }
     for (int i = 0; i < m->nsets && i < SA_MAX_SETS; i++) {
         char nm[32];
@@ -117,6 +124,7 @@ bool static_results_save(const StaticResults *rc, const char *path, char *err, s
     json_set_int(h, "nconcave", m->nconcave);
     bool weights = weights_needed(m);
     if (weights) json_set_bool(h, "face_weights", true);
+    json_set_bool(h, "has_face_tri", m->face_tri != NULL);
     json_set(h, "h_m", json_numbers(m->h, 3));
     json_set_string(h, "mesh_hash", m->mesh_hash);
     JsonValue *bodies = json_set_array(h, "bodies");
@@ -154,6 +162,7 @@ bool static_results_save(const StaticResults *rc, const char *path, char *err, s
         if (isfinite(b->requested_moment[0])) json_set(o, "requested_moment", json_numbers(b->requested_moment, 3));
         if (isfinite(b->applied_moment[0])) json_set(o, "applied_moment", json_numbers(b->applied_moment, 3));
         json_set_int(o, "constrained_nodes", b->constrained_nodes);
+        if (b->tabulated) json_set_int(o, "tabulated", b->tabulated); /* a pressure tabulated along the part (bctable.h) */
         json_push(bcs, o);
     }
     JsonValue *vs = json_set_array(h, "body_volume_stl_m3"), *vm = json_set_array(h, "body_volume_mesh_m3");
@@ -190,6 +199,11 @@ bool static_results_save(const StaticResults *rc, const char *path, char *err, s
     if (r->summary) json_set(h, "summary", json_clone(r->summary));
     if (r->build_warnings) json_set(h, "build_warnings", json_clone(r->build_warnings));
     if (r->has_strength && r->strength) json_set(h, "strength", json_clone(r->strength));
+    if (r->shape && r->shape->json) {
+        json_set(h, "shape_sensitivity", json_clone(r->shape->json));
+        json_set_bool(h, "has_shape_gradient", r->shape->grad != NULL);
+        if (r->shape->grad && r->shape->ndir > 0) json_set_int(h, "shape_load_dir", r->shape->ndir);
+    }
     ArrDesc arr[MAX_ARRS];
     int na = array_table(r, arr, weights);
     JsonValue *al = json_set_array(h, "arrays");
@@ -250,7 +264,7 @@ static bool check_indices(const StaticResults *r) {
     for (int e = 0; e < m->nelems; e++)
         if (m->elem_mat[e] < 0 || (m->nmat > 0 && m->elem_mat[e] >= m->nmat) || m->elem_body[e] >= m->nbodies) return false;
     for (int f = 0; f < m->nfaces; f++)
-        if (m->face_elem[f] < 0 || m->face_elem[f] >= m->nelems || m->face_local[f] > (m->elem_type ? 3 : 5)) return false;
+        if (m->face_elem[f] < 0 || m->face_elem[f] >= m->nelems || m->face_local[f] > (m->elem_type ? 3 : 5) || (m->face_tri && m->face_tri[f] < -1)) return false;
     for (int nd = 0; nd < m->nnodes; nd++)
         if (m->node_bc[nd] < -1 || m->node_bc[nd] >= m->nbc) return false;
     for (int s = 0; s < m->nsets; s++) {
@@ -326,7 +340,12 @@ StaticResults *static_results_load(const char *path, char *err, size_t errlen) {
     }
     const JsonValue *st = json_get(h, "settings");
     m->settings.formulation = strcmp(json_get_str(st, "formulation", ""), "full_integration") ? HEX8_INCOMPATIBLE : HEX8_FULL;
-    m->settings.solver = (SolidSolver)json_get_int(st, "solver", 0);
+    /* the number of the SolidSolver (solid.h). No operation selects the voxel multigrid (3, SOLID_SOLVER_MG), so a 3 here
+     * was written by the unreleased G22 code, where 3 meant multigrid on every element type (now SOLID_SOLVER_PCG_AMG);
+     * a number outside the enum is automatic */
+    int solver = (int)json_get_int(st, "solver", 0);
+    m->settings.solver = solver == SOLID_SOLVER_MG ? SOLID_SOLVER_PCG_AMG
+                       : (solver >= SOLID_SOLVER_AUTO && solver <= SOLID_SOLVER_PCG_JACOBI ? (SolidSolver)solver : SOLID_SOLVER_AUTO);
     m->settings.pcg_tol = json_get_num(st, "pcg_tol", 1e-10);
     m->settings.reference_temperature_k = json_get_num(st, "reference_temperature_k", 293.15);
     json_get_numbers(json_get(h, "gravity"), m->gravity, 3);
@@ -350,6 +369,7 @@ StaticResults *static_results_load(const char *path, char *err, size_t errlen) {
         if (json_len(json_get(o, "requested_moment")) == 3) json_get_numbers(json_get(o, "requested_moment"), b->requested_moment, 3);
         if (json_len(json_get(o, "applied_moment")) == 3) json_get_numbers(json_get(o, "applied_moment"), b->applied_moment, 3);
         b->constrained_nodes = (int)json_get_int(o, "constrained_nodes", 0);
+        b->tabulated = (int)json_get_int(o, "tabulated", 0);
     }
     const JsonValue *vs = json_get(h, "body_volume_stl_m3"), *vm = json_get(h, "body_volume_mesh_m3");
     for (int i = 0; i < MESH_MAX_BODIES; i++) {
@@ -400,8 +420,31 @@ StaticResults *static_results_load(const char *path, char *err, size_t errlen) {
         }
         r->sol.gp_per_elem = m->elem_type ? sa_ngp(m) : 0;
     }
+    /* the shape sensitivity's definitions need the selections' faces, which are arrays of this file: the block is read
+     * now, its faces resolved after the arrays (below). Its sizes are checked before any placeholder is set, since a
+     * jump to bad between a placeholder and its reset would free the placeholder */
+    bool shape_arrays = json_get(h, "shape_sensitivity") && json_get_bool(h, "has_shape_gradient", false);
+    if (shape_arrays) {
+        long long nd = json_get_int(h, "shape_load_dir", 0);
+        if (nd < 0 || nd > 3LL * SA_MAX_BCS * (nf > 0 ? nf : 1)) {
+            fail_load(err, errlen, path, "implausible shape sensitivity sizes in the results header");
+            goto bad;
+        }
+        r->shape = calloc(1, sizeof *r->shape);
+        if (!r->shape) {
+            fail_load(err, errlen, path, "out of memory");
+            goto bad;
+        }
+        r->shape->ndir = (int)nd;
+    }
+    /* placeholders: array_table lists these arrays and the loader allocates them; nothing between here and their reset
+     * below can fail */
+    if (json_get_bool(h, "has_face_tri", false)) m->face_tri = (int *)1;
+    if (shape_arrays) r->shape->grad = (double *)1;
     ArrDesc arr[MAX_ARRS];
     int na = array_table(r, arr, m->face_weighted);
+    if (m->face_tri == (int *)1) m->face_tri = NULL;
+    if (shape_arrays) r->shape->grad = NULL;
     const JsonValue *al = json_get(h, "arrays");
     if ((int)json_len(al) != na) {
         fail_load(err, errlen, path, "array table does not match the header sizes");
@@ -432,6 +475,26 @@ StaticResults *static_results_load(const char *path, char *err, size_t errlen) {
     if (!check_indices(r)) {
         fail_load(err, errlen, path, "index out of range: the results file is corrupt");
         goto bad;
+    }
+    if (json_get(h, "shape_sensitivity")) { /* the definitions, with the arrays just read kept */
+        StaticShape keep = {0};
+        if (r->shape)
+            keep.grad = r->shape->grad, keep.density = r->shape->density, keep.kind = r->shape->kind, keep.dir = r->shape->dir, keep.ndir = r->shape->ndir,
+            free(r->shape), r->shape = NULL;
+        if (!static_shape_from_json(r, json_get(h, "shape_sensitivity"))) {
+            free(keep.grad), free(keep.density), free(keep.kind), free(keep.dir);
+            fail_load(err, errlen, path, "unreadable shape sensitivity block");
+            goto bad;
+        }
+        r->shape->grad = keep.grad, r->shape->density = keep.density, r->shape->kind = keep.kind;
+        /* without its gradient a file keeps no directions: the definitions then stand for the record alone */
+        if (!shape_arrays) {
+            for (int i = 0; i < r->shape->nloads; i++) r->shape->load[i].dir_at = -1;
+            r->shape->ndir = 0;
+        } else if (!static_shape_attach_dirs(r->shape, keep.dir, keep.ndir)) {
+            fail_load(err, errlen, path, "the shape sensitivity's pressure directions do not match its loads");
+            goto bad;
+        }
     }
     fclose(f);
     free(text);

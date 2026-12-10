@@ -35,7 +35,7 @@ MCP `tools/call` unwraps to an operation name and arguments in `src/bin/openphys
 
 `ops_registry_init` builds the registry from `src/ctl/ops_schema.json`, which `tools/embed.c` turned into a C array at
 build time (`Makefile`: `build/gen/ops_schema.c`), so every binary carries the contract it serves
-(`ops_contract_version()` → **0.6.0**, 50 operations; the 25 of `src/mech/mech_ops_schema.json` are merged in at start, 75 in all over MCP, counted 2026-09-27).
+(`ops_contract_version()` → **0.6.0**, 50 operations; the 26 of `src/mech/mech_ops_schema.json` (contract 0.14.0) are merged in at start, 76 in all over MCP, counted 2026-10-29).
 
 `ops_invoke` (`src/ctl/ops.c:319`) then, in order:
 
@@ -102,9 +102,11 @@ conditions, each with a `Provenance`), `interface_define` for thermal contact (`
 ## 7. Solve
 
 **Static structural** — `src/ctl/static_run.c`:
-`static_model_build` → assemble (`hex8_stiffness`, `src/fem/hex8.c`) → `solid_solve` (`src/fem/solid.c:309`,
-sparse Cholesky or PCG from `src/fem/sparse.c`) → stress recovery (`:327`) → write results (`:336`) → summary with the
-equilibrium, energy and singularity checks (`job_set_summary`, `:361`).
+`static_model_build` → assemble (`hex8_stiffness`, `src/fem/hex8.c`) → `solid_solve` (`src/fem/solid.c:432`; direct:
+since 2026-11-04 the supernodal Cholesky of `src/fem/snchol.c` in the plane-cut ordering, through `direct_factor` in
+`src/fem/direct.c`, with `chol_factor` of `src/fem/sparse.c` kept as its reference; iterative: PCG from
+`src/fem/sparse.c`, multigrid from `src/fem/amg.c` and `src/fem/vmg.c`) → stress recovery (`:327`) → write results
+(`:336`) → summary with the equilibrium, energy and singularity checks (`job_set_summary`, `:361`).
 
 **Transient thermal / thermomechanical** — `src/ctl/thermal_run.c`:
 `thermal_model.c` builds the case → the shared `orch_step` loop (`src/fem/orchestrator.c`) drives the transactional
@@ -119,7 +121,7 @@ path uses it only through `src/fem/flow.c` for a steady field in conjugate heat 
 | File | Written by | Holds |
 |---|---|---|
 | `runs/<job>/spec.json` | `src/ctl/ops_analysis.c:184` | the immutable, hashed specification |
-| `runs/<job>/results.nvr` | `src/ctl/static_io.c` | JSON header + little-endian arrays: coordinates, connectivity, supports, loads, displacement, reaction, nodal and Gauss stress, von Mises |
+| `runs/<job>/results.nvr` | `src/ctl/static_io.c` | JSON header + little-endian arrays: coordinates, connectivity, supports, loads, displacement, reaction, nodal and Gauss stress, von Mises; with `analysis_run` `sensitivity` (2026-11-07) also the header block `shape_sensitivity` and the arrays `shape_gradient`, `shape_density` and `shape_surface`, and `shape_load_dir` (each pressure's applied direction per face) when a pressure is loaded (`src/ctl/static_shape.c`) |
 | `runs/<job>/results.nvt` | `src/ctl/thermal_io.c` | transient frames (+ `.pvd` series on export) |
 | `runs/<job>/summary.json` | the job summary | model size, solver, checks, warnings |
 | checkpoints | `src/ctl/thermal_checkpoint.c` | bit-for-bit resume of a transient run |

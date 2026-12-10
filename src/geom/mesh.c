@@ -470,7 +470,8 @@ static void wr_f32(unsigned char *b, float f) {
 
 static bool finite3(vec3 v) { return is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z); }
 
-static bool parse_binary(const unsigned char *buf, uint32_t count, Mesh *m, char *err, size_t errlen) {
+/* attr (optional, count values): the 16-bit attribute field of every record, little-endian */
+static bool parse_binary(const unsigned char *buf, uint32_t count, Mesh *m, uint16_t *attr, char *err, size_t errlen) {
     if (!mesh_reserve(m, count)) {
         set_err(err, errlen, "out of memory for %u triangles", count);
         return false;
@@ -484,6 +485,7 @@ static bool parse_binary(const unsigned char *buf, uint32_t count, Mesh *m, char
             return false;
         }
         mesh_add_tri(m, v[0], v[1], v[2]);
+        if (attr) attr[t] = (uint16_t)(r[36] | (unsigned)r[37] << 8);
     }
     return true;
 }
@@ -549,7 +551,14 @@ static void name_from_path(char *dst, size_t cap, const char *path) {
 
 bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_bytes, uint32_t max_triangles, char *err,
                       size_t errlen) {
+    return mesh_load_stl_attr(path, out, info, max_bytes, max_triangles, NULL, err, errlen);
+}
+
+bool mesh_load_stl_attr(const char *path, Mesh *out, StlInfo *info, uint64_t max_bytes, uint32_t max_triangles, uint16_t **attrp,
+                        char *err, size_t errlen) {
     mesh_init(out);
+    if (attrp) *attrp = NULL;
+    uint16_t *attr = NULL;
     StlInfo local_info;
     if (!info) info = &local_info;
     memset(info, 0, sizeof *info);
@@ -594,9 +603,20 @@ bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_b
         free(buf);
         return false;
     }
+    /* the attribute array, allocated only when the file turns out to be binary */
+#define ALLOC_ATTR()                                                                                                   \
+    do {                                                                                                               \
+        if (attrp && count > 0 && !(attr = malloc((size_t)count * sizeof *attr))) {                                   \
+            set_err(err, errlen, "out of memory for the attributes of %u triangles", count);                          \
+            free(buf);                                                                                                 \
+            mesh_free(out);                                                                                            \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (0)
     if (size >= 84 && (uint64_t)size == bin_size) {
         info->binary = true;
-        ok = parse_binary((unsigned char *)buf, count, out, err, errlen);
+        ALLOC_ATTR();
+        ok = parse_binary((unsigned char *)buf, count, out, attr, err, errlen);
     } else {
         char aerr[256] = "";
         ok = parse_ascii(buf, (size_t)size, out, aerr, sizeof aerr);
@@ -607,7 +627,8 @@ bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_b
                      (unsigned long long)((uint64_t)size - bin_size), count);
                 info->binary = true;
                 info->trailing_bytes = (uint64_t)size - bin_size;
-                ok = parse_binary((unsigned char *)buf, count, out, err, errlen);
+                ALLOC_ATTR();
+                ok = parse_binary((unsigned char *)buf, count, out, attr, err, errlen);
             } else if (size >= 84 && bin_size > (uint64_t)size && strncmp(buf, "solid", 5) != 0) {
                 set_err(err, errlen, "truncated binary STL: header says %u triangles (%llu bytes), file has %lld",
                         count, (unsigned long long)bin_size, size);
@@ -616,6 +637,7 @@ bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_b
             }
         }
     }
+#undef ALLOC_ATTR
     if (info->binary) {
         info->declared_triangles = count;
         for (int i = 0; i < 80; i++) {
@@ -647,10 +669,13 @@ bool mesh_load_stl_ex(const char *path, Mesh *out, StlInfo *info, uint64_t max_b
     }
     if (!ok) {
         mesh_free(out);
+        free(attr);
         return false;
     }
     mesh_compute_bounds(out);
     name_from_path(out->name, sizeof out->name, path);
+    if (attrp && info->binary) *attrp = attr;
+    else free(attr);
     return true;
 }
 
@@ -668,7 +693,9 @@ bool mesh_load_stl(const char *path, Mesh *out, char *err, size_t errlen) {
     return true;
 }
 
-bool mesh_save_stl(const char *path, const Mesh *m, char *err, size_t errlen) {
+bool mesh_save_stl(const char *path, const Mesh *m, char *err, size_t errlen) { return mesh_save_stl_attr(path, m, NULL, err, errlen); }
+
+bool mesh_save_stl_attr(const char *path, const Mesh *m, const uint16_t *attr, char *err, size_t errlen) {
     FILE *f = fopen(path, "wb");
     if (!f) {
         set_err(err, errlen, "cannot create '%s': %s", path, strerror(errno));
@@ -691,7 +718,8 @@ bool mesh_save_stl(const char *path, const Mesh *m, char *err, size_t errlen) {
             wr_f32(r, fnrm.x), wr_f32(r + 4, fnrm.y), wr_f32(r + 8, fnrm.z);
             for (int k = 0; k < 3; k++)
                 wr_f32(r + 12 + 12 * k, p[k].x), wr_f32(r + 16 + 12 * k, p[k].y), wr_f32(r + 20 + 12 * k, p[k].z);
-            r[48] = r[49] = 0;
+            uint16_t a = attr ? attr[t + j] : 0;
+            r[48] = (unsigned char)a, r[49] = (unsigned char)(a >> 8);
         }
         ok = fwrite(rec, 50, n, f) == n;
         t += n;

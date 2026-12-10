@@ -29,10 +29,7 @@ static StaticResults *acquire(Engine *e, const char *id, OpResult *out) {
                 "job '%s' is %s and has no results", id, job_state_name(st));
         return NULL;
     }
-    if (!known && !op_project_run_dir(e, id, dir, sizeof dir)) {
-        op_fail(out, NV_ERR_NOT_FOUND, "job_list shows the jobs of this session", "no job '%s' in this session or in the runs folder of the open project", id);
-        return NULL;
-    }
+    if (!known && !op_disk_results_dir(e, id, "results.nvr", dir, sizeof dir, out)) return NULL;
     char path[NV_PATH_MAX], err[700];
     path_join(path, sizeof path, dir, "results.nvr");
     StaticResults *r = static_results_load(path, err, sizeof err);
@@ -40,6 +37,12 @@ static StaticResults *acquire(Engine *e, const char *id, OpResult *out) {
         op_fail(out, NV_ERR_IO, NULL, "cannot load the results of '%s': %s", id, err);
         return NULL;
     }
+    /* summary.json is the final summary (it also lists the results file and its hash); the copy in the results header
+     * was taken before that list was added */
+    path_join(path, sizeof path, dir, "summary.json");
+    JsonError je;
+    JsonValue *final_summary = json_read_file(path, (size_t)64 << 20, &je);
+    if (final_summary) json_free(r->summary), r->summary = final_summary;
     snprintf(r->run_dir, sizeof r->run_dir, "%s", dir);
     if (!r->job_id[0]) snprintf(r->job_id, sizeof r->job_id, "%s", id);
     StaticResults *use = jobs_attach(e->jobs, id, "static_structural", dir, r, static_results_free, r->summary ? json_clone(r->summary) : NULL);
@@ -47,7 +50,7 @@ static StaticResults *acquire(Engine *e, const char *id, OpResult *out) {
     return use;
 }
 
-typedef enum { Q_DISPLACEMENT, Q_VON_MISES, Q_STRESS, Q_PRINCIPAL, Q_STRAIN } Quantity;
+typedef enum { Q_DISPLACEMENT, Q_VON_MISES, Q_STRESS, Q_PRINCIPAL, Q_STRAIN, Q_SHAPE } Quantity;
 
 typedef struct {
     Quantity q;
@@ -92,6 +95,13 @@ static bool parse_quantity(OpResult *out, const JsonValue *p, QuantitySpec *qs, 
             return false;
         }
         snprintf(qs->label, sizeof qs->label, "%s %s", q, c);
+    } else if (!strcmp(q, "shape_sensitivity")) { /* analysis_run sensitivity: the unit follows the objective (shape_quantity_unit) */
+        qs->q = Q_SHAPE, qs->unit = "per mm^3", qs->scale = 1e-6, qs->is_signed = true, qs->comp = c ? -1 : 0; /* a scalar: no component */
+        snprintf(qs->label, sizeof qs->label, "shape sensitivity");
+        if (qs->gauss) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "omit value_kind", "shape_sensitivity is a nodal quantity of the surface");
+            return false;
+        }
     } else if (!strcmp(q, "principal_stress")) {
         qs->q = Q_PRINCIPAL, qs->unit = "MPa", qs->scale = 1e-6, qs->is_signed = true;
         qs->comp = !c || !strcmp(c, "max") ? 0 : (!strcmp(c, "mid") ? 1 : (!strcmp(c, "min") ? 2 : -1));
@@ -119,8 +129,25 @@ static double node_value(const StaticResults *r, const QuantitySpec *qs, int nd)
     case Q_VON_MISES: return r->node_vm[nd];
     case Q_STRESS: return s[qs->comp];
     case Q_PRINCIPAL: sym3_eigenvalues(s, ev); return ev[qs->comp];
+    case Q_SHAPE: return r->shape && r->shape->density ? r->shape->density[nd] : NAN;
     default: return NAN;
     }
+}
+
+/* shape_sensitivity needs a run with it: the unit and label follow its objective */
+static bool shape_quantity_ready(const StaticResults *r, QuantitySpec *qs, OpResult *out) {
+    if (qs->q != Q_SHAPE) return true;
+    if (!r->shape || !r->shape->density) {
+        const char *why = r->shape && r->shape->json ? json_get_str(r->shape->json, "error", "") : "";
+        op_fail(out, NV_ERR_PRECONDITION, "run analysis_run with sensitivity: {\"objective\": \"compliance\"} (or \"displacement\" with a selection)",
+                "this run has no shape sensitivity%s%s", why[0] ? ": " : "", why);
+        return false;
+    }
+    bool comp = r->shape->objective == 0;
+    qs->unit = comp ? "mJ/mm^3" : "mm/mm^3";
+    if (comp) snprintf(qs->label, sizeof qs->label, "shape sensitivity of the compliance");
+    else snprintf(qs->label, sizeof qs->label, "shape sensitivity of the mean displacement of %.40s", r->shape->selection);
+    return true;
 }
 
 static double gauss_value(const StaticResults *r, const QuantitySpec *qs, int e, int g) {
@@ -168,12 +195,18 @@ static void gauss_point_position(const StaticModel *m, int e, int g, double x[3]
 
 typedef struct {
     unsigned char *node_mask, *elem_mask;
-    char desc[160];
+    char desc[300];
+    char note[400]; /* a recorded selection that no longer matches its current definition */
 } Scope;
 
 static void scope_free(Scope *s) { free(s->node_mask), free(s->elem_mask); }
 
-static bool parse_scope(OpResult *out, const StaticResults *r, const JsonValue *p, Scope *sc) {
+static ResultMesh static_result_mesh(const StaticResults *r) {
+    const StaticModel *m = &r->model;
+    return (ResultMesh){m->mesh_hash, m->nelems, m->nfaces, sa_npe(m), m->elem_type, m->conn, m->face_elem, m->face_local, m->set, m->nsets};
+}
+
+static bool parse_scope(Engine *e, const char *id, OpResult *out, const StaticResults *r, const JsonValue *p, Scope *sc) {
     memset(sc, 0, sizeof *sc);
     const StaticModel *m = &r->model;
     const char *sel = json_get_str(p, "selection", NULL), *body = json_get_str(p, "body", NULL);
@@ -193,18 +226,20 @@ static bool parse_scope(OpResult *out, const StaticResults *r, const JsonValue *
         return false;
     }
     if (sel) {
-        const SaSet *set = NULL;
-        for (int i = 0; i < m->nsets; i++)
-            if (!strcmp(m->set[i].name, sel)) set = &m->set[i];
-        if (!set) {
+        /* recorded with the run, or made later and mapped onto the job's mesh now (results_select.c) */
+        ResultMesh rm = static_result_mesh(r);
+        ResultSet rs;
+        if (!results_set_find(e, &rm, id, sel, &rs, out)) {
             scope_free(sc);
-            op_fail(out, NV_ERR_NOT_FOUND, "use a selection that existed on the meshed geometry when the analysis ran",
-                    "selection '%s' was not part of this analysis (created later, stale or not on the mesh)", sel);
             return false;
         }
+        const SaSet *set = rs.set;
         for (int i = 0; i < set->nnodes; i++) sc->node_mask[set->nodes[i]] = 1;
         for (int i = 0; i < set->nfaces; i++) sc->elem_mask[m->face_elem[set->faces[i]]] = 1;
-        snprintf(sc->desc, sizeof sc->desc, "selection '%s' (%d surface nodes; Gauss points of the %d adjacent elements)", sel, set->nnodes, set->nfaces);
+        snprintf(sc->desc, sizeof sc->desc, "selection '%s' (%d surface nodes; Gauss points of the %d adjacent elements; %s)", sel, set->nnodes, set->nfaces,
+                 rs.source);
+        snprintf(sc->note, sizeof sc->note, "%s", rs.note);
+        results_set_free(&rs);
     } else {
         int bi = -1;
         for (int i = 0; i < m->nbodies; i++)
@@ -281,8 +316,12 @@ static void op_results_query(Engine *e, JsonValue *p, OpResult *out) {
     StaticResults *r = acquire(e, id, out);
     if (!r) return;
     const StaticModel *m = &r->model;
+    if (!shape_quantity_ready(r, &qs, out)) {
+        jobs_release(e->jobs, id);
+        return;
+    }
     Scope sc;
-    if (!parse_scope(out, r, p, &sc)) {
+    if (!parse_scope(e, id, out, r, p, &sc)) {
         jobs_release(e->jobs, id);
         return;
     }
@@ -301,7 +340,8 @@ static void op_results_query(Engine *e, JsonValue *p, OpResult *out) {
                 for (int g = 0; g < ngp; g++) smp[n++] = (Sample){qs.scale * gauss_value(r, &qs, el, g), el, g};
     } else {
         for (int nd = 0; nd < m->nnodes; nd++)
-            if (!sc.node_mask || sc.node_mask[nd]) smp[n++] = (Sample){qs.scale * node_value(r, &qs, nd), nd, -1};
+            if ((!sc.node_mask || sc.node_mask[nd]) && (qs.q != Q_SHAPE || isfinite(node_value(r, &qs, nd)))) /* the shape field lives on the surface */
+                smp[n++] = (Sample){qs.scale * node_value(r, &qs, nd), nd, -1};
     }
     scope_free(&sc);
     if (!n) {
@@ -343,7 +383,18 @@ static void op_results_query(Engine *e, JsonValue *p, OpResult *out) {
         for (int i = 0; i < top; i++) json_push(smallest, sample_json(r, &qs, &smp[n - 1 - (size_t)i], near));
     }
     JsonValue *notes = json_set_array(v, "notes");
-    if (qs.q != Q_DISPLACEMENT) {
+    if (sc.note[0]) json_push(notes, json_string(sc.note));
+    if (qs.q == Q_SHAPE) {
+        int nedge = 0;
+        for (size_t i = 0; i < n; i++) nedge += r->shape->kind && r->shape->kind[smp[i].idx] == 2;
+        char t[600];
+        snprintf(t, sizeof t,
+                 "The change of the objective per unit outward normal motion of the surface per unit area (positive: adding material there raises it), "
+                 "at the %zu surface nodes of the scope; %d of them lie on edges where faces meet at more than 30 degrees, where a value mixes the faces "
+                 "and is not a design value. The objective's value and the self-checks are in the job summary's shape_sensitivity.",
+                 n, nedge);
+        json_push(notes, json_string(t));
+    } else if (qs.q != Q_DISPLACEMENT) {
         json_push(notes, json_string(qs.gauss ? "Gauss-point values are the element solution at its integration points, without smoothing."
                                               : "Nodal averages combine the Gauss-point stresses of all elements around a node, extrapolated to the node."));
         bool at_support = smp[0].gp < 0 ? (near ? near[smp[0].idx] != 0 : node_supported(m, smp[0].idx)) : elem_supported(m, smp[0].idx);
@@ -363,58 +414,6 @@ static void op_results_query(Engine *e, JsonValue *p, OpResult *out) {
     op_succeed(out, v);
 }
 
-static bool natural_coords(const double X[8][3], const double x[3], double xi[3]) {
-    xi[0] = xi[1] = xi[2] = 0;
-    for (int it = 0; it < 25; it++) {
-        double N[8], dN[8][3], J[3][3], dNdx[8][3], f[3] = {0, 0, 0};
-        hex8_shape(xi[0], xi[1], xi[2], N, dN);
-        for (int a = 0; a < 8; a++)
-            for (int k = 0; k < 3; k++) f[k] += N[a] * X[a][k];
-        for (int k = 0; k < 3; k++) f[k] -= x[k];
-        hex8_jacobian(X, dN, J, dNdx);
-        double Jm[9], Ji[9], det;
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) Jm[3 * i + j] = J[i][j];
-        if (!inv3(Jm, Ji, &det)) return false;
-        double step = 0;
-        for (int i = 0; i < 3; i++) {
-            double d = -(Ji[3 * i] * f[0] + Ji[3 * i + 1] * f[1] + Ji[3 * i + 2] * f[2]);
-            xi[i] += d;
-            step = fmax(step, fabs(d));
-        }
-        if (step < 1e-12) break;
-    }
-    return fabs(xi[0]) <= 1 + 1e-9 && fabs(xi[1]) <= 1 + 1e-9 && fabs(xi[2]) <= 1 + 1e-9;
-}
-
-/* volume coordinates of x in a (possibly curved) tetrahedron, by Newton on (xi, eta, zeta); true when inside */
-static bool tet_natural(int type, const double (*X)[3], const double x[3], double L[4]) {
-    double xi[3] = {0.25, 0.25, 0.25};
-    int n = tet_nodes(type);
-    for (int it = 0; it < 25; it++) {
-        double N[10], dN[10][3], J[3][3], f[3] = {0, 0, 0};
-        L[0] = 1 - xi[0] - xi[1] - xi[2], L[1] = xi[0], L[2] = xi[1], L[3] = xi[2];
-        tet_shape(type, L, N, dN);
-        for (int a = 0; a < n; a++)
-            for (int k = 0; k < 3; k++) f[k] += N[a] * X[a][k];
-        for (int k = 0; k < 3; k++) f[k] -= x[k];
-        tet_jacobian(type, X, (const double (*)[3])dN, J, NULL);
-        double Jm[9], Ji[9], det;
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) Jm[3 * i + j] = J[i][j];
-        if (!inv3(Jm, Ji, &det)) return false;
-        double step = 0;
-        for (int i = 0; i < 3; i++) {
-            double d = -(Ji[3 * i] * f[0] + Ji[3 * i + 1] * f[1] + Ji[3 * i + 2] * f[2]);
-            xi[i] += d;
-            step = fmax(step, fabs(d));
-        }
-        if (step < 1e-13) break;
-    }
-    L[0] = 1 - xi[0] - xi[1] - xi[2], L[1] = xi[0], L[2] = xi[1], L[3] = xi[2];
-    return L[0] >= -1e-9 && L[1] >= -1e-9 && L[2] >= -1e-9 && L[3] >= -1e-9;
-}
-
 static void op_results_probe(Engine *e, JsonValue *p, OpResult *out) {
     const char *id = json_get_str(p, "job_id", "");
     if (op_thermal_job(e, id)) {
@@ -423,85 +422,8 @@ static void op_results_probe(Engine *e, JsonValue *p, OpResult *out) {
     }
     StaticResults *r = acquire(e, id, out);
     if (!r) return;
-    const StaticModel *m = &r->model;
-    const JsonValue *pts = json_get(p, "points_mm");
-    JsonValue *v = json_object();
-    json_set_string(v, "job_id", id);
-    JsonValue *arr = json_set_array(v, "probes");
-    for (size_t i = 0; i < json_len(pts); i++) {
-        double x[3];
-        json_get_numbers(json_at(pts, i), x, 3);
-        for (int k = 0; k < 3; k++) x[k] *= 1e-3;
-        JsonValue *o = json_object();
-        json_set(o, "point_mm", json_vec3(1e3 * x[0], 1e3 * x[1], 1e3 * x[2]));
-        int found = -1, npe = sa_npe(m);
-        double xi[3] = {0, 0, 0}, X[10][3], Lv[4] = {0, 0, 0, 0};
-        for (int el = 0; el < m->nelems && found < 0; el++) {
-            double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-            for (int a = 0; a < npe; a++)
-                for (int k = 0; k < 3; k++) {
-                    X[a][k] = m->xyz[3 * (size_t)m->conn[(size_t)npe * el + a] + k];
-                    lo[k] = fmin(lo[k], X[a][k]), hi[k] = fmax(hi[k], X[a][k]);
-                }
-            double tol = 1e-9 * fmax(hi[0] - lo[0], 1e-12);
-            if (x[0] < lo[0] - tol || x[0] > hi[0] + tol || x[1] < lo[1] - tol || x[1] > hi[1] + tol || x[2] < lo[2] - tol || x[2] > hi[2] + tol) continue;
-            if (m->elem_type ? tet_natural(m->elem_type, (const double (*)[3])X, x, Lv) : natural_coords(X, x, xi)) found = el;
-        }
-        if (found < 0) {
-            int best = 0;
-            double bd = INFINITY;
-            for (int nd = 0; nd < m->nnodes; nd++) {
-                const double *q = m->xyz + 3 * (size_t)nd;
-                double d = (q[0] - x[0]) * (q[0] - x[0]) + (q[1] - x[1]) * (q[1] - x[1]) + (q[2] - x[2]) * (q[2] - x[2]);
-                if (d < bd) bd = d, best = nd;
-            }
-            json_set_bool(o, "inside", false);
-            json_set(o, "nearest_node_mm", json_vec3(1e3 * m->xyz[3 * (size_t)best], 1e3 * m->xyz[3 * (size_t)best + 1], 1e3 * m->xyz[3 * (size_t)best + 2]));
-            json_set_number(o, "distance_mm", 1e3 * sqrt(bd));
-            json_set_string(o, "note", m->elem_type ? "the point is outside the meshed volume (the faceted mesh surface differs slightly from the STL "
-                                                      "surface, and an edge the mesher did not keep is rounded at the cell scale)"
-                                                    : "the point is outside the meshed volume (the voxel boundary differs from the STL surface)");
-            json_push(arr, o);
-            continue;
-        }
-        double N[10], dN[10][3], u[3] = {0, 0, 0}, s[6] = {0, 0, 0, 0, 0, 0};
-        if (m->elem_type) tet_shape(m->elem_type, Lv, N, NULL);
-        else hex8_shape(xi[0], xi[1], xi[2], N, dN);
-        for (int a = 0; a < npe; a++) {
-            int nd = m->conn[(size_t)npe * found + a];
-            for (int k = 0; k < 3; k++) u[k] += N[a] * r->sol.u[3 * (size_t)nd + k];
-            for (int k = 0; k < 6; k++) s[k] += N[a] * r->sol.node_stress[6 * (size_t)nd + k];
-        }
-        json_set_bool(o, "inside", true);
-        json_set_int(o, "element", found);
-        if (m->elem_body[found] >= 0 && m->elem_body[found] < m->nbodies) json_set_string(o, "body", m->body_name[(int)m->elem_body[found]]);
-        if (m->elem_type) json_set(o, "volume_coordinates", json_numbers(Lv, 4));
-        else json_set(o, "natural_coordinates", json_vec3(xi[0], xi[1], xi[2]));
-        JsonValue *d = json_set_object(o, "displacement_mm");
-        json_set_number(d, "x", 1e3 * u[0]);
-        json_set_number(d, "y", 1e3 * u[1]);
-        json_set_number(d, "z", 1e3 * u[2]);
-        json_set_number(d, "magnitude", 1e3 * sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]));
-        JsonValue *so = json_set_object(o, "stress_mpa_interpolated_nodal_average");
-        for (int k = 0; k < 6; k++) json_set_number(so, TENSOR_COMP[k], 1e-6 * s[k]);
-        double ev[3];
-        sym3_eigenvalues(s, ev);
-        json_set(o, "principal_stress_mpa", json_vec3(1e-6 * ev[0], 1e-6 * ev[1], 1e-6 * ev[2]));
-        json_set_number(o, "von_mises_mpa", 1e-6 * von_mises(s));
-        double gmin = INFINITY, gmax = 0;
-        int ngp = sa_ngp(m);
-        for (int g = 0; g < ngp; g++) {
-            double vm = von_mises(r->sol.gp_stress + 6 * ((size_t)ngp * found + (size_t)g));
-            gmin = fmin(gmin, vm), gmax = fmax(gmax, vm);
-        }
-        JsonValue *gp = json_set_object(o, "element_gauss_point_von_mises_mpa");
-        json_set_number(gp, "min", 1e-6 * gmin);
-        json_set_number(gp, "max", 1e-6 * gmax);
-        json_set_bool(o, "element_touches_support", elem_supported(m, found));
-        json_push(arr, o);
-    }
+    op_probe_static(e, p, out, id, r);
     jobs_release(e->jobs, id);
-    op_succeed(out, v);
 }
 
 static double nice_scale(double s) {
@@ -510,10 +432,104 @@ static double nice_scale(double s) {
     return (mant >= 5 ? 5 : (mant >= 2 ? 2 : 1)) * p;
 }
 
+/* the run directory of an lpbf_compensate job: true when id is one (then dir is set, or out holds why it has no results
+ * yet and *failed is set); false for any other job, which the static and transient paths answer */
+static bool compensate_job(Engine *e, const char *id, char *dir, size_t cap, OpResult *out, bool *failed) {
+    JobState st = JOB_QUEUED;
+    void *data = NULL;
+    char kind[32] = "";
+    *failed = false;
+    if (jobs_acquire(e->jobs, id, &st, &data, kind, sizeof kind, dir, cap)) {
+        if (data) jobs_release(e->jobs, id);
+        if (strcmp(kind, "lpbf_compensate")) return false;
+        if (st != JOB_SUCCEEDED) {
+            op_fail(out, NV_ERR_PRECONDITION,
+                    st == JOB_QUEUED || st == JOB_RUNNING ? "wait with job_status {\"wait_seconds\": 30}" : "job_status shows why it did not finish",
+                    "job '%s' is %s and has no pictures yet", id, job_state_name(st));
+            *failed = true;
+        }
+        return true;
+    }
+    RunEntry re;
+    if (!op_find_disk_run(e, id, &re) || strcmp(re.kind, "lpbf_compensate")) return false;
+    if (strcmp(re.state, "succeeded")) {
+        op_fail(out, NV_ERR_PRECONDITION, "job_status shows why it did not finish", "job '%s' is %s and has no pictures", id, re.state);
+        *failed = true;
+        return true;
+    }
+    snprintf(dir, cap, "%s", re.run_dir);
+    return true;
+}
+
+/* results_render of an lpbf_compensate job (docs/mcp-clients.md, "Pictures a result names by path"): the picture the job drew
+ * of one build, iteration (default its best build), read from its summary.json, with that build's numbers. The quantity and
+ * view options of a static result do not apply: the picture is the job's own. */
+static void compensate_render(Engine *e, const char *id, const char *dir, JsonValue *p, OpResult *out) {
+    char path[NV_PATH_MAX], sha[65], have[400] = "";
+    path_join(path, sizeof path, dir, "summary.json");
+    JsonValue *s = json_read_file(path, (size_t)64 << 20, NULL);
+    const JsonValue *hist = json_get(s, "history");
+    if (!s || !hist) {
+        json_free(s);
+        op_fail(out, NV_ERR_IO, NULL, "the compensation job '%s' has no readable summary.json in %s", id, dir);
+        return;
+    }
+    long long best = json_get_int(s, "best_iteration", 0), it = json_get(p, "iteration") ? json_get_int(p, "iteration", 0) : best;
+    const JsonValue *h = NULL;
+    for (size_t i = 0; i < json_len(hist); i++) {
+        long long k = json_get_int(json_at(hist, i), "iteration", -1);
+        if (k == it) h = json_at(hist, i);
+        snprintf(have + strlen(have), sizeof have - strlen(have), "%s%lld", i ? ", " : "", k);
+    }
+    if (!h) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "give one of the iterations the job holds", "iteration %lld: the job '%s' holds iterations %s", it, id, have);
+        json_free(s);
+        return;
+    }
+    const char *render = json_get_str(h, "render", NULL);
+    uint64_t size = 0;
+    if (!render || !sha256_file(render, sha, &size)) {
+        op_fail(out, NV_ERR_NOT_FOUND, "pictures are drawn unless the job was asked for renders false",
+                "the build %lld of job '%s' has no picture%s%s", it, id, render ? " at " : "", render ? render : "");
+        json_free(s);
+        return;
+    }
+    FILE *f = fopen(render, "rb");
+    unsigned char *png = f && size > 0 && size < ((uint64_t)64 << 20) ? malloc((size_t)size) : NULL;
+    size_t got = png ? fread(png, 1, (size_t)size, f) : 0;
+    if (f) fclose(f);
+    if (!png || got != (size_t)size) {
+        free(png);
+        op_fail(out, NV_ERR_IO, NULL, "cannot read %s", render);
+        json_free(s);
+        return;
+    }
+    JsonValue *v = json_object();
+    json_set_string(v, "job_id", id);
+    json_set_string(v, "analysis", "lpbf_compensate");
+    json_set_int(v, "iteration", it);
+    json_set_int(v, "best_iteration", best);
+    json_set_string(v, "render", render);
+    json_set_string(v, "sha256", sha);
+    if (json_get(h, "max_deviation_mm")) json_set(v, "max_deviation_mm", json_clone(json_get(h, "max_deviation_mm")));
+    json_set(v, "build", json_clone(h));
+    json_set_string(v, "note", "the picture the compensation job drew of this build; the quantity and view options apply to static results");
+    const char *base = strrchr(render, '/') ? strrchr(render, '/') + 1 : render;
+    op_attach_image(out, "image/png", base, png, (size_t)size);
+    json_free(s);
+    op_succeed(out, v);
+}
+
 static void op_results_render(Engine *e, JsonValue *p, OpResult *out) {
     const char *id = json_get_str(p, "job_id", "");
     if (op_thermal_job(e, id)) {
         op_thermal_render(e, p, out);
+        return;
+    }
+    char cdir[NV_PATH_MAX];
+    bool cfailed;
+    if (compensate_job(e, id, cdir, sizeof cdir, out, &cfailed)) {
+        if (!cfailed) compensate_render(e, id, cdir, p, out);
         return;
     }
     QuantitySpec qs;
@@ -523,6 +539,10 @@ static void op_results_render(Engine *e, JsonValue *p, OpResult *out) {
     StaticResults *r = acquire(e, id, out);
     if (!r) return;
     const StaticModel *m = &r->model;
+    if (!shape_quantity_ready(r, &qs, out)) {
+        jobs_release(e->jobs, id);
+        return;
+    }
     double *val = malloc((size_t)(m->nnodes ? m->nnodes : 1) * sizeof(double));
     if (!val) {
         jobs_release(e->jobs, id);
@@ -533,12 +553,17 @@ static void op_results_render(Engine *e, JsonValue *p, OpResult *out) {
     int imax = 0;
     for (int nd = 0; nd < m->nnodes; nd++) {
         val[nd] = qs.scale * node_value(r, &qs, nd);
-        if (val[nd] > hi) hi = val[nd], imax = nd;
-        lo = fmin(lo, val[nd]);
+        if (qs.q == Q_SHAPE && (!isfinite(val[nd]) || r->shape->kind[nd] != 1)) { /* interior nodes are not drawn; edges stay out of the range */
+            if (!isfinite(val[nd])) val[nd] = 0;
+        } else {
+            if (val[nd] > hi) hi = val[nd], imax = nd;
+            lo = fmin(lo, val[nd]);
+        }
         const double *u = r->sol.u + 3 * (size_t)nd;
         umax = fmax(umax, sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]));
         for (int k = 0; k < 3; k++) blo[k] = fmin(blo[k], m->xyz[3 * (size_t)nd + k]), bhi[k] = fmax(bhi[k], m->xyz[3 * (size_t)nd + k]);
     }
+    if (qs.q == Q_SHAPE && !(hi >= lo)) lo = -1, hi = 1; /* no smooth surface node: an empty range */
     const char *cm = json_get_str(p, "colormap", qs.is_signed ? "coolwarm" : "turbo");
     SwColormap cmap = sw_colormap_find(cm) >= 0 ? (SwColormap)sw_colormap_find(cm) : SW_CMAP_TURBO; /* the renderer's own names */
     const JsonValue *range = json_get(p, "range");
@@ -557,8 +582,9 @@ static void op_results_render(Engine *e, JsonValue *p, OpResult *out) {
     }
     double size = sqrt((bhi[0] - blo[0]) * (bhi[0] - blo[0]) + (bhi[1] - blo[1]) * (bhi[1] - blo[1]) + (bhi[2] - blo[2]) * (bhi[2] - blo[2]));
     const JsonValue *ds = json_get(p, "deformation_scale");
-    bool autoscale = !ds || (json_str(ds) && !strcmp(json_str(ds), "auto"));
-    double scale = autoscale ? (umax > 0 ? fmax(1, nice_scale(0.08 * size / umax)) : 0) : (ds->type == JSON_NUMBER ? ds->u.number : 0);
+    /* a shape field is drawn undeformed unless a number is given (the schema's default "auto" reaches here as given) */
+    bool autoscale = qs.q != Q_SHAPE && (!ds || (json_str(ds) && !strcmp(json_str(ds), "auto")));
+    double scale = autoscale ? (umax > 0 ? fmax(1, nice_scale(0.08 * size / umax)) : 0) : (ds && ds->type == JSON_NUMBER ? ds->u.number : 0);
     char title[256], legend[96], marker[64];
     if (o.title[0]) snprintf(title, sizeof title, "%s", o.title);
     else if (scale > 0) snprintf(title, sizeof title, "%s (nodal average), deformation x%g", qs.label, scale);
@@ -645,13 +671,14 @@ static void op_results_export(Engine *e, JsonValue *p, OpResult *out) {
     JsonValue *files = json_array();
     for (size_t i = 0; i < json_len(formats); i++) {
         const char *fmt = json_str(json_at(formats, i));
-        const char *fname = !strcmp(fmt, "vtu") ? "results.vtu" : (!strcmp(fmt, "csv") ? "nodes.csv" : "summary.json");
+        const char *fname = !strcmp(fmt, "vtu") ? "results.vtu" : (!strcmp(fmt, "csv") ? "nodes.csv" : (!strcmp(fmt, "npz") ? "results.npz" : "summary.json"));
         char path[NV_PATH_MAX];
         path_join(path, sizeof path, dir, fname);
         bool ok;
         err[0] = 0;
         if (!strcmp(fmt, "vtu")) ok = static_export_vtu(r, path, err, sizeof err);
         else if (!strcmp(fmt, "csv")) ok = static_export_csv(r, path, err, sizeof err);
+        else if (!strcmp(fmt, "npz")) ok = static_export_npz(r, path, err, sizeof err);
         else ok = r->summary && json_write_file(path, r->summary, JSON_PRETTY | JSON_SORTED);
         if (!ok) {
             json_free(files);
@@ -672,6 +699,10 @@ static void op_results_export(Engine *e, JsonValue *p, OpResult *out) {
                                               "von_mises_nodal_average_pa, reaction_force_n, prescribed_displacement; per element "
                                               "von_mises_gauss_point_max_pa, stress_gauss_point_mean_pa, body, material. SI units, build frame."
                         : !strcmp(fmt, "csv") ? "one row per node: coordinates and displacements in mm, stresses in MPa, reactions in N"
+                        : !strcmp(fmt, "npz") ? "NumPy .npz (numpy.load(path, allow_pickle=False)): nodes, elements, boundary faces with their STL "
+                                                "triangles, displacements, reactions, nodal and Gauss-point stresses, von Mises, Gauss-point "
+                                                "positions and the recorded selections, SI units; the member metadata (uint8 JSON) names every "
+                                                "array with its shape and unit (docs/contracts/results-npz.md)"
                                               : "analysis summary: model, solver, checks, reactions, loads, warnings, interpretation");
         json_push(files, fo);
     }
@@ -717,7 +748,20 @@ static void op_results_quantities(Engine *e, JsonValue *p, OpResult *out) {
         JsonValue *o = json_object();
         json_set_string(o, "selection", sel);
         json_set(o, "direction", json_clone(json_get(rq, "direction")));
-        if (!direction_from_json(json_get(rq, "direction"), d, err, sizeof err) || !static_region_displacement(r, sel, d, &rd, err, sizeof err)) {
+        ResultMesh rm = static_result_mesh(r);
+        ResultSet rs = {0};
+        OpResult why = {0};
+        bool have = direction_from_json(json_get(rq, "direction"), d, err, sizeof err);
+        if (have && !results_set_find(e, &rm, id, sel, &rs, &why)) {
+            have = false;
+            snprintf(err, sizeof err, "%s", why.error ? json_get_str(why.error, "message", "the selection cannot be used") : "the selection cannot be used");
+        }
+        op_result_free(&why);
+        if (have && !static_region_displacement_set(r, rs.set, d, &rd, err, sizeof err)) have = false;
+        if (have && rs.mapped) json_set_string(o, "selection_source", rs.source);
+        if (have && rs.note[0]) json_set_string(o, "note", rs.note);
+        results_set_free(&rs);
+        if (!have) {
             json_set_string(o, "error", err);
         } else {
             json_set(o, "unit_direction", json_vec3(d[0], d[1], d[2]));
@@ -728,6 +772,17 @@ static void op_results_quantities(Engine *e, JsonValue *p, OpResult *out) {
             json_set_number(o, "mean_along_direction_mm", 1e3 * rd.along);
             json_set_number(o, "min_along_direction_mm", 1e3 * rd.min_along);
             json_set_number(o, "max_along_direction_mm", 1e3 * rd.max_along);
+        }
+        if (have && r->shape && r->shape->grad) { /* the shape sensitivity: moving this selection's faces outward */
+            ResultSet rs2 = {0};
+            OpResult why2 = {0};
+            if (results_set_find(e, &rm, id, sel, &rs2, &why2)) {
+                double dj = static_shape_set_derivative(r, rs2.set);
+                if (r->shape->objective == 0) json_set_number(o, "shape_derivative_j_per_mm", 1e-3 * dj);
+                else json_set_number(o, "shape_derivative_mm_per_mm", dj);
+            }
+            op_result_free(&why2);
+            results_set_free(&rs2);
         }
         json_push(ro, o);
     }
@@ -777,6 +832,8 @@ static void op_results_quantities(Engine *e, JsonValue *p, OpResult *out) {
     json_set(v, "balance", static_balance_json(r, ap));
     json_set(v, "mass", static_mass_json(m));
     json_set(v, "deformation", static_deformation_json(r));
+    JsonValue *shape_block = static_shape_quantities_json(r); /* analysis_run sensitivity: its value, or its error */
+    if (shape_block) json_set(v, "shape_sensitivity", shape_block);
     JsonValue *units = json_set_object(v, "units");
     json_set_string(units, "length", "mm");
     json_set_string(units, "force", "N");

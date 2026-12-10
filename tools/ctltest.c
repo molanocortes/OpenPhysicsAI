@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,14 @@ static CtlClient *conn(void) {
 }
 
 static bool send_str(CtlClient *c, const char *s) { return ctl_send_raw(c, s, strlen(s), 2000); }
+
+/* a pause that does not sleep on a timer: under macOS background QoS (taskpolicy -b) timers are coalesced, and two
+ * usleep(30000) took 363 ms on average and more than the server's 400 ms for an incomplete message in 16 of 40 pairs
+ * (docs/release/GATES.md, criterion (k)); a wait that yields until the monotonic clock has moved on is not coalesced */
+static void pause_ms(int ms) {
+    long long end = net_now_ms() + ms;
+    while (net_now_ms() < end) sched_yield();
+}
 
 static JsonValue *recv_msg(CtlClient *c, int timeout_ms) {
     char err[256];
@@ -202,13 +211,17 @@ int main(void) {
     json_free(r);
 
     printf("== framing\n");
+    long long split_ms = net_now_ms();
     send_str(c, "{\"jsonrpc\":\"2.0\",");
-    usleep(30000);
+    pause_ms(30);
     send_str(c, "\"id\":\"split\",\"meth");
-    usleep(30000);
+    pause_ms(30);
     send_str(c, "od\":\"ping\"}\n");
+    split_ms = net_now_ms() - split_ms;
     JsonValue *m = recv_msg(c, 2000);
-    CHECK(m && !strcmp(json_get_str(m, "id", ""), "split") && json_get(m, "result"), "request split over three writes");
+    CHECK(m && !strcmp(json_get_str(m, "id", ""), "split") && json_get(m, "result"),
+          "request split over three writes (they took %lld ms; the server allows an incomplete message %d ms)", split_ms,
+          sc.message_timeout_ms);
     json_free(m);
     send_str(c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n\n  \n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n");
     for (int k = 1; k <= 3; k++) {

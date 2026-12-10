@@ -59,11 +59,15 @@ typedef enum {
     BC_CONVECTION,
     BC_RADIATION,
     BC_HEAT_SOURCE,
+    /* constraints that tie the model to itself (GOALS.md G22 item 2): a cut of a periodic sector tied to its partner,
+     * for displacements and temperatures; a face whose nodes share one displacement along a direction */
+    BC_CYCLIC,
+    BC_COUPLED,
     BC_KIND_COUNT
 } BcKind;
 const char *bc_kind_name(BcKind k);
 int bc_kind_from_name(const char *s);
-bool bc_is_constraint(BcKind k); /* prescribed displacement */
+bool bc_is_constraint(BcKind k); /* a support: prescribed, sliding, coupled or cyclic displacement */
 bool bc_is_thermal(BcKind k);
 
 enum { BC_SCHEDULE_MAX = 32 };
@@ -90,7 +94,27 @@ typedef struct BoundaryCondition {
     Provenance source;
     char selection_hash[65]; /* the selection's resolved set when the condition was applied */
     uint64_t revision;
+    /* cyclic symmetry: selection is side A, partner side B, which is A turned by `magnitude` radians (0: measured from
+     * the selections) about the axis through origin (m) along vec. Coupled displacement: the nodes of the selection share
+     * one displacement along vec (unit), and `magnitude` is the resultant force along it (N; 0 leaves the face free in
+     * that direction, the free end of generalized plane strain) */
+    char partner[64];
+    char partner_hash[65];
+    double origin[3];
+    /* a point support (fixed or displacement): held at the one mesh node nearest to point (m, build frame) instead of
+     * on a selection; the way to remove rigid motion without holding a surface (a 3-2-1 support) */
+    unsigned char at_point;
+    double point[3];
+    /* values that vary along the part (bctable.h): the table as given, {"table": {...}, "unit": "..."}, owned. [0] the
+     * value (convection coefficient, heat flux or pressure), [1] the ambient temperature of convection; NULL where the
+     * constant above applies. Freed by bc_free_data. */
+    JsonValue *table[2];
 } BoundaryCondition;
+
+/* frees what a condition owns (its tables) and leaves it empty */
+void bc_free_data(BoundaryCondition *b);
+/* true when any value of the condition is tabulated */
+bool bc_is_tabulated(const BoundaryCondition *b);
 
 /* the schedule factor of a condition at time t (1 without a schedule) */
 double bc_schedule_factor(const BoundaryCondition *b, double t);

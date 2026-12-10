@@ -11,3 +11,13 @@ ui_walkthroughs | 15 | 45 | make test-ui; for w in --simplewalk --stopwalk --wal
 
 # The fire's plume since the room engine: a real shift or an unconverged 30 s average? Two minutes of averaging decide (docs/lab/fire.md).
 fire_plume_long_average | 80 | 150 | make build/firetest && FIRE_T_END=128 ./build/firetest
+
+# openphysics-queue's estimates (criterion (d) of docs/platform/README.md section 5) on a machine no session is loading:
+# memory met it on 2026-10-08; time missed at one of five sizes in each run while other sessions held the load average
+# at 25 to 75 (docs/queue.md, Verification).
+queue_estimates | 12 | 45 | make openphysics-queue openphysics-ctl openphysics-mcp && python3 tools/queuetest.py --estimates
+
+# O3 of the structural verification (docs/release/REFERENCE_CASES.md): the finest hex8 and TET10 meshes solved directly
+# as well as iteratively; direct factors of up to 144 million stored doubles (about 1.2 GB; 184 million entries before the
+# supernodal solver of 2026-11-05), so only on a machine no session loads.
+structural_order_o3 | 40 | 120 | make test-order-full

@@ -1,7 +1,11 @@
 /* jobs.h - asynchronous jobs: one worker thread runs queued jobs in submission order (each solve already uses all
  * performance cores), with progress, cooperative cancellation and results that stay available after the client that
  * started them disconnects. Result data of the newest few succeeded jobs stays in memory; older results are reloaded
- * from their run directories on demand. No engine or project state is touched by the worker. */
+ * from their run directories on demand. No engine or project state is touched by the worker.
+ * A job whose run directory is named after it (runs/<job_id>) keeps its record there, job.json, rewritten at every change
+ * of state, and holds the directory's lock while it is queued or running, so that other processes and later sessions
+ * can tell a finished job from a running or an interrupted one (runindex.h). Submitting into a run directory that another
+ * live process holds fails. */
 #pragma once
 
 #include <stdbool.h>

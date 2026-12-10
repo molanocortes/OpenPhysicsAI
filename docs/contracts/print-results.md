@@ -141,6 +141,33 @@ during the print, and that depth; `scope.not_modelled` drops "adhesion failure d
 that never lets go. Verified in `mechtest --printing` against a bimetal strip's closed form, 7 E eps^2 t / 32 (+0.08 %),
 with a tougher bond holding and a weaker one peeling to a short ligament whose free arms take the bimetal's curvature.
 
+**Amendment, 2026-11-07: the thermal history against a measurement (GOALS.md G20 step 12).** The thermal half of the
+print was compared with measured temperatures for the first time: the infrared surface temperatures Trofimov et al. 2022
+recorded on their 60 x 10 x 4 mm PLA thermography plate (calibration data, kept outside the repository), with this job's
+engine (`fff_simulate`) driven on a structured mesh of the plate by `tools/g20_fff_thermal.py` and `build/g20fffthermal`
+(one cell per road and per printed layer, the path as G-code, one chunk per road). On round one's stated inputs (bed 60
+C as programmed, 15 W/(m^2 K), emissivity 0.9) 1 of the 27 recorded points stays within 10 K at 60 % of its samples and
+none of the three times to 65 C is within 25 %: the model is 27 to 43 K warmer on average, by layer, in the 0.2 to 2.2 s
+after a road is laid, and 2 to 17 K warmer at the end of a layer. On the authors' own boundary values (the bed surface
+at 52 C, 71 W/(m^2 K), their PLA; calibration use) the end-of-layer fields come within 10 K at 41 to 46 of 49 points,
+while the seconds after a road is laid stay 12 to 26 K too warm on average. That is not the one cell through a printed
+layer: on the first layer, 2, 4 and 8 cells move each point's mean by 0.2 to 10 K, and warmer. Nor the one cell across a
+road, though it starts a road laid beside an earlier one about 30 K cold, since the road's top centre shares the earlier
+road's cooled nodes: on the first layer 2 and 4 cells across a road remove that, move the agreement by 5 to 12 of 268
+samples and leave the inner roads cooling faster than the edge road, where their records cool more slowly (added on
+review, 2026-11-07; each road is still laid at once). No measured record begins near the nozzle's 210 C, while the
+model's clock starts at deposition: on the authors' boundary values the model falls to each record's first value 0.08 to
+0.28 s after the road is laid, and read from there (a diagnostic, never the step's score) it agrees at 21 of 27 points
+(restated on review, 2026-11-08, as the model's own times: the sentence quoted the range of the measured first values,
+which stay outside the repository). The scored runs' time step, 16 substeps per road, is not converged: checked against
+a slab's series solution (S7), and on the first layer 256 substeps put every point 1.7 to 3.5 K cooler and every time to
+65 C 0.09 to 0.11 s earlier, so that on round one's inputs one more point and one more time come within their limits and
+the step still fails (added on review, 2026-11-08). Both runs met the heat balances of `mechtest --printing` P-3:
+deposition identity 1.2e-15, worst step balance 4.7e-9 and 2.3e-9, whole-print balance 5.2e-11 and 1.1e-10 (this
+sentence corrected on review, 2026-11-07: it said 1e-10 or better, which the worst step balances are not).
+`measured_accuracy` and `scope` of this job are unchanged; the record, the diagnostics and what follows are in GOALS.md
+G20 step 12.
+
 The implemented stress law accumulates increments evaluated along the temperature path. A changed modulus does not
 rescale previously accumulated stress; above the relaxation temperature the stress is reset instantly. Exact
 integration of `E(T) alpha(T) dT` verifies this chosen incremental law. It does not supply a time-dependent polymer
@@ -212,6 +239,16 @@ skipped 3 of 55 increments at 4 mm and 1 of 72 at 3 mm, so it is off by default.
 stress history: the skipped temperature change is integrated by the next increment that runs (the restrained-bar check
 in `test_fff_print` shows one increment and five give the same stress), only the stored frame in between repeats the
 previous mechanical state.
+
+**Since 2026-11-04 the release step fits the guard** ([analysis.md](../analysis.md), "The direct solver: supernodal
+Cholesky in every static solve", S5). The static direct solves, these increments included, factorise with the supernodal
+Cholesky of `src/fem/snchol.c` in the plane-cut ordering (`src/fem/direct.c`), and the 60-million guard counts the
+doubles that factor stores. On the bridge meshed again at 3 mm through amprint's operations (25 240 elements, so not
+exactly the mesh above; its release step has 126 774 equations), the old ordering needs 61.1 million entries, over the
+guard as recorded above, and the new factor stores 34.7 million doubles (265 MB), under it: the automatic solver would
+now solve the release step directly instead of falling back to the iterative one (an analysis of its pattern, not a
+print). Whether the whole print now meets the 180 s target was not run: it is longer than a session may run on the Mac
+and waits for the Surface node. The 3 mm figures above are the record of the code before that date and were not rerun.
 
 ## 7. Acceptance
 
@@ -320,3 +357,14 @@ temperature, loses to the air within 2 % of h A dT and of eps sigma A (T_bed^4 -
 degrees bitwise as before. Measured: 0 degrees -0.015 % and -0.049 % (the 0.015 K the wall sits below the bed), 30
 degrees -0.99 % and -1.03 %, 45 degrees -1.37 % and -1.41 %; before the change the turned walls lost 29.1 and 32.8 %
 too much. Records in `validation/g22-voxel-loads/print-before/` and `print-after/`.
+
+## 11. The engine's thermal half alone, for the LPBF build's thermal history (2026-11-08)
+
+`fff_simulate` gained a thermal-only mode for the LPBF build's layer-lumped thermal history
+([lpbf-build.md section 23](lpbf-build.md#23-a-layer-lumped-thermal-history-of-the-build-thermal_history-2026-11-08)):
+`FffProcess.thermal_only` creates no stress history (no modulus or expansion table is needed), neither releases a bed
+nor removes supports, and gives frames without displacement or stress; `FffProcess.layer_dwell` adds a time to every
+simulation layer laid at once (the LPBF recoat), and the deposition rate may then be infinite; `FffFrame.sum` points at
+the running heat ledger. `mech_print_run` sets none of them (its positional initialiser leaves them zero and false), so
+every FFF print solves exactly what it solved before: `./build/mechtest --printing` gives every line of the base's run
+equal apart from seconds (V23g of that section).

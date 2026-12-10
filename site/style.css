@@ -232,6 +232,8 @@ video.playing { cursor: default; }
 .menu-panel a { padding: 11px 12px; border-radius: 10px; text-decoration: none; font-size: 16px; }
 .menu-panel a:hover, .menu-panel a:focus-visible { background: var(--page); }
 @media (max-width: 860px) { .menu { display: block; } }
+/* the front page's header carries more links than the others: they go into the menu sooner, before they wrap */
+@media (max-width: 1100px) { .top-long .nav { display: none; } .top-long .menu { display: block; } }
 /* on a phone the header keeps the name and the menu; the hero's own Download button is right below it */
 @media (max-width: 520px) { .top-row .btn-small { display: none; } .top-row { gap: 12px; } }
 

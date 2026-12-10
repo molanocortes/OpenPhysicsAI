@@ -3,8 +3,9 @@
  *  Mesher: M1 cube on lattice planes, M2 sphere (volume convergence), M3 thin plate with a hole (no lost wall), M6
  *  conformity checked on every mesh. M4 / M5 (the owner's STL files) run with --stl, they are too large for make test:
  *     ./build/tettest --stl FILE.stl --size 2 [--order 1|2] [--scale 0.001]
- *  Elements: see the second half of the file.
- *   make build/tettest && ./build/tettest */
+ *  Elements: see the second half of the file. T7, the observed order of accuracy of TET4 and TET10 on a manufactured
+ *  exact solution (criteria O1 to O4 of docs/release/REFERENCE_CASES.md), runs alone with --order:
+ *   make build/tettest && ./build/tettest && ./build/tettest --order */
 #include "../src/fem/dense.h"
 #include "../src/fem/solid.h"
 #include "../src/geom/bvh.h"
@@ -673,9 +674,17 @@ static int run_stl(const char *path, double size_mm, int order, double scale) {
 }
 
 void tettest_elements(void);
+int tettest_order(long long factor_limit);
 
 int main(int argc, char **argv) {
     g_pool = pool_create(cpu_perf_count() > 0 ? cpu_perf_count() : 4);
+    if (argc > 1 && !strcmp(argv[1], "--order")) { /* T7 alone (docs/release/REFERENCE_CASES.md, O4) */
+        double t0 = now_seconds();
+        int notrun = tettest_order(argc > 3 && !strcmp(argv[2], "--factor-limit") ? atoll(argv[3]) : 0);
+        pool_destroy(g_pool);
+        printf("\ntettest --order: %d passed, %d failed, %d not run on this machine (%.1f s)\n", g_pass, g_fail, notrun, now_seconds() - t0);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "--stl")) {
         double size = 2, scale = 1e-3;
         int order = 1;
@@ -1281,4 +1290,215 @@ void tettest_elements(void) {
     test_t4_kirsch();
     test_t5_fillet();
     test_t6_balance();
+}
+
+/* ==== T7: observed order of accuracy on a manufactured exact solution ===============================================
+ * Criteria O1 to O4 of docs/release/REFERENCE_CASES.md ("Structural verification"), written 2026-11-04 before the first
+ * run. The unit cube, E = 1, nu = 0.3, u = grad phi with the harmonic phi = exp(x) sin y + x^3 - 3 x z^2 (div u = 0 and
+ * lap u = 0: no body force), prescribed at every boundary node (the mid-edge ones of TET10 too); Kuhn meshes of n = 2,
+ * 4, 8, 16 cubes a side. L2 with a 64-point conical product rule (exact to degree 5); the energy norm of the criterion
+ * from the solver's Gauss-point strains, and the same norm with the 64-point rule reported beside it. */
+static void mms_u(const double p[3], double u[3]) {
+    double ex = exp(p[0]);
+    u[0] = ex * sin(p[1]) + 3 * p[0] * p[0] - 3 * p[2] * p[2];
+    u[1] = ex * cos(p[1]);
+    u[2] = -6 * p[0] * p[2];
+}
+
+static void mms_eps(const double p[3], double e[6]) {
+    double ex = exp(p[0]);
+    e[0] = ex * sin(p[1]) + 6 * p[0], e[1] = -ex * sin(p[1]), e[2] = -6 * p[0];
+    e[3] = 2 * ex * cos(p[1]), e[4] = 0, e[5] = -12 * p[2];
+}
+
+static double energy_density(const double D[6][6], const double d[6]) {
+    double s = 0;
+    for (int i = 0; i < 6; i++)
+        for (int k = 0; k < 6; k++) s += d[i] * D[i][k] * d[k];
+    return s;
+}
+
+/* the conical product (Stroud) rule on the reference tetrahedron: 4-point Gauss-Legendre in each of s, t, v on [0, 1],
+ * xi = s, eta = t (1 - s), zeta = v (1 - s)(1 - t), weight (1 - s)^2 (1 - t); 64 points, weights summing to 1/6, exact
+ * for polynomials of degree 5 */
+static void conical_rule(double L[64][4], double w[64]) {
+    static const double X[4] = {-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526};
+    static const double W[4] = {0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538};
+    int q = 0;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            for (int k = 0; k < 4; k++, q++) {
+                double s = 0.5 * (X[i] + 1), t = 0.5 * (X[j] + 1), v = 0.5 * (X[k] + 1);
+                double xi = s, eta = t * (1 - s), zeta = v * (1 - s) * (1 - t);
+                L[q][0] = 1 - xi - eta - zeta, L[q][1] = xi, L[q][2] = eta, L[q][3] = zeta;
+                w[q] = 0.125 * W[i] * W[j] * W[k] * (1 - s) * (1 - s) * (1 - t);
+            }
+}
+
+typedef struct {
+    double l2, energy, energy_hi, secs, umax;
+    int neq, nn;
+    long long factor_nnz; /* the direct factor's entries; when the guard refused it, the entries it would have needed */
+    bool direct;          /* solved directly (false: the guard refused the factor and the iterative solver solved it) */
+} TMms;
+
+/* the direct solver's factor guard of T7: the engine's default (60 million entries, about 0.7 GB) unless --factor-limit
+ * sets another (docs/release/REFERENCE_CASES.md, amendment of 2026-11-04) */
+static long long g_factor_limit = 60000000LL;
+static int g_notrun;
+
+static bool mms_tet(int type, int n, SolidSolver solver, TMms *res, double **u_out) {
+    long long refused = 0;
+    TMesh m;
+    kuhn_box(n, n, n, 1, 1, 1, type, &m);
+    unsigned char *fixed = calloc(3 * (size_t)m.nn, 1);
+    double *val = calloc(3 * (size_t)m.nn, sizeof(double));
+    for (int i = 0; i < m.nn; i++) {
+        const double *p = m.xyz + 3 * (size_t)i;
+        bool b = false;
+        for (int k = 0; k < 3; k++) b |= fabs(p[k]) < 1e-12 || fabs(p[k] - 1) < 1e-12;
+        if (!b) continue;
+        mms_u(p, val + 3 * (size_t)i);
+        fixed[3 * i] = fixed[3 * i + 1] = fixed[3 * i + 2] = 1;
+    }
+    SolidMaterial mat = {1, 0.3, 1};
+    HexModel hm = {m.nn, m.ne, m.xyz, m.conn, NULL, 1, &mat, HEX8_FULL, NULL, .elem_type = type};
+    SolidLoads L = {fixed, val, NULL, NULL, {0, 0, 0}};
+    SolidOptions o = {solver, 1e-13, 200000, g_factor_limit, g_pool, NULL, NULL};
+    SolidResult r;
+    char err[256];
+    bool ok = solid_solve(&hm, &L, &o, &r, err, sizeof err);
+    if (!ok && solver == SOLID_SOLVER_DIRECT && sscanf(err, "direct solver needs %lld", &refused) == 1) { /* over the guard */
+        o.solver = SOLID_SOLVER_PCG;
+        ok = solid_solve(&hm, &L, &o, &r, err, sizeof err);
+    }
+    if (!ok) {
+        printf("  %s n = %d solve failed: %s\n", TNAME(type), n, err);
+        free(fixed), free(val), tmesh_free(&m);
+        return false;
+    }
+    double D[6][6], CL[64][4], CW[64], GL[TET_MAX_GP][4], GW[TET_MAX_GP];
+    isotropic_D(1, 0.3, D);
+    conical_rule(CL, CW);
+    tet_gauss_points(type, GL, GW);
+    int npe = m.npe, ng = tet_gauss_count(type);
+    double e0 = 0, eg = 0, eh = 0;
+    for (int e = 0; e < m.ne; e++) {
+        double X[10][3], ue[30];
+        for (int a = 0; a < npe; a++)
+            for (int k = 0; k < 3; k++) {
+                int nd = m.conn[(size_t)npe * e + a];
+                X[a][k] = m.xyz[3 * (size_t)nd + k], ue[3 * a + k] = r.u[3 * (size_t)nd + k];
+            }
+        for (int q = 0; q < 64; q++) {
+            double N[10], dN[10][3], J[3][3], dNdx[10][3], x[3] = {0, 0, 0}, uh[3] = {0, 0, 0}, ux[3], d6[6] = {0, 0, 0, 0, 0, 0}, ex6[6];
+            tet_shape(type, CL[q], N, dN);
+            double w = CW[q] * tet_jacobian(type, (const double (*)[3])X, (const double (*)[3])dN, J, dNdx);
+            for (int a = 0; a < npe; a++)
+                for (int k = 0; k < 3; k++) x[k] += N[a] * X[a][k], uh[k] += N[a] * ue[3 * a + k];
+            mms_u(x, ux);
+            for (int k = 0; k < 3; k++) e0 += w * (uh[k] - ux[k]) * (uh[k] - ux[k]);
+            for (int a = 0; a < npe; a++) {
+                const double *d = dNdx[a], *v = ue + 3 * a;
+                d6[0] += d[0] * v[0], d6[1] += d[1] * v[1], d6[2] += d[2] * v[2];
+                d6[3] += d[1] * v[0] + d[0] * v[1], d6[4] += d[2] * v[1] + d[1] * v[2], d6[5] += d[0] * v[2] + d[2] * v[0];
+            }
+            mms_eps(x, ex6);
+            for (int k = 0; k < 6; k++) d6[k] -= ex6[k];
+            eh += w * energy_density(D, d6);
+        }
+        double dv[TET_MAX_GP];
+        tet_gauss_dv(type, (const double (*)[3])X, dv);
+        for (int g = 0; g < ng; g++) { /* the criterion's energy norm: the solver's own Gauss-point strains and weights */
+            double N[10], x[3] = {0, 0, 0}, ex6[6], d6[6];
+            tet_shape(type, GL[g], N, NULL);
+            for (int a = 0; a < npe; a++)
+                for (int k = 0; k < 3; k++) x[k] += N[a] * X[a][k];
+            mms_eps(x, ex6);
+            for (int k = 0; k < 6; k++) d6[k] = r.gp_strain[6 * ((size_t)ng * e + g) + k] - ex6[k];
+            eg += dv[g] * energy_density(D, d6);
+        }
+    }
+    res->l2 = sqrt(e0), res->energy = sqrt(eg), res->energy_hi = sqrt(eh);
+    res->secs = r.stats.seconds, res->neq = r.neq, res->nn = m.nn, res->factor_nnz = refused ? refused : (long long)r.stats.factor_nnz;
+    res->direct = o.solver == SOLID_SOLVER_DIRECT;
+    res->umax = 0;
+    for (int i = 0; i < 3 * m.nn; i++) res->umax = fmax(res->umax, fabs(r.u[i]));
+    if (u_out) {
+        *u_out = malloc(3 * (size_t)m.nn * sizeof(double));
+        memcpy(*u_out, r.u, 3 * (size_t)m.nn * sizeof(double));
+    }
+    solid_result_free(&r);
+    free(fixed), free(val), tmesh_free(&m);
+    return true;
+}
+
+static void t7_row(int n, const TMms *R, const TMms *prev) {
+    char fac[48];
+    snprintf(fac, sizeof fac, R->direct ? "%lld" : "PCG (%lld)", R->factor_nnz);
+    if (!prev)
+        printf("  %-6d %-9d %-12.4e %-6s %-12.4e %-6s %-12.4e %-6s %-20s %.2f\n", n, R->neq, R->l2, "", R->energy, "", R->energy_hi, "", fac, R->secs);
+    else
+        printf("  %-6d %-9d %-12.4e %-6.3f %-12.4e %-6.3f %-12.4e %-6.3f %-20s %.2f\n", n, R->neq, R->l2, log2(prev->l2 / R->l2), R->energy,
+               log2(prev->energy / R->energy), R->energy_hi, log2(prev->energy_hi / R->energy_hi), fac, R->secs);
+    fflush(stdout);
+}
+
+static void test_t7_order(void) {
+    printf("== T7. observed order of accuracy, manufactured solution u = grad(exp(x) sin y + x^3 - 3 x z^2) on Kuhn meshes of the unit cube\n");
+    printf("  (factor: the direct solver's entries; PCG (N): over the guard of %lld entries, solved iteratively at 1e-13, N entries needed)\n", g_factor_limit);
+    const int NS[4] = {2, 4, 8, 16};
+    for (int type = SOLID_ELEM_TET4; type <= SOLID_ELEM_TET10; type++) {
+        double pl_want = type == SOLID_ELEM_TET10 ? 3 : 2, pe_want = type == SOLID_ELEM_TET10 ? 2 : 1, t0 = now_seconds(), *U[4] = {NULL, NULL, NULL, NULL};
+        printf("  %s (energy 64: the reported norm from the nodal field with the 64-point rule)\n  %-6s %-9s %-12s %-6s %-12s %-6s %-12s %-6s %-20s %s\n", TNAME(type),
+               "n", "eq", "L2", "order", "energy", "order", "energy 64", "order", "factor", "seconds");
+        TMms R[4];
+        bool ok = true;
+        for (int i = 0; i < 4 && ok; i++) {
+            ok = mms_tet(type, NS[i], SOLID_SOLVER_DIRECT, &R[i], &U[i]);
+            if (ok) t7_row(NS[i], &R[i], i ? &R[i - 1] : NULL);
+        }
+        CHECK(ok, "%s: every mesh solved", TNAME(type));
+        if (ok) {
+            for (int i = 2; i < 4; i++) {
+                double pl = log2(R[i - 1].l2 / R[i].l2), pe = log2(R[i - 1].energy / R[i].energy);
+                CHECK(fabs(pl - pl_want) <= 0.25, "O1 %s: L2 order %.3f from n = %d to %d within 0.25 of %.0f", TNAME(type), pl, NS[i - 1], NS[i], pl_want);
+                CHECK(fabs(pe - pe_want) <= 0.25, "O2 %s: energy order %.3f from n = %d to %d within 0.25 of %.0f", TNAME(type), pe, NS[i - 1], NS[i], pe_want);
+            }
+            /* O3 on the finest mesh solved directly; when that is not the finest, O3 is not run here and the agreement is a report */
+            int k = 3;
+            while (k > 0 && !R[k].direct) k--;
+            if (k < 3) {
+                g_notrun++;
+                printf("  O3 %s: NOT RUN at n = %d on this machine: the direct factor needs %lld entries, over the guard of %lld; it waits for a machine "
+                       "with the memory (./build/tettest --order --factor-limit 400000000)\n",
+                       TNAME(type), NS[3], R[3].factor_nnz, g_factor_limit);
+            }
+            if (R[k].direct) {
+                TMms P;
+                double *up = NULL;
+                bool okp = mms_tet(type, NS[k], SOLID_SOLVER_PCG, &P, &up);
+                CHECK(okp, "%s: the iterative solve at n = %d", TNAME(type), NS[k]);
+                if (okp) {
+                    double du = 0;
+                    for (int i = 0; i < 3 * R[k].nn; i++) du = fmax(du, fabs(U[k][i] - up[i]));
+                    if (k == 3)
+                        CHECK(du <= 1e-8 * R[k].umax, "O3 %s: direct and iterative solutions at n = %d differ by %.2e of the largest displacement", TNAME(type),
+                              NS[k], du / R[k].umax);
+                    printf("  %s direct and iterative at n = %d differ by %.2e of the largest displacement (iterative %.2f s)\n",
+                           k == 3 ? "O3:" : "reported, not O3:", NS[k], du / R[k].umax, P.secs);
+                }
+                free(up);
+            }
+        }
+        for (int i = 0; i < 4; i++) free(U[i]);
+        printf("  %s: %.1f s wall\n", TNAME(type), now_seconds() - t0);
+        fflush(stdout);
+    }
+}
+
+int tettest_order(long long factor_limit) {
+    if (factor_limit > 0) g_factor_limit = factor_limit;
+    test_t7_order();
+    return g_notrun;
 }

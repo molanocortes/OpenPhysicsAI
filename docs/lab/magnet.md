@@ -109,7 +109,11 @@ Apple's Accelerate (1.3 GB, 6.6 s per rotor position on the laptop). The winding
 T (J = curl T), so their current is closed and divergence-free by construction; the torque is Arkkio's, the Maxwell
 stress averaged through the air gap's volume over the whole axial length. With a `drive`, one period of torque (13
 rotor positions) is tabulated and drives the rotor's equation of motion (drive.h); the film shows the solved fields
-turning with the rotor, a whole period being the same solution turned by 30 degrees.
+turning with the rotor, a whole period being the same solution turned by 30 degrees. 3D magnetics (this motor and the
+induction heating below) needs Accelerate's pivoted LDL^T, so it runs on macOS only, and there not with
+`OPENPHYSICS_SPARSE=builtin`, which selects the built-in sparse solver: `labrun` then refuses it before its mesh, as on
+other systems ([kernel.md](kernel.md#without-accelerate-the-built-in-sparse-solver-2026-11-07), the review of
+2026-11-07).
 
 | Check | Against | Criterion | Result |
 |---|---|---|---|

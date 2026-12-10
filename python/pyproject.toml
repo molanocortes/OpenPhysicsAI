@@ -1,0 +1,26 @@
+# The Python client of OpenPhysicsAI, for use from this repository: `pip install -e python/` (or put python/ on
+# sys.path). It is not published. Publishing it, and under what name, is the owner's decision (docs/python.md); the
+# classifier "Private :: Do Not Upload" makes PyPI refuse an upload.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openphysicsai"
+version = "0.1.0.dev0"
+description = "Drive the OpenPhysicsAI engine and read its results from Python (standard library; NumPy optional)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+dependencies = []
+classifiers = [
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+
+[tool.setuptools]
+packages = ["openphysicsai"]

@@ -1,5 +1,6 @@
 /* sparse.c - CSR assembly, PCG and sparse Cholesky */
 #include "sparse.h"
+#include "amg.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -294,7 +295,8 @@ bool pcg_solve(const CsrMatrix *A, const double *b, double *x, const PcgOptions 
     memset(st, 0, sizeof *st);
     double t0 = wall();
     int n = A->n;
-    snprintf(st->method, sizeof st->method, "pcg/%s", o->precond == PRECOND_BLOCK_JACOBI && o->block_of ? "block-jacobi" : "jacobi");
+    bool amg = o->precond == PRECOND_AMG;
+    snprintf(st->method, sizeof st->method, "pcg/%s", amg ? "amg" : (o->precond == PRECOND_BLOCK_JACOBI && o->block_of ? "block-jacobi" : "jacobi"));
     double bnorm = sqrt(dot(b, b, n));
     if (bnorm == 0) {
         memset(x, 0, (size_t)n * sizeof(double));
@@ -303,18 +305,38 @@ bool pcg_solve(const CsrMatrix *A, const double *b, double *x, const PcgOptions 
         return true;
     }
     Precond P;
-    if (!precond_build(A, o, &P, err, errlen)) return false;
+    memset(&P, 0, sizeof P);
+    Amg *H = NULL, *own = NULL;
+    if (amg) {
+        H = o->amg;
+        if (!H) {
+            AmgOptions ao = o->amg_opt ? *o->amg_opt : (AmgOptions){0};
+            if (!ao.pool) ao.pool = o->pool;
+            if (!(H = own = amg_setup(A, &ao, err, errlen))) return false;
+        }
+        const AmgStats *as = amg_stats(H);
+        st->amg_levels = as->levels;
+        st->amg_reused = own == NULL;
+        st->amg_operator_complexity = as->operator_complexity;
+        st->amg_grid_complexity = as->grid_complexity;
+        st->amg_setup_seconds = as->setup_seconds;
+        st->amg_mb = as->memory_mb;
+    } else if (!precond_build(A, o, &P, err, errlen)) {
+        return false;
+    }
     double *r = malloc((size_t)n * sizeof(double)), *z = malloc((size_t)n * sizeof(double));
     double *p = malloc((size_t)n * sizeof(double)), *Ap = malloc((size_t)n * sizeof(double));
     if (!r || !z || !p || !Ap) {
         free(r), free(z), free(p), free(Ap);
         precond_free(&P);
+        amg_free(own);
         snprintf(err, errlen, "out of memory for PCG vectors");
         return false;
     }
     csr_spmv(A, x, Ap, o->pool);
     for (int i = 0; i < n; i++) r[i] = b[i] - Ap[i];
-    precond_apply(&P, r, z);
+    if (H) amg_vcycle(H, r, z);
+    else precond_apply(&P, r, z);
     memcpy(p, z, (size_t)n * sizeof(double));
     double rz = dot(r, z, n);
     double rel = sqrt(dot(r, r, n)) / bnorm;
@@ -341,7 +363,8 @@ bool pcg_solve(const CsrMatrix *A, const double *b, double *x, const PcgOptions 
             snprintf(err, errlen, "cancelled");
             break;
         }
-        precond_apply(&P, r, z);
+        if (H) amg_vcycle(H, r, z);
+        else precond_apply(&P, r, z);
         double rz_new = dot(r, z, n);
         double beta = rz_new / rz;
         rz = rz_new;
@@ -358,6 +381,7 @@ bool pcg_solve(const CsrMatrix *A, const double *b, double *x, const PcgOptions 
     if (ok && !st->converged) snprintf(err, errlen, "conjugate gradients did not converge in %d iterations (relative residual %.3g, target %.3g)", it, rel, o->tol);
     free(r), free(z), free(p), free(Ap);
     precond_free(&P);
+    amg_free(own);
     st->seconds = wall() - t0;
     return st->converged;
 }

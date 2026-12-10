@@ -23,7 +23,7 @@ static bool little_endian(void) {
     return *(unsigned char *)&x == 1;
 }
 
-enum { MAX_ARRS = 33 + 2 * SA_MAX_SETS };
+enum { MAX_ARRS = 37 + 2 * SA_MAX_SETS };
 
 static int array_table(ThermalCase *c, Arr *a) {
     size_t nn = (size_t)c->nnodes, ne = (size_t)c->nelems, nf = (size_t)c->nfaces, no = (size_t)c->noutputs;
@@ -35,11 +35,12 @@ static int array_table(ThermalCase *c, Arr *a) {
         n++;                                                                                                                                          \
     } while (0)
     ADD("xyz", 'd', 3 * nn, &c->xyz);
-    ADD("conn", 'i', 8 * ne, &c->conn);
+    ADD("conn", 'i', (size_t)tc_npe(c) * ne, &c->conn); /* format version 5: 4 or 10 per element on a tetrahedral mesh */
     ADD("elem_mat", 'i', ne, &c->elem_mat);
     ADD("elem_body", 'c', ne, &c->elem_body);
     ADD("face_elem", 'i', nf, &c->face_elem);
     ADD("face_local", 'b', nf, &c->face_local);
+    if (c->face_tri) ADD("face_tri", 'i', nf, &c->face_tri); /* format version 5: boundary faces to STL triangles */
     ADD("fixed", 'b', nn, &c->fixed);
     ADD("fixed_T", 'd', nn, &c->fixed_T);
     ADD("elem_source", 'd', ne, &c->elem_source);
@@ -76,7 +77,11 @@ static int array_table(ThermalCase *c, Arr *a) {
         ADD("mech_vm", 'd', no * nn, &c->mech_vm);
         ADD("mech_peak", 'd', no, &c->mech_peak);
         ADD("mech_umax", 'd', no, &c->mech_umax);
+        if (c->mech_stress) ADD("mech_stress", 'd', 6 * no * nn, &c->mech_stress); /* version 5: the stress tensor at every stored time */
     }
+    /* the stress tensor and plastic strain of an LPBF build, per element (lpbf-build.md section 15), behind their flags */
+    if (c->mech_estress) ADD("mech_stress_element", 'd', 6 * no * ne, &c->mech_estress);
+    if (c->mech_peeq) ADD("mech_peeq", 'd', no * ne, &c->mech_peeq);
     for (int i = 0; i < c->nsets && i < SA_MAX_SETS; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "set%d_nodes", i);
@@ -104,11 +109,23 @@ bool thermal_results_save(const ThermalCase *cc, const char *path, char *err, si
     ThermalCase *c = (ThermalCase *)cc;
     JsonValue *h = json_object();
     json_set_string(h, "format", "navier-am-thermal-results");
-    json_set_int(h, "version", 4);
+    /* version 5: a tetrahedral mesh (its element type and nodes per element stand beside the connectivity, which a
+     * reader of version 4 would misread as 8 nodes per element), or the arrays face_tri and mech_stress; a voxel result
+     * without them stays version 4 */
+    json_set_int(h, "version", c->elem_type || c->face_tri || (c->has_mech && c->mech_stress) ? 5 : 4);
+    if (c->elem_type) {
+        json_set_int(h, "elem_type", c->elem_type);
+        json_set_string(h, "element", c->elem_type == 2 ? "tet10" : "tet4");
+        json_set_int(h, "nodes_per_element", tc_npe(c));
+    }
+    json_set_bool(h, "has_face_tri", c->face_tri != NULL);
+    json_set_bool(h, "has_mech_stress", c->has_mech && c->mech_stress != NULL);
     json_set_bool(h, "has_elem_birth", c->elem_birth != NULL);
     json_set_bool(h, "has_elem_death", c->elem_death != NULL);
     json_set_bool(h, "has_elem_group", c->elem_group != NULL);
     json_set_bool(h, "has_temperature", !c->no_temperature);
+    json_set_bool(h, "has_mech_stress_element", c->mech_estress != NULL);
+    json_set_bool(h, "has_mech_peeq", c->mech_peeq != NULL);
     json_set_int(h, "nhistory", c->nhistory);
     json_set_int(h, "nmesh_nodes", c->nmesh_nodes);
     json_set_bool(h, "has_node_map", c->tnode_mesh != NULL);
@@ -128,7 +145,7 @@ bool thermal_results_save(const ThermalCase *cc, const char *path, char *err, si
         json_set_number(o, "heat_b_to_a", c->group_budget.interface_heat[i]);
         json_push(ctc, o);
     }
-    json_set_string(h, "kind", c->settings.cht ? "conjugate_heat_transfer" : (c->settings.mechanical ? "thermomechanical" : "transient_thermal"));
+    json_set_string(h, "kind", thermal_case_analysis(&c->settings));
     json_set_string(h, "byte_order", "little");
     json_set_string(h, "job_id", c->job_id);
     json_set_int(h, "nnodes", c->nnodes);
@@ -151,6 +168,7 @@ bool thermal_results_save(const ThermalCase *cc, const char *path, char *err, si
     json_set_int(st, "output_every", c->settings.output_every);
     json_set_bool(st, "mechanical", c->settings.mechanical);
     json_set_string(st, "time_stepping", c->settings.stepping == THERMAL_STEPPING_ADAPTIVE ? "adaptive" : "fixed");
+    if (c->settings.steady) json_set_bool(st, "steady", true);
     if (c->settings.cht) {
         json_set_bool(st, "cht", true);
         json_set_string(st, "fluid_body", c->settings.fluid_body);
@@ -167,6 +185,13 @@ bool thermal_results_save(const ThermalCase *cc, const char *path, char *err, si
         json_set_number(o, "mesh_area", c->bc[i].mesh_area);
         if (c->bc[i].load_area > 0) json_set_number(o, "load_area", c->bc[i].load_area);
         json_set_number(o, "nominal", c->bc[i].requested[0]);
+        if (c->bc[i].tabulated) { /* applied [0], [1] and closed form on the STL [0], [1] (bctable.h) */
+            json_set_int(o, "tabulated", c->bc[i].tabulated);
+            double ti[4] = {c->bc[i].table_applied[0], c->bc[i].table_applied[1], c->bc[i].table_stl[0], c->bc[i].table_stl[1]};
+            for (int k = 0; k < 4; k++)
+                if (!isfinite(ti[k])) ti[k] = 0;
+            json_set(o, "table_integrals", json_numbers(ti, 4));
+        }
         json_push(bcs, o);
     }
     JsonValue *sets = json_set_array(h, "sets");
@@ -272,7 +297,7 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
         goto bad;
     }
     long long version = json_get_int(h, "version", 0);
-    if (strcmp(json_get_str(h, "format", ""), "navier-am-thermal-results") || version < 1 || version > 4) {
+    if (strcmp(json_get_str(h, "format", ""), "navier-am-thermal-results") || version < 1 || version > 5) {
         snprintf(err, errlen, "%s: unsupported results format", path);
         goto bad;
     }
@@ -290,6 +315,11 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
         goto bad;
     }
     c->nnodes = (int)nn, c->nelems = (int)ne, c->nfaces = (int)nf, c->noutputs = (int)no;
+    c->elem_type = version >= 5 ? (int)json_get_int(h, "elem_type", 0) : 0; /* a version 5 voxel file (new arrays only) names none */
+    if (c->elem_type != 0 && c->elem_type != 1 && c->elem_type != 2) {
+        snprintf(err, errlen, "%s: unknown element type in the results header", path);
+        goto bad;
+    }
     c->nsteps = (int)json_get_int(h, "nsteps", 0);
     long long nh = version >= 2 ? json_get_int(h, "nhistory", 0) : 0;
     if (nh < 0 || nh > 200000) {
@@ -340,6 +370,7 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
     c->settings.mechanical = json_get_bool(st, "mechanical", false);
     c->settings.stepping = strcmp(json_get_str(st, "time_stepping", "fixed"), "adaptive") ? THERMAL_STEPPING_FIXED : THERMAL_STEPPING_ADAPTIVE;
     c->settings.cht = json_get_bool(st, "cht", false);
+    c->settings.steady = json_get_bool(st, "steady", false);
     snprintf(c->settings.fluid_body, sizeof c->settings.fluid_body, "%s", json_get_str(st, "fluid_body", ""));
     c->settings.inlet_velocity = json_get_num(st, "inlet_velocity", 0);
     c->settings.inlet_temperature = json_get_num(st, "inlet_temperature", 0);
@@ -354,6 +385,10 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
         c->bc[i].mesh_area = json_get_num(o, "mesh_area", 0);
         c->bc[i].load_area = json_get_num(o, "load_area", 0);
         c->bc[i].requested[0] = json_get_num(o, "nominal", 0);
+        c->bc[i].tabulated = (int)json_get_int(o, "tabulated", 0);
+        double ti[4];
+        if (c->bc[i].tabulated && json_get_numbers(json_get(o, "table_integrals"), ti, 4))
+            c->bc[i].table_applied[0] = ti[0], c->bc[i].table_applied[1] = ti[1], c->bc[i].table_stl[0] = ti[2], c->bc[i].table_stl[1] = ti[3];
     }
     c->nsets = (int)json_len(sets);
     for (int i = 0; i < c->nsets; i++) {
@@ -381,13 +416,21 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
     if (version >= 3 && json_get_bool(h, "has_elem_birth", false)) c->elem_birth = (int *)1; /* placeholder, as above */
     if (version >= 4 && json_get_bool(h, "has_elem_death", false)) c->elem_death = (int *)1;
     if (version >= 4 && json_get_bool(h, "has_elem_group", false)) c->elem_group = (unsigned char *)1;
+    if (version >= 4 && json_get_bool(h, "has_mech_stress_element", false)) c->mech_estress = (double *)1;
+    if (version >= 4 && json_get_bool(h, "has_mech_peeq", false)) c->mech_peeq = (double *)1;
     c->no_temperature = version >= 4 && !json_get_bool(h, "has_temperature", true);
+    if (version >= 5 && json_get_bool(h, "has_face_tri", false)) c->face_tri = (int *)1;
+    if (version >= 5 && c->has_mech && json_get_bool(h, "has_mech_stress", false)) c->mech_stress = (double *)1;
     Arr arr[MAX_ARRS];
     int na = array_table(c, arr);
+    if (c->face_tri == (int *)1) c->face_tri = NULL;
+    if (c->mech_stress == (double *)1) c->mech_stress = NULL;
     if (c->tnode_mesh == (int *)1) c->tnode_mesh = NULL;
     if (c->elem_birth == (int *)1) c->elem_birth = NULL;
     if (c->elem_death == (int *)1) c->elem_death = NULL;
     if (c->elem_group == (unsigned char *)1) c->elem_group = NULL;
+    if (c->mech_estress == (double *)1) c->mech_estress = NULL;
+    if (c->mech_peeq == (double *)1) c->mech_peeq = NULL;
     const JsonValue *al = json_get(h, "arrays");
     if ((int)json_len(al) != na) {
         snprintf(err, errlen, "%s: the array table does not match the header", path);
@@ -444,16 +487,29 @@ ThermalCase *thermal_results_load(const char *path, char *err, size_t errlen) {
                 snprintf(err, errlen, "%s: element death index out of range", path);
                 goto bad;
             }
-    for (size_t i = 0; i < 8 * (size_t)c->nelems; i++)
+    for (size_t i = 0; i < (size_t)tc_npe(c) * (size_t)c->nelems; i++)
         if (c->conn[i] < 0 || c->conn[i] >= c->nnodes) {
             snprintf(err, errlen, "%s: connectivity out of range", path);
             goto bad;
         }
     for (int i = 0; i < c->nfaces; i++)
-        if (c->face_elem[i] < 0 || c->face_elem[i] >= c->nelems || c->face_local[i] > 5) {
+        if (c->face_elem[i] < 0 || c->face_elem[i] >= c->nelems || c->face_local[i] > (c->elem_type ? 3 : 5) || (c->face_tri && c->face_tri[i] < -1)) {
             snprintf(err, errlen, "%s: boundary faces out of range", path);
             goto bad;
         }
+    /* selections are indexes the result operations follow: a damaged file must not send them outside the arrays */
+    for (int s = 0; s < c->nsets; s++) {
+        for (int i = 0; i < c->set[s].nnodes; i++)
+            if (c->set[s].nodes[i] < 0 || c->set[s].nodes[i] >= c->nnodes) {
+                snprintf(err, errlen, "%s: selection nodes out of range", path);
+                goto bad;
+            }
+        for (int i = 0; i < c->set[s].nfaces; i++)
+            if (c->set[s].faces[i] < 0 || c->set[s].faces[i] >= c->nfaces) {
+                snprintf(err, errlen, "%s: selection faces out of range", path);
+                goto bad;
+            }
+    }
     fclose(f);
     free(text);
     json_free(h);
@@ -487,7 +543,11 @@ static bool write_vtu(const ThermalCase *c, int out, const char *path, char *err
     }
     if (c->T)
         for (size_t n = 0; n < nn; n++) tc[n] = c->T[(size_t)out * nn + n] - 273.15;
-    for (size_t e = 0; e < ne; e++) offsets[e] = (int32_t)(8 * (e + 1)), types[e] = 12;
+    /* VTK cell types: 12 hexahedron, 10 tetrahedron, 24 quadratic tetrahedron (VTK's node order is tet.h's: corners, then the
+     * mid-edge nodes of edges 0-1, 1-2, 2-0, 0-3, 1-3, 2-3) */
+    size_t npe = (size_t)tc_npe(c);
+    uint8_t vtk_type = c->elem_type == 2 ? 24 : (c->elem_type == 1 ? 10 : 12);
+    for (size_t e = 0; e < ne; e++) offsets[e] = (int32_t)(npe * (e + 1)), types[e] = vtk_type;
     VtuArray pd[5];
     size_t npd = 0;
     if (c->T) pd[npd++] = (VtuArray){"Float64", "temperature_c", 1, tc, nn * 8}; /* lpbf-build: a build has no temperatures */
@@ -496,8 +556,12 @@ static bool write_vtu(const ThermalCase *c, int out, const char *path, char *err
         pd[npd++] = (VtuArray){"Float64", "displacement_m", 3, c->mech_u + (size_t)out * 3 * nn, 3 * nn * 8};
         pd[npd++] = (VtuArray){"Float64", "von_mises_nodal_average_pa", 1, c->mech_vm + (size_t)out * nn, nn * 8};
     }
+    VtuArray cd[2]; /* an LPBF build's element stress tensor (VTK's symmetric order xx yy zz xy yz xz) and plastic strain */
+    size_t ncd = 0;
+    if (c->mech_estress) cd[ncd++] = (VtuArray){"Float64", "stress_element_mean_pa", 6, c->mech_estress + (size_t)out * 6 * ne, 6 * ne * 8};
+    if (c->mech_peeq) cd[ncd++] = (VtuArray){"Float64", "equivalent_plastic_strain", 1, c->mech_peeq + (size_t)out * ne, ne * 8};
     VtuArray pts = {"Float64", "Points", 3, c->xyz, 3 * nn * 8};
-    VtuArray cells[3] = {{"Int32", "connectivity", 1, c->conn, 8 * ne * 4}, {"Int32", "offsets", 1, offsets, ne * 4}, {"UInt8", "types", 1, types, ne}};
+    VtuArray cells[3] = {{"Int32", "connectivity", 1, c->conn, npe * ne * 4}, {"Int32", "offsets", 1, offsets, ne * 4}, {"UInt8", "types", 1, types, ne}};
     char tmp[NV_PATH_MAX + 16];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
@@ -515,7 +579,17 @@ static bool write_vtu(const ThermalCase *c, int out, const char *path, char *err
                 pd[i].ncomp, (unsigned long long)off);
         off += 8 + pd[i].nbytes;
     }
-    fprintf(f, "      </PointData>\n      <Points>\n");
+    fprintf(f, "      </PointData>\n");
+    if (ncd) {
+        fprintf(f, "      <CellData>\n");
+        for (size_t i = 0; i < ncd; i++) {
+            fprintf(f, "        <DataArray type=\"%s\" Name=\"%s\" NumberOfComponents=\"%d\" format=\"appended\" offset=\"%llu\"/>\n", cd[i].type,
+                    cd[i].name, cd[i].ncomp, (unsigned long long)off);
+            off += 8 + cd[i].nbytes;
+        }
+        fprintf(f, "      </CellData>\n");
+    }
+    fprintf(f, "      <Points>\n");
     fprintf(f, "        <DataArray type=\"%s\" Name=\"%s\" NumberOfComponents=\"%d\" format=\"appended\" offset=\"%llu\"/>\n", pts.type, pts.name, pts.ncomp,
             (unsigned long long)off);
     off += 8 + pts.nbytes;
@@ -527,9 +601,10 @@ static bool write_vtu(const ThermalCase *c, int out, const char *path, char *err
     }
     fprintf(f, "      </Cells>\n    </Piece>\n  </UnstructuredGrid>\n  <AppendedData encoding=\"raw\">\n   _");
     bool ok = true;
-    const VtuArray *all[8];
+    const VtuArray *all[12];
     size_t nall = 0;
     for (size_t i = 0; i < npd; i++) all[nall++] = &pd[i];
+    for (size_t i = 0; i < ncd; i++) all[nall++] = &cd[i];
     all[nall++] = &pts;
     for (int i = 0; i < 3; i++) all[nall++] = &cells[i];
     for (size_t i = 0; i < nall && ok; i++) {

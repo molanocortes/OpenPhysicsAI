@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 #include "../core/base64.h"
@@ -13,6 +14,7 @@
 #include "../ctl/ops_internal.h"
 #include "../ctl/lpbf_build.h"
 #include "../ctl/lpbf_calibrate.h"
+#include "../ctl/lpbf_compensate.h"
 #include "../ctl/print_analysis.h"
 #include "../ctl/static_analysis.h"
 #include "../fem/hex8.h"
@@ -3179,6 +3181,23 @@ static void op_mech_print_run(Engine *e, JsonValue *p, OpResult *out) {
         snprintf(s.probe_label[s.nprobes], sizeof s.probe_label[s.nprobes], "%s", json_get_str(o, "label", "probe"));
         s.nprobes++;
     }
+    const JsonValue *tpj = json_get(p, "toolpath");
+    if (tpj) { /* the slicer's path inside each layer (GOALS.md G26 step 1) */
+        const char *g = json_get_str(tpj, "gcode", "");
+        if (!g[0] || access(g, R_OK) != 0) {
+            json_free(defaults);
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give toolpath.gcode, a G-code file a slicer wrote (print_slice makes one)",
+                    "toolpath.gcode '%s' cannot be read", g);
+            return;
+        }
+        snprintf(s.toolpath_gcode, sizeof s.toolpath_gcode, "%s", g);
+        s.path_chunks = (int)json_get_num(tpj, "chunks_per_layer", 8);
+        if (s.path_chunks < 2 || s.path_chunks > 256) {
+            json_free(defaults);
+            op_fail(out, NV_ERR_INVALID_PARAMS, "between 2 and 256", "toolpath.chunks_per_layer %d is out of range", s.path_chunks);
+            return;
+        }
+    }
     const JsonValue *sup = json_get(p, "supports");
     if (sup) { /* the same supports object as lpbf_build_run; removed after the bed release unless remove is false */
         snprintf(s.sup.body, sizeof s.sup.body, "%s", s.body);
@@ -3486,15 +3505,140 @@ static bool supports_block(const JsonValue *sup, bool remove_default, LpbfSettin
     return true;
 }
 
+/* build_orientation (docs/contracts/lpbf-build.md section 21): "X" (the default) or "Y", which keep their code path, or the
+ * machine angle of the part's model x axis in degrees, a number or "<number> deg", which turns the strain tensor relative
+ * to the mesh and moves nothing else */
+static bool lpbf_parse_orientation(const JsonValue *bo, LpbfSettings *s, OpResult *out) {
+    const char *t = json_str(bo);
+    if (!bo || (t && (!strcmp(t, "X") || !strcmp(t, "Y")))) {
+        s->orientation = t && !strcmp(t, "Y");
+        return true;
+    }
+    double a = NAN;
+    if (bo->type == JSON_NUMBER) {
+        a = bo->u.number;
+    } else if (t) {
+        char *end = NULL;
+        a = strtod(t, &end);
+        while (end && *end == ' ') end++;
+        if (!end || end == t || strcmp(end, "deg")) a = NAN;
+    }
+    if (!isfinite(a)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "build_orientation: \"X\", \"Y\", or the machine angle of the part's long (model x) axis in "
+                "degrees, such as 45 or \"45 deg\"", "build_orientation '%s' is not X, Y or a finite angle", t ? t : "(not a string)");
+        return false;
+    }
+    s->angle_given = true, s->plate_angle = a;
+    return true;
+}
+
+/* scan_strategy (section 21): the machine angle of the hatch of every printed layer and the printed layer thickness, for
+ * a scan-frame inherent strain; refused by name without its printed layer, its source or its provenance */
+static bool lpbf_parse_scan(const JsonValue *p, LpbfSettings *s, bool library, OpResult *out) {
+    const JsonValue *ss = json_get(p, "scan_strategy");
+    if (!ss) {
+        if (!s->scan_frame) return true;
+        op_fail(out, NV_ERR_PRECONDITION, "give scan_strategy {\"start_angle_deg\": ..., \"rotation_per_layer_deg\": ..., \"printed_layer\": "
+                "{\"thickness\": ..., \"source\": ...}, \"provenance\": ..., \"source\": ...}, or angles_deg in place of the start and rotation",
+                "a scan-frame inherent strain needs scan_strategy, the machine angle of the scan vectors of every printed layer");
+        return false;
+    }
+    if (!s->scan_frame) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "give inherent_strain {\"frame\": \"scan\", \"e_parallel\": ..., \"e_perpendicular\": ..., \"e_zz\": ..., "
+                "\"provenance\": ..., \"source\": ...}", "scan_strategy turns a tensor given in the scan frame, and inherent_strain.frame is the "
+                "machine's (%s)", library ? "a library entry is a machine-frame tensor" : "frame machine, the default");
+        return false;
+    }
+    LpbfScan sc;
+    memset(&sc, 0, sizeof sc);
+    const JsonValue *st0 = json_get(ss, "start_angle_deg"), *rot = json_get(ss, "rotation_per_layer_deg"), *ang = json_get(ss, "angles_deg");
+    if ((rot != NULL) == (ang != NULL) || (rot && !st0) || (ang && st0)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "give start_angle_deg with rotation_per_layer_deg, or angles_deg (1 to 64 angles taken in turn)",
+                "the schedule needs one rule: a start and a rotation per layer, or a list of angles; the first layer's angle is never guessed");
+        return false;
+    }
+    bool finite = true;
+    if (rot) {
+        sc.start_deg = st0->type == JSON_NUMBER ? st0->u.number : NAN, sc.rotation_deg = rot->type == JSON_NUMBER ? rot->u.number : NAN;
+        finite = isfinite(sc.start_deg) && isfinite(sc.rotation_deg);
+    } else {
+        sc.nangles = (int)json_len(ang);
+        if (sc.nangles < 1 || sc.nangles > LPBF_SCAN_MAX_ANGLES) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "scan_strategy.angles_deg: 1 to 64 angles", "%d angles given", sc.nangles);
+            return false;
+        }
+        for (int i = 0; i < sc.nangles; i++) {
+            const JsonValue *a = json_at(ang, (size_t)i);
+            sc.angles_deg[i] = a && a->type == JSON_NUMBER ? a->u.number : NAN;
+            finite = finite && isfinite(sc.angles_deg[i]);
+        }
+    }
+    if (!finite) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "scan_strategy angles in degrees, finite numbers", "a scan_strategy angle is not a finite number");
+        return false;
+    }
+    const JsonValue *pl = json_get(ss, "printed_layer");
+    bool present = false;
+    double tp = 0;
+    if (pl && !op_quantity(out, pl, "thickness", DIM_LENGTH, "mm", &tp, &present)) return false;
+    if (!pl || !present) {
+        op_fail(out, NV_ERR_PRECONDITION, "give scan_strategy.printed_layer {\"thickness\": \"0.03 mm\", \"source\": \"the machine's build file\"}",
+                "scan_strategy.printed_layer%s is missing: the printed layer thickness decides which printed layers, and so which hatch angles, "
+                "each simulation layer lumps, and it is never guessed", pl ? ".thickness" : "");
+        return false;
+    }
+    if (!(tp > 0)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "scan_strategy.printed_layer.thickness, a positive length", "the printed layer thickness must be positive");
+        return false;
+    }
+    if (tp < LPBF_SCAN_MIN_PRINTED_LAYER) { /* section 21 (e) */
+        op_fail(out, NV_ERR_INVALID_PARAMS, "check scan_strategy.printed_layer.thickness and its unit (\"0.03 mm\", \"30 um\")",
+                "scan_strategy.printed_layer.thickness of %.4g um is below 1 um, far thinner than any powder layer: most likely a slip of the unit",
+                1e6 * tp);
+        return false;
+    }
+    const char *pls = json_get_str(pl, "source", "");
+    if (!pls[0]) {
+        op_fail(out, NV_ERR_PRECONDITION, "give scan_strategy.printed_layer.source: the document or build file that states the layer thickness",
+                "scan_strategy.printed_layer.source is missing: a printed layer thickness is a process fact with a source");
+        return false;
+    }
+    char ptext[24];
+    Provenance pv = lpbf_provenance(json_get_str(ss, "provenance", ""), ptext, sizeof ptext);
+    const char *src = json_get_str(ss, "source", "");
+    if (pv == PROV_COUNT || !src[0]) {
+        op_fail(out, NV_ERR_PRECONDITION, "give scan_strategy.provenance (user, published, measured, calibrated, inferred or assumed) and "
+                "scan_strategy.source", "scan_strategy.%s is missing: the hatch schedule is a process input with a source",
+                pv == PROV_COUNT ? "provenance" : "source");
+        return false;
+    }
+    sc.printed_layer = tp;
+    s->scan = sc;
+    s->scan_provenance = pv;
+    snprintf(s->scan_prov_text, sizeof s->scan_prov_text, "%s", ptext);
+    snprintf(s->scan_source, sizeof s->scan_source, "%s", src);
+    snprintf(s->printed_layer_source, sizeof s->printed_layer_source, "%s", pls);
+    return true;
+}
+
 /* The settings both LPBF operations take: body, orientation, layer, strain, material, cut, numerics. The strain is
  * optional, because a calibration is what produces it. Returns false with `out` already failed. */
 static bool lpbf_parse_settings(JsonValue *p, LpbfSettings *sp, bool strain_required, OpResult *out) {
     LpbfSettings s;
     memset(&s, 0, sizeof s);
     snprintf(s.body, sizeof s.body, "%s", json_get_str(p, "body", ""));
-    s.orientation = !strcmp(json_get_str(p, "build_orientation", "X"), "Y");
+    if (!lpbf_parse_orientation(json_get(p, "build_orientation"), &s, out)) return false; /* X, Y or an angle (section 21) */
     s.formulation = HEX8_INCOMPATIBLE, s.solver = SOLID_SOLVER_AUTO, s.pcg_tol = 1e-10;
     s.whole_part = !strcmp(json_get_str(p, "mode", "layer_by_layer"), "whole_part");
+    /* floating pieces: "with_layer", every element with its layer as always, or "defer" (GOALS.md G19 step 9) */
+    s.defer_floating = !strcmp(json_get_str(p, "floating", "with_layer"), "defer");
+    /* the YIELD_EXCEEDED check is on the part's own elements unless every element is asked for (supports included) */
+    const char *ysc = json_get_str(json_get(p, "yield_check"), "scope", "part");
+    if (strcmp(ysc, "part") && strcmp(ysc, "all_elements")) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "yield_check.scope: \"part\" (the default) or \"all_elements\"", "unknown yield check scope '%s'", ysc);
+        return false;
+    }
+    s.yield_all_elements = !strcmp(ysc, "all_elements");
     s.strain_provenance = s.material_provenance = s.cut_provenance = PROV_COUNT;
     bool present = false;
     if (!op_quantity(out, p, "layer_thickness_sim", DIM_LENGTH, "mm", &s.layer_thickness, &present)) return false;
@@ -3511,21 +3655,99 @@ static bool lpbf_parse_settings(JsonValue *p, LpbfSettings *sp, bool strain_requ
                 "no named strain set ships with this engine");
         return false;
     }
-    if (st) {
+    /* the frame (section 21): "machine" (the default), or "scan" with e_parallel, e_perpendicular, e_zz and a scan_strategy,
+     * read by the first word (section 21 (d)), so that the engine's own strings ("machine frame, as given" in every build's
+     * model, the fit's "machine frame: ..." and "scan frame: ...") read back when an inherent_strain object is copied */
+    const char *frame = json_get_str(st, "frame", "machine");
+    size_t w = 0;
+    while (frame[w] && ((frame[w] >= 'a' && frame[w] <= 'z') || (frame[w] >= 'A' && frame[w] <= 'Z'))) w++;
+    bool fmachine = w == 7 && !strncmp(frame, "machine", 7), fscan = w == 4 && !strncmp(frame, "scan", 4);
+    if (!fmachine && !fscan) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "inherent_strain.frame: \"machine\" (the default) or \"scan\", read by its first word",
+                "unknown inherent_strain.frame '%.80s'", frame);
+        return false;
+    }
+    s.scan_frame = st && fscan;
+    bool scan_keys = st && (json_get(st, "e_parallel") || json_get(st, "e_perpendicular") || json_get(st, "e_zz"));
+    bool shear_keys = st && (json_get(st, "exy") || json_get(st, "eyz") || json_get(st, "ezx"));
+    if (st && json_get(st, "library") && (s.scan_frame || scan_keys || shear_keys)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "a library entry is a machine-frame tensor of three components: give inherent_strain.frame \"scan\" "
+                "with e_parallel, e_perpendicular and e_zz, provenance and source for a scan strategy",
+                "inherent_strain.library takes its values from the library entry; a frame, scan-frame components or shears beside it are ambiguous");
+        return false;
+    }
+    if (st && json_get(st, "library")) { /* an entry of src/ctl/lpbf_strains.json (docs/contracts/lpbf-build.md section 15) */
+        const char *lib = json_get_str(st, "library", "");
+        char ids[512];
+        lpbf_strain_ids(ids, sizeof ids);
+        if (json_get(st, "exx") || json_get(st, "eyy") || json_get(st, "ezz") || json_get(st, "provenance") || json_get(st, "source") ||
+            json_get(st, "fitted")) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give either inherent_strain.library or exx, eyy, ezz with a provenance and a source",
+                    "inherent_strain.library takes its values, provenance and source from the library entry; typed values beside it are ambiguous");
+            return false;
+        }
+        const JsonValue *en = lpbf_strain_entry(lib);
+        if (!en) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, ids, "no inherent strain '%s' in the library; the hint lists the ids", lib);
+            return false;
+        }
+        s.eps[0] = json_get_num(en, "exx", 0), s.eps[1] = json_get_num(en, "eyy", 0), s.eps[2] = json_get_num(en, "ezz", 0);
+        snprintf(s.strain_library, sizeof s.strain_library, "%s", lib);
+        s.strain_provenance = lpbf_provenance(json_get_str(en, "provenance", "calibrated"), s.prov_text[0], sizeof s.prov_text[0]);
+        snprintf(s.strain_source, sizeof s.strain_source, "library %s: %s", lib, json_get_str(en, "record", ""));
+    } else if (st && s.scan_frame) { /* section 21: the scan frame */
+        const JsonValue *pa = json_get(st, "e_parallel"), *pe = json_get(st, "e_perpendicular"), *pz = json_get(st, "e_zz");
+        if (!pa || !pe || !pz || json_get(st, "exx") || json_get(st, "eyy") || json_get(st, "ezz") || shear_keys) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give e_parallel, e_perpendicular and e_zz, and none of exx, eyy, ezz, exy, eyz, ezx",
+                    "a scan-frame inherent strain is e_parallel along the scan vectors, e_perpendicular across them and e_zz along the build "
+                    "direction; machine-frame components beside them are ambiguous");
+            return false;
+        }
+        s.eps[0] = pa->u.number, s.eps[1] = pe->u.number, s.eps[2] = pz->u.number;
+        s.strain_provenance = lpbf_provenance(json_get_str(st, "provenance", ""), s.prov_text[0], sizeof s.prov_text[0]);
+        snprintf(s.strain_source, sizeof s.strain_source, "%s", json_get_str(st, "source", "given with the request"));
+    } else if (st) {
+        if (scan_keys) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give inherent_strain.frame \"scan\" with e_parallel, e_perpendicular and e_zz, or exx, eyy and "
+                    "ezz in the machine frame", "e_parallel, e_perpendicular and e_zz are scan-frame components, and the frame is the machine's");
+            return false;
+        }
         const JsonValue *xx = json_get(st, "exx"), *yy = json_get(st, "eyy"), *zz = json_get(st, "ezz");
         if (!xx || !yy || !zz) {
             op_fail(out, NV_ERR_INVALID_PARAMS, "give exx, eyy and ezz", "the inherent strain needs all three components");
             return false;
         }
         s.eps[0] = xx->u.number, s.eps[1] = yy->u.number, s.eps[2] = zz->u.number;
+        if (shear_keys) { /* section 21: tensor shears, 0 when absent */
+            s.has_shear = true;
+            s.eps_shear[0] = json_get_num(st, "exy", 0), s.eps_shear[1] = json_get_num(st, "eyz", 0), s.eps_shear[2] = json_get_num(st, "ezx", 0);
+        }
         s.strain_provenance = lpbf_provenance(json_get_str(st, "provenance", ""), s.prov_text[0], sizeof s.prov_text[0]);
         snprintf(s.strain_source, sizeof s.strain_source, "%s", json_get_str(st, "source", "given with the request"));
     }
+    /* what an lpbf_calibrate fit was made on (section 22.1): kept as given and written back in the model */
+    const JsonValue *fj = json_get(st, "fitted");
+    if (fj) {
+        size_t n = 0;
+        char *txt = json_dump(fj, 0, &n, NULL);
+        if (!txt || n >= sizeof s.fitted_json) {
+            free(txt);
+            op_fail(out, NV_ERR_INVALID_PARAMS, "give inherent_strain.fitted as lpbf_calibrate wrote it",
+                    "inherent_strain.fitted is longer than the %zu characters a build records", sizeof s.fitted_json - 1);
+            return false;
+        }
+        memcpy(s.fitted_json, txt, n + 1);
+        free(txt);
+    }
+    if (!lpbf_parse_scan(p, &s, json_get(st, "library") != NULL, out)) return false; /* section 21 */
     const JsonValue *mt = json_get(p, "material");
-    s.E = 70000e6, s.nu = 0.33;
+    /* given values must agree with the material assigned to the body, which supplies what is not given (lpbf_case_build) */
+    s.E = 0, s.nu = 0;
     if (!op_quantity(out, mt, "youngs_modulus", DIM_PRESSURE, "MPa", &s.E, &present)) return false;
-    s.nu = json_get_num(mt, "poissons_ratio", 0.33);
-    s.material_provenance = lpbf_provenance(json_get_str(mt, "provenance", ""), s.prov_text[1], sizeof s.prov_text[1]);
+    s.material_E_given = present;
+    s.material_nu_given = json_get(mt, "poissons_ratio") != NULL;
+    s.nu = json_get_num(mt, "poissons_ratio", 0);
+    if (mt) s.material_provenance = lpbf_provenance(json_get_str(mt, "provenance", ""), s.prov_text[1], sizeof s.prov_text[1]);
     const JsonValue *cut = json_get(p, "cut");
     if (cut) {
         s.has_cut = true;
@@ -3549,16 +3771,20 @@ static bool lpbf_parse_settings(JsonValue *p, LpbfSettings *sp, bool strain_requ
     const JsonValue *pl = json_get(p, "plasticity");
     if (pl) {
         if (!op_quantity(out, pl, "yield_strength", DIM_PRESSURE, "MPa", &s.yield_stress, &present)) return false;
-        if (!present || !(s.yield_stress > 0)) {
-            op_fail(out, NV_ERR_PRECONDITION, "plasticity.yield_strength, for example \"292 MPa\"",
-                    "plasticity was asked for without a yield strength");
+        if (present && !(s.yield_stress > 0)) {
+            op_fail(out, NV_ERR_PRECONDITION, "plasticity.yield_strength, for example \"292 MPa\", or leave it out to take the material's",
+                    "the yield strength must be positive");
             return false;
         }
+        /* without a yield strength the material assigned to the body gives it, with its own source (lpbf_case_build) */
+        s.yield_from_material = !present;
         if (!op_quantity(out, pl, "hardening_modulus", DIM_PRESSURE, "MPa", &s.hardening, &present)) return false;
+        s.hardening_given = present;
         s.plastic_provenance = lpbf_provenance(json_get_str(pl, "provenance", ""), s.plastic_prov_text,
                                                sizeof s.plastic_prov_text);
         snprintf(s.plastic_source, sizeof s.plastic_source, "%s", json_get_str(pl, "source", ""));
-        if (s.plastic_provenance == PROV_COUNT || !s.plastic_source[0]) {
+        if (s.yield_from_material) s.yield_stress = 0; /* filled from the material by lpbf_case_build */
+        else if (s.plastic_provenance == PROV_COUNT || !s.plastic_source[0]) {
             op_fail(out, NV_ERR_PRECONDITION, "plasticity.provenance and plasticity.source",
                     "a yield strength is a material property, not a knob: say where it comes from");
             return false;
@@ -3570,6 +3796,8 @@ static bool lpbf_parse_settings(JsonValue *p, LpbfSettings *sp, bool strain_requ
     const char *sv = json_get_str(num, "solver", "auto");
     s.solver = !strcmp(sv, "direct") ? SOLID_SOLVER_DIRECT : (!strcmp(sv, "iterative") ? SOLID_SOLVER_PCG : SOLID_SOLVER_AUTO);
     s.pcg_tol = json_get_num(num, "tolerance", 1e-10);
+    /* the process checks: per-layer report, recoater, overheating, stress relief (src/ctl/lpbf_layers.c) */
+    if (!lpbf_process_parse(p, out, &s.process)) return false;
     *sp = s;
     (void)strain_required;
     return true;
@@ -3582,6 +3810,15 @@ static void op_lpbf_build_run(Engine *e, JsonValue *p, OpResult *out) {
     }
     LpbfSettings s;
     if (!lpbf_parse_settings(p, &s, true, out)) return;
+    /* the layer-lumped thermal history (docs/contracts/lpbf-build.md section 23): model only, never coupled to the strain */
+    if (!lpbf_thermal_parse(p, out, &s.thermal, s.layer_thickness, s.scan.printed_layer)) return;
+    /* the service stage (docs/contracts/lpbf-build.md section 19): the project's supports and loads on the as-built part */
+    const JsonValue *svc = json_get(p, "service");
+    if (svc && svc->type != JSON_OBJECT) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "service: {} takes the project's supports, loads and gravity", "service must be an object");
+        return;
+    }
+    s.service = svc != NULL;
     JsonValue *errors = json_array(), *warnings = json_array();
     LpbfCase *lc = NULL;
     if (!lpbf_case_build(e->proj, &s, &lc, errors, warnings)) {
@@ -3653,15 +3890,26 @@ static void op_lpbf_build_run(Engine *e, JsonValue *p, OpResult *out) {
     json_set(v, "warnings", warnings);
     json_set_string(v, "scope", "inherent strain is a declared process input; predictive use requires a relevant calibration. Read the summary's provenance and scope");
     json_set_string(v, "next_step",
-                    "poll job_status with {\"job_id\": \"...\", \"wait_seconds\": 30}; the summary carries tip_uz_before_cut_mm, "
-                    "tip_uz_after_cut_mm and springback_mm, and results_query reads every stored time (displacement, von_mises)");
+                    "poll job_status with {\"job_id\": \"...\", \"wait_seconds\": 30}; the summary carries the distortion of the part after "
+                    "the build, the cut and the support removal (results.distortion), its warnings (yield) and, for a cantilever cut, "
+                    "tip_uz_*; results_query, results_probe and results_render read every stored time (displacement, von_mises, stress, "
+                    "principal_stress, and equivalent_plastic_strain with plasticity)");
     json_free(spec), json_free(errors);
     op_succeed(out, v);
 }
 
 /* lpbf_supports_generate: the supports a build would get, without building. The same settings as lpbf_build_run
  * (the strain may be left out); the case is assembled, its supports generated and homogenised, and described. */
+/* thermal_history belongs to a build (docs/contracts/lpbf-build.md section 23.2) */
+static bool lpbf_no_thermal_history(const JsonValue *p, const char *op, OpResult *out) {
+    if (!json_get(p, "thermal_history")) return true;
+    op_fail(out, NV_ERR_INVALID_PARAMS, "run lpbf_build_run with thermal_history on the build you mean",
+            "thermal_history: the thermal history is a part of lpbf_build_run; %s does not take it", op);
+    return false;
+}
+
 static void op_lpbf_supports_generate(Engine *e, JsonValue *p, OpResult *out) {
+    if (!lpbf_no_thermal_history(p, "lpbf_supports_generate", out)) return;
     if (!e->proj) {
         op_fail(out, NV_ERR_PRECONDITION, "project_open or project_create first", "no project is open");
         return;
@@ -3698,6 +3946,12 @@ static void op_lpbf_supports_generate(Engine *e, JsonValue *p, OpResult *out) {
 }
 
 static void op_lpbf_calibrate(Engine *e, JsonValue *p, OpResult *out) {
+    if (!lpbf_no_thermal_history(p, "lpbf_calibrate", out)) return;
+    if (json_get(p, "service")) { /* docs/contracts/lpbf-build.md section 19 */
+        op_fail(out, NV_ERR_INVALID_PARAMS, "run lpbf_build_run with service {} on the build you mean",
+                "service is a stage of lpbf_build_run; lpbf_calibrate does not take it");
+        return;
+    }
     if (!e->proj) {
         op_fail(out, NV_ERR_PRECONDITION, "project_open or project_create first", "no project is open");
         return;
@@ -3707,6 +3961,11 @@ static void op_lpbf_calibrate(Engine *e, JsonValue *p, OpResult *out) {
     if (s.whole_part) {
         op_fail(out, NV_ERR_INVALID_PARAMS, "leave mode at layer_by_layer",
                 "a whole-part model has no build history, so a strain fitted with it is not an inherent strain");
+        return;
+    }
+    if (s.has_shear) { /* section 21 */
+        op_fail(out, NV_ERR_INVALID_PARAMS, "leave exy, eyz and ezx out of the start, or fit in the scan frame (inherent_strain.frame \"scan\" "
+                "with a scan_strategy)", "lpbf_calibrate fits exx and eyy of a machine-frame tensor without shear");
         return;
     }
     LpbfCalibration *cal = calloc(1, sizeof *cal);
@@ -3838,6 +4097,193 @@ static void op_lpbf_calibrate(Engine *e, JsonValue *p, OpResult *out) {
     op_succeed(out, v);
 }
 
+/* lpbf_compensate: distortion compensation, from the print simulation back to the CAD (docs/contracts/lpbf-build.md
+ * section 17). The same settings as lpbf_build_run, plus how to iterate and where to report; the loop is in
+ * src/ctl/lpbf_compensate.c and runs as one job. */
+static void op_lpbf_compensate(Engine *e, JsonValue *p, OpResult *out) {
+    if (!lpbf_no_thermal_history(p, "lpbf_compensate", out)) return;
+    if (json_get(p, "service")) { /* docs/contracts/lpbf-build.md section 19 */
+        op_fail(out, NV_ERR_INVALID_PARAMS, "run lpbf_build_run with service {} on the build you mean",
+                "service is a stage of lpbf_build_run; lpbf_compensate does not take it");
+        return;
+    }
+    if (!e->proj) {
+        op_fail(out, NV_ERR_PRECONDITION, "project_open or project_create first", "no project is open");
+        return;
+    }
+    LpbfSettings s;
+    if (!lpbf_parse_settings(p, &s, true, out)) return;
+    if (s.whole_part) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "leave mode at layer_by_layer",
+                "a whole-part model is a cross-check, not a prediction of the distortion to compensate");
+        return;
+    }
+    const JsonValue *cm = json_get(p, "compensation");
+    int iterations = (int)json_get_num(cm, "iterations", 3);
+    double alpha = json_get_num(cm, "alpha", 1.0), tol = 0;
+    bool present = false;
+    if (!op_quantity(out, cm, "tolerance", DIM_LENGTH, "m", &tol, &present)) return;
+    if (iterations < 1 || iterations > LPBF_COMP_MAX_ITERATIONS) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.iterations between 1 and 10",
+                "each iteration is one more build of the whole part");
+        return;
+    }
+    if (!(alpha > 0 && alpha <= 1.5)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.alpha in (0, 1.5]; 1 is the full correction",
+                "alpha %g would not converge to the design", alpha);
+        return;
+    }
+    if (!(tol >= 0)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.tolerance, a length such as \"0.01 mm\"", "the tolerance must not be negative");
+        return;
+    }
+    LpbfCompensation *cp = calloc(1, sizeof *cp);
+    if (!cp) {
+        op_fail(out, NV_ERR_INTERNAL, NULL, "out of memory");
+        return;
+    }
+    cp->iterations = iterations, cp->alpha = alpha, cp->tol = tol;
+    cp->renders = json_get_bool(cm, "renders", true);
+    const char *lay = json_get_str(cm, "layers", "nominal");
+    if (strcmp(lay, "nominal") && strcmp(lay, "moved")) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.layers: \"nominal\" or \"moved\"", "unknown layer rule '%s'", lay);
+        free(cp);
+        return;
+    }
+    cp->moved_layers = !strcmp(lay, "moved");
+    const char *align = json_get_str(cm, "alignment", "build_frame");
+    if (strcmp(align, "build_frame") && strcmp(align, "best_fit")) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.alignment: \"build_frame\" or \"best_fit\"", "unknown alignment '%s'", align);
+        free(cp);
+        return;
+    }
+    cp->best_fit = !strcmp(align, "best_fit");
+    cp->refine = -1;
+    if (!op_quantity(out, cm, "refine_to", DIM_LENGTH, "m", &cp->refine, &present)) {
+        free(cp);
+        return;
+    }
+    if (!present) cp->refine = -1; /* the mesh's element size, once the case is built */
+    else if (!(cp->refine >= 0)) {
+        op_fail(out, NV_ERR_INVALID_PARAMS, "compensation.refine_to, a length, or 0 to keep the STL as imported", "the edge length must not be negative");
+        free(cp);
+        return;
+    }
+    const JsonValue *locs = json_get(p, "locations");
+    for (size_t i = 0; i < json_len(locs); i++) {
+        const JsonValue *l = json_at(locs, i);
+        double q[3];
+        if (cp->nloc >= LPBF_COMP_MAX_LOCATIONS || !json_get_numbers(json_get(l, "point_mm"), q, 3)) {
+            op_fail(out, NV_ERR_INVALID_PARAMS, "at most 16 locations, each {name, point_mm: [x, y, z]} in the build frame",
+                    "location %zu is not a named point", i + 1);
+            free(cp);
+            return;
+        }
+        snprintf(cp->loc[cp->nloc].name, sizeof cp->loc[cp->nloc].name, "%s", json_get_str(l, "name", "point"));
+        for (int k = 0; k < 3; k++) cp->loc[cp->nloc].p[k] = 1e-3 * q[k];
+        cp->nloc++;
+    }
+    JsonValue *errors = json_array(), *warnings = json_array();
+    LpbfCase *lc = NULL;
+    if (!lpbf_case_build(e->proj, &s, &lc, errors, warnings)) {
+        const JsonValue *first = json_at(errors, 0);
+        op_fail(out, nv_err_from_name(json_get_str(first, "code", "PRECONDITION_FAILED")), json_get_str(first, "hint", NULL),
+                "the compensation cannot run: %s", json_get_str(first, "message", ""));
+        op_fail_detail(out, "errors", errors);
+        op_fail_detail(out, "warnings", warnings);
+        free(cp);
+        return;
+    }
+    cp->c = lc;
+    if (cp->refine < 0) cp->refine = fmin(lc->c.h[0], fmin(lc->c.h[1], lc->c.h[2]));
+    Body *b = project_body(e->proj, lc->c.nbodies > 0 ? lc->c.body_name[0] : NULL);
+    if (!b || !b->file_mesh.tri_count || !stl_soup_from_mesh(&b->file_mesh, &cp->surf)) {
+        op_fail(out, NV_ERR_PRECONDITION, "geometry_import the part's STL", "the built body has no STL surface to compensate");
+        lpbf_compensation_free(cp);
+        json_free(errors), json_free(warnings);
+        return;
+    }
+    memcpy(cp->R, b->place.R, sizeof cp->R);
+    memcpy(cp->t, b->place.t, sizeof cp->t);
+    cp->scale = b->unit_scale;
+    snprintf(cp->body, sizeof cp->body, "%s", b->name);
+    snprintf(cp->file_units, sizeof cp->file_units, "%s", b->units);
+    JsonValue *spec = json_object();
+    json_set_string(spec, "analysis", "lpbf_compensate");
+    json_set_string(spec, "project", e->proj->name);
+    json_set(spec, "model", lpbf_model_json(lc));
+    json_set_string(spec, "mesh_hash", lc->c.mesh_hash);
+    json_set_string(spec, "stl_sha256", b->sha256);
+    json_set_int(spec, "iterations", iterations);
+    json_set_number(spec, "alpha", alpha);
+    json_set_number(spec, "tolerance_mm", 1e3 * tol);
+    json_set_bool(spec, "renders", cp->renders);
+    json_set_string(spec, "layers", lay);
+    json_set_number(spec, "refine_to_mm", 1e3 * cp->refine);
+    if (cp->best_fit) json_set_string(spec, "alignment", align); /* the default keeps the request hash it had */
+    if (locs) json_set(spec, "locations", json_clone(locs));
+    if (json_get(p, "supports")) json_set(spec, "supports", json_clone(json_get(p, "supports")));
+    if (json_get(p, "plasticity")) json_set(spec, "plasticity", json_clone(json_get(p, "plasticity")));
+    if (json_get(p, "adaptive_mesh")) json_set(spec, "adaptive_mesh", json_clone(json_get(p, "adaptive_mesh")));
+    char hash[65];
+    hash_json(spec, hash);
+    char active[64];
+    if (!json_get_bool(p, "allow_duplicate", false) && jobs_find_active(e->jobs, hash, active, sizeof active)) {
+        JsonValue *v = json_object();
+        json_set_string(v, "job_id", active);
+        json_set_bool(v, "deduplicated", true);
+        json_set_string(v, "message", "an identical compensation is already queued or running");
+        lpbf_compensation_free(cp);
+        json_free(spec), json_free(errors), json_free(warnings);
+        op_succeed(out, v);
+        return;
+    }
+    char id[64], dir[NV_PATH_MAX], path[NV_PATH_MAX], now[32], err[512];
+    if (!make_run_dir(e, out, id, sizeof id, dir, sizeof dir)) {
+        lpbf_compensation_free(cp);
+        json_free(spec), json_free(errors), json_free(warnings);
+        return;
+    }
+    iso_time_now(now, sizeof now);
+    JsonValue *stored = json_clone(spec);
+    json_set_string(stored, "job_id", id);
+    json_set_string(stored, "created", now);
+    json_set_string(stored, "spec_hash", hash);
+    path_join(path, sizeof path, dir, "spec.json");
+    bool written = json_write_file(path, stored, JSON_PRETTY | JSON_SORTED);
+    json_free(stored);
+    if (!written) {
+        lpbf_compensation_free(cp);
+        json_free(spec), json_free(errors), json_free(warnings);
+        op_fail(out, NV_ERR_IO, NULL, "cannot write %s", path);
+        return;
+    }
+    snprintf(lc->c.run_dir, sizeof lc->c.run_dir, "%s", dir);
+    snprintf(lc->c.job_id, sizeof lc->c.job_id, "%s", id);
+    JobSpec js = {id, "lpbf_compensate", json_get_str(p, "label", ""), dir, hash, e->proj->id, e->proj->name,
+                  e->proj->revision, cp, lpbf_compensate_job_run, lpbf_compensation_free};
+    if (!jobs_submit(e->jobs, &js, err, sizeof err)) {
+        json_free(spec), json_free(errors), json_free(warnings);
+        op_fail(out, NV_ERR_BUSY, "check job_list and retry when jobs have finished", "%s", err);
+        return;
+    }
+    JsonValue *v = json_object();
+    json_set_string(v, "job_id", id);
+    json_set_string(v, "state", "queued");
+    json_set_string(v, "analysis", "lpbf_compensate");
+    json_set_string(v, "run_directory", dir);
+    json_set_string(v, "spec_hash", hash);
+    json_set_int(v, "builds_at_most", iterations + 1);
+    json_set(v, "warnings", warnings);
+    json_set_string(v, "scope", "the compensation makes the model's predicted part land on the design; it is as good as the "
+                                "inherent strain it was run with and was not compared with a printed part");
+    json_set_string(v, "next_step", "poll job_status; the summary carries the deviation per iteration (largest, RMS, at the named "
+                                    "locations), a picture of every build and compensated_stl.path, the pre-deformed STL in the "
+                                    "body's own frame and units");
+    json_free(spec), json_free(errors);
+    op_succeed(out, v);
+}
+
 const OpBinding OPS_MECH_BINDINGS[] = {
     {"mech_assembly_import", op_mech_assembly_import},
     {"mech_body_define", op_mech_body_define},
@@ -3864,5 +4310,6 @@ const OpBinding OPS_MECH_BINDINGS[] = {
     {"lpbf_build_run", op_lpbf_build_run},
     {"lpbf_supports_generate", op_lpbf_supports_generate},
     {"lpbf_calibrate", op_lpbf_calibrate},
+    {"lpbf_compensate", op_lpbf_compensate},
     {NULL, NULL},
 };

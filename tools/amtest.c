@@ -381,12 +381,16 @@ int main(void) {
           100 * (-uzt - timoshenko) / timoshenko);
     r = run(e, "analysis_run", "{\"analysis\": \"transient_thermal\", \"end_time\": 1, \"time_step\": 1}");
     {
+        /* Until 2026-10-08 a thermal analysis refused the tetrahedral mesh. Since GOALS.md G22 item 4 heat conduction runs
+         * on TET4 and TET10 (tools/tetthermtest.c), so the refusal left is this material's: it has no thermal properties,
+         * and the analysis must say so rather than run without them. */
         char why[600];
         snprintf(why, sizeof why, "%s", err_msg(&r));
         const JsonValue *errs = json_get(json_get(r.error, "details"), "errors");
         for (size_t k = 0; k < json_len(errs); k++)
-            if (strstr(json_get_str(json_at(errs, k), "message", ""), "tetrahedral")) snprintf(why, sizeof why, "%s", json_get_str(json_at(errs, k), "message", ""));
-        CHECK(!r.ok && strstr(why, "tetrahedral"), "a thermal analysis refuses the tetrahedral mesh: %s", why);
+            if (strstr(json_get_str(json_at(errs, k), "message", ""), "thermal properties")) snprintf(why, sizeof why, "%s", json_get_str(json_at(errs, k), "message", ""));
+        CHECK(!r.ok && strstr(why, "thermal properties") && !strstr(why, "tetrahedral"),
+              "a thermal analysis on the tetrahedral mesh asks for the material's thermal properties, not for another mesh: %s", why);
     }
     op_result_free(&r);
     r = run(e, "mesh_generate", "{\"method\": \"voxel\", \"element_size\": 2.5}");

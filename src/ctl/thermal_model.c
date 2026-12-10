@@ -1,7 +1,10 @@
 /* thermal_model.c - builds a transient thermal (and optionally thermomechanical) case from a project setup */
 #include "../fem/flow.h"
 #include "../fem/hex8.h"
+#include "../fem/tet.h"
+#include "bctable.h"
 #include "contact.h"
+#include "cyclic.h"
 #include "selection.h"
 #include "transient_analysis.h"
 
@@ -45,13 +48,19 @@ static int cmp_int(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* sorted, unique nodes of boundary faces (every node of a face: 4 on a hex8 face, 3 or 6 on a tetrahedral one) */
 static int face_nodes(const ThermalCase *c, const int *faces, int nf, int **out) {
-    int *nodes = malloc((size_t)(nf > 0 ? 4 * nf : 1) * sizeof(int));
+    int *nodes = malloc((size_t)(nf > 0 ? 6 * nf : 1) * sizeof(int));
     *out = nodes;
     if (!nodes) return -1;
-    int k = 0;
+    int k = 0, npe = tc_npe(c);
     for (int i = 0; i < nf; i++) {
         int e = c->face_elem[faces[i]];
+        if (c->elem_type) {
+            int idx[6], nfn = tet_face_nodes(c->elem_type, c->face_local[faces[i]], idx);
+            for (int q = 0; q < nfn; q++) nodes[k++] = c->conn[(size_t)npe * e + idx[q]];
+            continue;
+        }
         const int *fn = HEX8_FACE_NODES[c->face_local[faces[i]]];
         for (int q = 0; q < 4; q++) nodes[k++] = c->conn[8 * (size_t)e + fn[q]];
     }
@@ -145,6 +154,69 @@ typedef struct {
     double mesh_area;
 } Target;
 
+static bool resolve(Project *p, const BoundaryCondition *bc, Target *t, JsonValue *errors);
+
+/* cyclic symmetry on temperatures: every node of side B turned back onto side A and tied to the face it lands in,
+ * T_B = sum N_j T_A,j (src/ctl/cyclic.h); a node on the axis turns onto itself and needs no tie */
+static bool thermal_cyclic(Project *p, ThermalCase *c, const BoundaryCondition *bc, JsonValue *errors, JsonValue *warnings) {
+    if (c->ninterface > 0 || c->settings.cht) {
+        issue(errors, NV_ERR_UNSUPPORTED, "remove the interfaces, or model the whole ring", "cyclic symmetry '%s' is not combined with thermal interfaces or "
+              "conjugate heat transfer", bc->name);
+        return false;
+    }
+    int npf = c->elem_type == 2 ? 6 : (c->elem_type ? 3 : 4);
+    if (npf == 3) {
+        issue(errors, NV_ERR_UNSUPPORTED, "mesh with tet10 or voxels", "cyclic symmetry '%s' is not available on TET4 meshes", bc->name);
+        return false;
+    }
+    Target t;
+    if (!resolve(p, bc, &t, errors)) return false;
+    Selection *ps = project_selection(p, bc->partner);
+    int nbf = ps && !ps->stale && !strcmp(ps->set_hash, bc->partner_hash) ? selection_mesh_faces(p, ps, NULL, 0, NULL) : 0;
+    if (nbf <= 0) {
+        issue(errors, NV_ERR_STALE_REFERENCE, "check the partner selection, then re-apply the condition with boundary_apply (replace: true)",
+              "the partner selection '%s' of '%s' is missing, stale, changed since the condition was applied, or carries no mesh face", bc->partner,
+              bc->name);
+        free(t.faces);
+        return false;
+    }
+    int *bf = malloc((size_t)nbf * sizeof(int)), *afn = malloc((size_t)t.nfaces * 6 * sizeof(int)), *bn = NULL, npe = tc_npe(c);
+    int nb = bf ? (selection_mesh_faces(p, ps, bf, nbf, NULL), face_nodes(c, bf, nbf, &bn)) : -1;
+    CmapTie *nt_arr = nb > 0 ? realloc(c->ties, ((size_t)c->ntie + (size_t)nb) * sizeof *c->ties) : NULL;
+    int *axis = nb > 0 ? malloc((size_t)nb * sizeof(int)) : NULL;
+    bool ok = bf && afn && nb > 0 && nt_arr && axis;
+    if (nt_arr) c->ties = nt_arr;
+    if (ok) {
+        for (int f = 0; f < t.nfaces; f++) {
+            int e = c->face_elem[t.faces[f]], local = c->face_local[t.faces[f]], *row = afn + (size_t)npf * f;
+            if (c->elem_type) {
+                int idx[6];
+                tet_face_nodes(c->elem_type, local, idx);
+                for (int q = 0; q < 6; q++) row[q] = c->conn[(size_t)npe * e + idx[q]];
+            } else {
+                for (int q = 0; q < 4; q++) row[q] = c->conn[8 * (size_t)e + HEX8_FACE_NODES[local][q]];
+            }
+        }
+        double hmax = fmax(c->h[0], fmax(c->h[1], c->h[2]));
+        CyclicFaces A = {t.nfaces, npf, afn};
+        CyclicStats st;
+        int nt = 0, nax = 0;
+        char cerr[512] = "";
+        ok = cyclic_ties(c->xyz, &A, bn, nb, bc->origin, bc->vec, bc->magnitude, false, (c->elem_type ? 1 : 2) * hmax + 1e-9, c->ties + c->ntie, &nt,
+                         axis, &nax, &st, cerr, sizeof cerr);
+        if (!ok) issue(errors, NV_ERR_INVALID_PARAMS, "check the axis, the angle and the two selections", "cyclic symmetry '%s': %s", bc->name, cerr);
+        else {
+            c->ntie += nt;
+            if (st.gap_max > 0.25 * hmax && c->elem_type)
+                warn(warnings, "CYCLIC_GAP", "'%s': nodes of side B turned back lie up to %.4g mm from side A", bc->name, 1e3 * st.gap_max);
+        }
+    } else {
+        issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory applying '%s'", bc->name);
+    }
+    free(bf), free(afn), free(bn), free(axis), free(t.faces);
+    return ok;
+}
+
 static bool resolve(Project *p, const BoundaryCondition *bc, Target *t, JsonValue *errors) {
     memset(t, 0, sizeof *t);
     Selection *sel = project_selection(p, bc->selection);
@@ -172,6 +244,106 @@ static bool resolve(Project *p, const BoundaryCondition *bc, Target *t, JsonValu
     t->nfaces = n;
     t->sel = sel;
     t->body = project_body(p, sel->body);
+    return true;
+}
+
+/* ---- values tabulated along the part (bctable.h) ------------------------------------------------------------------- */
+
+/* the four quadrature points of a voxel face exactly as the solver integrates it (thermal.h, ThermalFace.point): the
+ * position of each and |ds x dt| there */
+static void hex_face_points(const ThermalCase *c, int e, int local, double x[4][3], double jac[4]) {
+    static const double GPT = 0.57735026918962576451, S[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    const int *fn = HEX8_FACE_NODES[local];
+    double X[4][3];
+    for (int q = 0; q < 4; q++) memcpy(X[q], c->xyz + 3 * (size_t)c->conn[8 * (size_t)e + fn[q]], sizeof X[q]);
+    for (int gs = 0; gs < 2; gs++)
+        for (int gt = 0; gt < 2; gt++) {
+            double sv = (gs ? 1 : -1) * GPT, tv = (gt ? 1 : -1) * GPT, ds[3] = {0, 0, 0}, dt[3] = {0, 0, 0};
+            int g = 2 * gs + gt;
+            x[g][0] = x[g][1] = x[g][2] = 0;
+            for (int q = 0; q < 4; q++) {
+                double N = 0.25 * (1 + S[q][0] * sv) * (1 + S[q][1] * tv);
+                double dNs = 0.25 * S[q][0] * (1 + S[q][1] * tv), dNt = 0.25 * S[q][1] * (1 + S[q][0] * sv);
+                for (int k = 0; k < 3; k++) x[g][k] += N * X[q][k], ds[k] += dNs * X[q][k], dt[k] += dNt * X[q][k];
+            }
+            double n0 = ds[1] * dt[2] - ds[2] * dt[1], n1 = ds[2] * dt[0] - ds[0] * dt[2], n2 = ds[0] * dt[1] - ds[1] * dt[0];
+            jac[g] = sqrt(n0 * n0 + n1 * n1 + n2 * n2);
+        }
+}
+
+/* the faces of a flux or convection condition whose values are tabulated: the points of each face's rule (the four Gauss
+ * points of a voxel face, 16 or 36 on a tetrahedral face) are taken at their true position (the closest point of the selection's STL triangles) and the tables evaluated there; a point
+ * outside a table refuses the case. The applied integrals and the same over the STL surface in closed form go to info. */
+static bool tabulated_faces(ThermalCase *c, const HexMesh *hm, const BoundaryCondition *bc, const Target *t, SaBcInfo *info, int face_cap,
+                            double T0, JsonValue *errors) {
+    BcTable tb[2];
+    bool has[2];
+    char err[400];
+    if (!bc_tables_load(bc, t->body, tb, has, err, sizeof err)) {
+        issue(errors, NV_ERR_INVALID_PARAMS, "re-apply the condition with a valid table (boundary_apply)", "%s", err);
+        return false;
+    }
+    BcSurface surf;
+    /* the values at the points of each face's rule: 2 x 4 on a voxel face, 2 x 16 (TET4) or 2 x 36 (TET10) on a tetrahedral
+     * one (thermal.h, ThermalFace.point) */
+    bool tet = hm->elem_type != 0;
+    size_t stride = tet ? 2 * (size_t)THERMAL_FACE_MAX_POINTS : 8;
+    if (!c->tface_point) c->tface_point = calloc(stride * (size_t)(face_cap > 0 ? face_cap : 1), sizeof(double));
+    if (!c->tface_point || !bcsurface_build(&surf, t->body, t->sel)) {
+        bc_tables_free(tb, has);
+        issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory evaluating the tables of '%s'", bc->name);
+        return false;
+    }
+    unsigned char kind = bc->kind == BC_HEAT_FLUX ? THERMAL_FLUX : THERMAL_CONVECTION;
+    double app[2] = {0, 0};
+    bool ok = true;
+    for (int f = 0; f < t->nfaces && ok; f++) {
+        int fc = t->faces[f], e = c->face_elem[fc], local = c->face_local[fc];
+        /* the face's share of the condition: on a voxel face its own area over the staircase factor of its STL triangle
+         * (GOALS.md G22 item 1), 1 on a tetrahedral face; it multiplies the values evaluated point by point */
+        double share = 1 / mesh_face_staircase(hm, t->body, fc), base = share * (has[0] ? 1.0 : bc->magnitude);
+        double x[THERMAL_FACE_MAX_POINTS][3], jac[THERMAL_FACE_MAX_POINTS], *pt = c->tface_point + stride * (size_t)c->ntfaces, amb = 0, fa = 0;
+        int np = 4;
+        if (tet) {
+            ThermalModel fm = {.nnodes = c->nnodes, .nelems = c->nelems, .xyz = c->xyz, .conn = c->conn, .elem_type = c->elem_type};
+            np = thermal_face_points(&fm, e, local, x, jac);
+        } else {
+            hex_face_points(c, e, local, x, jac);
+        }
+        for (int g = 0; g < np; g++) fa += jac[g];
+        for (int g = 0; g < np && ok; g++) {
+            double q[3], v[2] = {1, kind == THERMAL_CONVECTION ? bc->ambient : 0};
+            bcsurface_project(&surf, x[g], q, NULL);
+            for (int k = 0; k < 2 && ok; k++) {
+                double s;
+                if (!has[k] || bctable_eval(&tb[k], q, &v[k], &s)) continue;
+                issue(errors, NV_ERR_OUT_OF_RANGE, "extend the table to cover the surface (stating the values there), or narrow the selection",
+                      "'%s': a quadrature point of a mesh face at (%.6g, %.6g, %.6g) mm, at its true position (%.6g, %.6g, %.6g) mm on selection "
+                      "'%s', lies at %.6g mm along the %s table, outside its range [%.6g, %.6g] mm: a table is not extrapolated",
+                      bc->name, 1e3 * x[g][0], 1e3 * x[g][1], 1e3 * x[g][2], 1e3 * q[0], 1e3 * q[1], 1e3 * q[2], t->sel->name, 1e3 * s,
+                      k ? "ambient" : "value", 1e3 * tb[k].at[0], 1e3 * tb[k].at[tb[k].n - 1]);
+                ok = false;
+            }
+            pt[g] = v[0], pt[np + g] = v[1], amb += tet ? v[1] * jac[g] / fa : 0.25 * v[1]; /* the face's mean ambient */
+            app[0] += base * v[0] * jac[g];
+            app[1] += base * v[0] * v[1] * jac[g];
+        }
+        c->tface_bc[c->ntfaces] = c->nbc;
+        c->tface_base[c->ntfaces] = base;
+        c->tfaces[c->ntfaces++] = (ThermalFace){e, (unsigned char)local, kind, base, kind == THERMAL_CONVECTION ? amb : 0, pt};
+    }
+    bcsurface_free(&surf);
+    bc_tables_free(tb, has);
+    if (!ok) return false;
+    BcStlIntegrals si;
+    if (!bc_stl_integrals(bc, t->body, t->sel, &si, err, sizeof err)) {
+        issue(errors, NV_ERR_OUT_OF_RANGE, "extend the table to cover the selection, or narrow the selection", "%s", err);
+        return false;
+    }
+    info->tabulated = (bc->table[0] ? 1 : 0) | (bc->table[1] ? 2 : 0);
+    info->table_applied[0] = app[0], info->table_applied[1] = kind == THERMAL_CONVECTION ? app[1] : NAN;
+    info->table_stl[0] = si.w1, info->table_stl[1] = kind == THERMAL_CONVECTION ? si.w1w2 : NAN;
+    info->requested[0] = kind == THERMAL_FLUX ? app[0] : app[1] - T0 * app[0];
     return true;
 }
 
@@ -344,6 +516,67 @@ static bool cht_open_faces(ThermalCase *c, const HexMesh *hm, JsonValue *errors)
     return true;
 }
 
+static int uf_root(int *p, int x) {
+    while (p[x] != x) p[x] = p[p[x]], x = p[x];
+    return x;
+}
+
+/* a steady state exists only when every connected part of the thermal model can lose heat: through a prescribed
+ * temperature, a convection or a radiation face. Parts join through shared nodes and conducting interfaces; an insulated
+ * interface separates them. A condition with a time schedule has no meaning without time. */
+static bool steady_conditions(ThermalCase *c, JsonValue *errors) {
+    size_t nerr0 = json_len(errors);
+    for (int b = 0; b < c->nbc; b++)
+        if (c->nsched[b] > 0)
+            issue(errors, NV_ERR_INVALID_PARAMS, "remove the schedule (boundary_apply without schedule), or run transient_thermal",
+                  "condition '%s' has a time schedule, and a steady analysis has no time", c->bc[b].name);
+    if (json_len(errors) != nerr0) return false;
+    int nn = c->nnodes, ne = c->nelems;
+    int *par = malloc((size_t)(nn ? nn : 1) * sizeof(int));
+    unsigned char *sink = calloc((size_t)(nn ? nn : 1), 1);
+    if (!par || !sink) {
+        free(par), free(sink);
+        issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory");
+        return false;
+    }
+    for (int n = 0; n < nn; n++) par[n] = n;
+    for (int e = 0; e < ne; e++)
+        for (int a = 1; a < 8; a++) {
+            int x = uf_root(par, c->conn[8 * (size_t)e]), y = uf_root(par, c->conn[8 * (size_t)e + a]);
+            if (x != y) par[y] = x;
+        }
+    for (int i = 0; i < c->ninterface; i++)
+        if (c->interfaces[i].conductance * c->interfaces[i].area > 0) {
+            int x = uf_root(par, c->interfaces[i].node_a), y = uf_root(par, c->interfaces[i].node_b);
+            if (x != y) par[y] = x;
+        }
+    bool any = false;
+    for (int n = 0; n < nn; n++)
+        if (c->fixed[n]) sink[uf_root(par, n)] = 1, any = true;
+    for (int i = 0; i < c->ntfaces; i++) {
+        const ThermalFace *f = &c->tfaces[i];
+        if ((f->kind != THERMAL_CONVECTION && f->kind != THERMAL_RADIATION) || !(f->value > 0)) continue;
+        sink[uf_root(par, c->conn[8 * (size_t)f->elem + HEX8_FACE_NODES[f->face][0]])] = 1, any = true;
+    }
+    if (!any) {
+        issue(errors, NV_ERR_PRECONDITION, "apply a temperature, convection or radiation condition with boundary_apply, or run transient_thermal",
+              "a steady state needs a temperature sink, and the model has no prescribed temperature, convection or radiation: the heat put in "
+              "has nowhere to go, so no steady temperature exists");
+    } else {
+        bool floating[MESH_MAX_BODIES + 1] = {false};
+        for (int e = 0; e < ne; e++)
+            if (!sink[uf_root(par, c->conn[8 * (size_t)e])]) floating[c->elem_body[e] >= 0 && c->elem_body[e] < MESH_MAX_BODIES ? c->elem_body[e] : MESH_MAX_BODIES] = true;
+        for (int b = 0; b <= MESH_MAX_BODIES; b++)
+            if (floating[b])
+                issue(errors, NV_ERR_PRECONDITION, "give that part a temperature, convection or radiation condition, or join it with a conducting interface",
+                      "'%s' (or part of it) touches no prescribed temperature, convection or radiation, directly or through conduction, so its steady "
+                      "temperature is undefined",
+                      b < c->nbodies ? c->body_name[b] : "the build plate");
+    }
+    free(par), free(sink);
+    return json_len(errors) == nerr0;
+}
+
 bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, JsonValue *errors, JsonValue *warnings) {
     memset(c, 0, sizeof *c);
     c->settings = *s;
@@ -353,16 +586,31 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         issue(errors, NV_ERR_PRECONDITION, "import geometry with geometry_import", "the project has no bodies");
         return false;
     }
-    if (!project_mesh_current(p, why, sizeof why)) {
+    /* transient thermal and thermomechanical analyses run on the voxel mesh and on the tetrahedral one; conjugate heat
+     * transfer and thermal interfaces need the voxel cells (the lattice flow, the split nodes of an interface) */
+    bool tet = p->mesh.valid && p->mesh.hm.elem_type != 0;
+    if (!(tet ? project_mesh_current_any(p, why, sizeof why) : project_mesh_current(p, why, sizeof why))) {
         issue(errors, p->mesh.valid ? NV_ERR_STALE_REFERENCE : NV_ERR_PRECONDITION, "generate the mesh with mesh_generate", "no current mesh: %s", why);
         return false;
     }
-    if (!(s->end_time > 0) || (s->stepping == THERMAL_STEPPING_FIXED && !(s->time_step > 0))) {
+    if (tet && s->cht) {
+        issue(errors, NV_ERR_UNSUPPORTED, "regenerate the mesh with method voxel for a conjugate heat transfer study",
+              "conjugate heat transfer runs on the voxel mesh (the lattice flow lives on its cells); the current mesh is tetrahedral");
+        return false;
+    }
+    if (tet && p->ncontacts > 0) {
+        issue(errors, NV_ERR_UNSUPPORTED, "remove the interfaces (interface_remove) or mesh with method voxel",
+              "thermal interfaces run on the voxel mesh: a tetrahedral mesh joins touching bodies through shared nodes (perfect contact) and "
+              "cannot split them for a contact resistance; the project declares %d interface(s)",
+              p->ncontacts);
+        return false;
+    }
+    if (!s->steady && (!(s->end_time > 0) || (s->stepping == THERMAL_STEPPING_FIXED && !(s->time_step > 0)))) {
         issue(errors, NV_ERR_INVALID_PARAMS, "give end_time, and time_step for fixed stepping (or time_stepping: \"adaptive\")",
               "the analysis needs a positive end_time%s", s->stepping == THERMAL_STEPPING_FIXED ? " and time_step" : "");
         return false;
     }
-    if (s->stepping == THERMAL_STEPPING_ADAPTIVE) {
+    if (!s->steady && s->stepping == THERMAL_STEPPING_ADAPTIVE) {
         /* the controller limits are checked when the run is submitted, not when the worker starts it */
         StepControllerSettings cs = {.dt_initial = s->time_step, .dt_min = s->dt_min, .dt_max = s->dt_max, .safety = s->step_safety,
                                      .max_growth = s->max_step_growth, .max_shrink = s->max_step_shrink, .max_rejections = s->max_rejections,
@@ -376,15 +624,17 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
     const HexMesh *hm = &p->mesh.hm;
     int nn = hm->nnodes, ne = hm->nelems, nf = hm->nfaces;
     c->nnodes = nn, c->nelems = ne, c->nfaces = nf;
+    c->elem_type = hm->elem_type;
     memcpy(c->h, hm->h, sizeof c->h);
     snprintf(c->mesh_hash, sizeof c->mesh_hash, "%s", p->mesh.hash);
     c->nbodies = p->mesh.nbodies;
     for (int i = 0; i < c->nbodies; i++) snprintf(c->body_name[i], sizeof c->body_name[i], "%s", p->mesh.body_name[i]);
     c->xyz = dup_mem(hm->xyz, 3 * (size_t)nn * sizeof(double));
-    c->conn = dup_mem(hm->conn, 8 * (size_t)ne * sizeof(int));
+    c->conn = dup_mem(hm->conn, (size_t)tc_npe(c) * (size_t)ne * sizeof(int));
     c->elem_body = dup_mem(hm->body, (size_t)ne);
     c->face_elem = dup_mem(hm->face_elem, (size_t)nf * sizeof(int));
     c->face_local = dup_mem(hm->face_local, (size_t)nf);
+    if (hm->face_tri) c->face_tri = dup_mem(hm->face_tri, (size_t)nf * sizeof(int)); /* kept with the results: faces to STL triangles */
     c->nmesh_nodes = nn;
     if (!c->xyz || !c->conn) {
         issue(errors, NV_ERR_RESOURCE_LIMIT, "use a coarser mesh", "out of memory copying the mesh (%d nodes, %d elements)", nn, ne);
@@ -460,7 +710,11 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         for (int i = 0; i < nn; i++) c->tnode_mesh[i] = i;
     }
     /* bodies that touch without a declared interface are bonded perfectly: say so */
-    for (int a = 0; a < p->mesh.nbodies; a++)
+    if (tet && p->mesh.nbodies > 1)
+        warn(warnings, "UNDECLARED_CONTACT",
+             "the %d bodies of the tetrahedral mesh share the nodes where they touch, so they are perfectly bonded, thermally and mechanically",
+             p->mesh.nbodies);
+    for (int a = 0; a < p->mesh.nbodies && !tet; a++)
         for (int b = a + 1; b < p->mesh.nbodies; b++) {
             bool declared = false;
             for (int i = 0; i < p->ncontacts; i++) declared |= (ca[i] == a && cb[i] == b) || (ca[i] == b && cb[i] == a);
@@ -555,6 +809,10 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
     for (int i = 0; i < p->nbcs; i++) {
         const BoundaryCondition *bc = &p->bcs[i];
         if (!bc_is_thermal(bc->kind)) {
+            if (bc->kind == BC_CYCLIC) { /* it acts on the temperatures as well */
+                thermal_cyclic(p, c, bc, errors, warnings);
+                continue;
+            }
             nmech++;
             continue;
         }
@@ -583,7 +841,14 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
             for (int e = 0; e < ne; e++) {
                 if (hm->body[e] != bi) continue;
                 c->elem_source[e] += bc->magnitude;
-                vol += hm->h[0] * hm->h[1] * hm->h[2];
+                if (!tet) {
+                    vol += hm->h[0] * hm->h[1] * hm->h[2];
+                    continue;
+                }
+                double X[10][3];
+                int npe = tc_npe(c);
+                for (int a = 0; a < npe; a++) memcpy(X[a], c->xyz + 3 * (size_t)c->conn[(size_t)npe * e + a], sizeof X[a]);
+                vol += tet_volume(c->elem_type, (const double (*)[3])X);
             }
             c->source_bc[c->nsources] = c->nbc, c->source_body[c->nsources] = bi, c->source_magnitude[c->nsources] = bc->magnitude;
             c->nsources++;
@@ -605,6 +870,12 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         info->faces = t.nfaces;
         info->mesh_area = t.mesh_area;
         info->stl_area = t.sel->area;
+        if (tet) { /* the area the face integrals see: the curved faces themselves, with no staircase factor */
+            ThermalModel fm = {.nnodes = nn, .nelems = ne, .xyz = c->xyz, .conn = c->conn, .elem_type = c->elem_type};
+            double area = 0;
+            for (int f = 0; f < t.nfaces; f++) area += thermal_face_area(&fm, c->face_elem[t.faces[f]], c->face_local[t.faces[f]]);
+            t.mesh_area = info->mesh_area = area;
+        }
         int *nodes = NULL;
         int nnod = face_nodes(c, t.faces, t.nfaces, &nodes);
         info->nodes = nnod > 0 ? nnod : 0;
@@ -626,6 +897,8 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
                 issue(errors, NV_ERR_CONFLICTING_BC, "remove one of the conditions or give them the same temperature",
                       "'%s' and '%s' prescribe different temperatures on %d shared nodes", bc->name, p->bcs[other].name, conflicts);
             info->requested[0] = bc->magnitude - 273.15; /* degC, for reporting */
+        } else if (bc_is_tabulated(bc)) { /* voxel faces at their 2 x 2 points, tetrahedral faces at their own rule's */
+            tabulated_faces(c, hm, bc, &t, info, face_cap, s->initial_temperature, errors);
         } else {
             unsigned char kind = bc->kind == BC_HEAT_FLUX ? THERMAL_FLUX : (bc->kind == BC_CONVECTION ? THERMAL_CONVECTION : THERMAL_RADIATION);
             /* A voxel face exchanges the heat of the surface it stands for: its own area over the staircase factor |nx| +
@@ -635,12 +908,13 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
             double area = 0;
             for (int f = 0; f < t.nfaces; f++) {
                 int fc = t.faces[f];
-                double w = 1 / mesh_face_staircase(hm, t.body, fc);
-                area += mesh_voxel_face_area(hm, fc) * w;
+                double w = 1 / mesh_face_staircase(hm, t.body, fc); /* 1 on a tetrahedral mesh */
+                if (!tet) area += mesh_voxel_face_area(hm, fc) * w;
                 c->tface_bc[c->ntfaces] = c->nbc;
                 c->tface_base[c->ntfaces] = bc->magnitude * w;
                 c->tfaces[c->ntfaces++] = (ThermalFace){c->face_elem[fc], c->face_local[fc], kind, bc->magnitude * w, bc->ambient};
             }
+            if (tet) area = t.mesh_area; /* the curved faces' own area, summed above: a voxel face's area means nothing here */
             info->load_area = area;
             if (bc->kind == BC_HEAT_FLUX) info->requested[0] = bc->magnitude * area;
             else if (bc->kind == BC_CONVECTION) info->requested[0] = bc->magnitude * area * (bc->ambient - s->initial_temperature);
@@ -653,6 +927,16 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         c->nbc++;
     }
     free(owner);
+    if (c->ntie > 0) { /* a tied node takes its temperature from side A: a temperature prescribed on it is left to the tie */
+        int stripped = 0;
+        for (int i = 0; i < c->ntie; i++) {
+            int nd = c->ties[i].node;
+            if (c->fixed[nd]) c->fixed[nd] = 0, stripped++;
+        }
+        if (stripped)
+            warn(warnings, "CYCLIC_TIE_GOVERNS", "%d prescribed temperatures on nodes of a cyclic side B are taken from side A through the tie "
+                 "(prescribe side A the same way)", stripped);
+    }
     if (json_len(errors) != nerr0) return false;
     if (s->cht && !cht_open_faces(c, hm, errors)) return false;
 
@@ -667,6 +951,11 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
     (void)has_fixed;
 
     memcpy(c->fixed_base, c->fixed, (size_t)nn);
+    if (s->steady) { /* one stored state and no time: no events, no schedule, and every part must be able to lose heat */
+        if (!steady_conditions(c, errors)) return false;
+        c->noutputs = 1;
+        goto store;
+    }
 
     /* event schedule: stored times, condition changes and the end. Stored frames are events, so a frame is always the
      * state at exactly its time, never the state of whatever step happened to be nearest. */
@@ -718,6 +1007,7 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         issue(errors, NV_ERR_RESOURCE_LIMIT, "store fewer times", "%d stored times exceed the limit of %d", c->noutputs, TC_MAX_OUTPUTS);
         return false;
     }
+store:;
     double bytes = (double)c->noutputs * nn * 8 * (s->mechanical ? 5 : 1);
     if (bytes > 512e6) {
         issue(errors, NV_ERR_RESOURCE_LIMIT, "increase output_every, shorten the analysis or coarsen the mesh",
@@ -733,7 +1023,8 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
         return false;
     }
     if (s->mechanical) {
-        StaticSettings ss = {s->formulation, s->solver, s->pcg_tol, s->reference_temperature, s->cht && c->fluid_body < 32 ? 1u << c->fluid_body : 0};
+        StaticSettings ss = {s->formulation, s->solver, s->pcg_tol, s->reference_temperature, s->cht && c->fluid_body < 32 ? 1u << c->fluid_body : 0,
+                             .thermal_load = true};
         if (!static_model_build(p, &ss, &c->mech, errors, warnings)) return false;
         c->has_mech = true;
         c->mech_u = calloc((size_t)c->noutputs * 3 * (size_t)nn, sizeof(double));
@@ -744,6 +1035,15 @@ bool thermal_case_build(Project *p, const ThermalSettings *s, ThermalCase *c, Js
             issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory for the mechanical results");
             return false;
         }
+        /* the stress tensor at every stored time (results_probe, the npz export): six more values per node, kept within
+         * the same memory guard rather than refusing a run that fitted before */
+        double with_stress = bytes + (double)c->noutputs * nn * 8 * 6;
+        if (with_stress <= 512e6) c->mech_stress = calloc((size_t)c->noutputs * 6 * (size_t)nn, sizeof(double));
+        if (!c->mech_stress)
+            warn(warnings, "STRESS_TENSOR_NOT_STORED",
+                 "the stress tensor is not stored for the %d stored times (%.2f GB with it, above the 0.512 GB guard): results_probe and the npz "
+                 "export give displacement and von Mises only; store fewer times (output_every, output_interval) to keep it",
+                 c->noutputs, with_stress / 1e9);
     }
     c->last_checkpoint_time = -1;
     if (json_len(errors) == nerr0) thermal_case_hashes(c, &c->hashes);
@@ -755,9 +1055,9 @@ void thermal_case_free(void *vc) {
     if (!c) return;
     thermal_frames_close(c);
     thermal_checkpoint_free(c->resume);
-    free(c->xyz), free(c->conn), free(c->elem_mat), free(c->elem_body), free(c->face_elem), free(c->face_local);
-    free(c->fixed), free(c->fixed_T), free(c->elem_source), free(c->tfaces);
-    free(c->tface_bc), free(c->tface_base), free(c->fixed_bc), free(c->fixed_base);
+    free(c->xyz), free(c->conn), free(c->elem_mat), free(c->elem_body), free(c->face_elem), free(c->face_local), free(c->face_tri);
+    free(c->fixed), free(c->fixed_T), free(c->elem_source), free(c->tfaces), free(c->ties);
+    free(c->tface_bc), free(c->tface_base), free(c->tface_point), free(c->fixed_bc), free(c->fixed_base);
     free(c->tnode_mesh), free(c->interface_contact), free(c->interfaces);
     free(c->step_t), free(c->step_dt), free(c->step_err);
     events_free(&c->events);
@@ -765,7 +1065,9 @@ void thermal_case_free(void *vc) {
     free(c->times), free(c->T), free(c->tmin), free(c->tmax), free(c->elem_birth), free(c->elem_death), free(c->elem_group);
     free(c->hang_node), free(c->hang_nmaster), free(c->hang_master), free(c->hang_owner), free(c->hang_weight);
     free(c->elem_stiff_scale), free(c->elem_D_of), free(c->support_D), free(c->support_band_props), free(c->elem_band);
-    free(c->mech_u), free(c->mech_vm), free(c->mech_peak), free(c->mech_umax);
+    free(c->support_band_area_z), free(c->support_top);
+    free(c->mech_u), free(c->mech_vm), free(c->mech_stress), free(c->mech_peak), free(c->mech_umax);
+    free(c->mech_estress), free(c->mech_peeq);
     if (c->has_mech) static_model_free(&c->mech);
     json_free(c->build_warnings);
     json_free(c->summary);
@@ -776,7 +1078,7 @@ void thermal_case_free(void *vc) {
 
 JsonValue *thermal_case_model_json(const ThermalCase *c) {
     JsonValue *o = json_object();
-    json_set_string(o, "analysis", c->settings.cht ? "conjugate_heat_transfer" : (c->settings.mechanical ? "thermomechanical" : "transient_thermal"));
+    json_set_string(o, "analysis", thermal_case_analysis(&c->settings));
     json_set_int(o, "nodes", c->nnodes);
     if (c->settings.cht) {
         const ThermalSettings *s = &c->settings;
@@ -797,8 +1099,18 @@ JsonValue *thermal_case_model_json(const ThermalCase *c) {
         json_set_string(fl, "coupling", s->coupling_monolithic ? "monolithic: fluid and solids in one system" : "partitioned: fluid and solids iterated to convergence every step");
     }
     json_set_int(o, "elements", c->nelems);
+    json_set_string(o, "element", c->elem_type == 2 ? "tet10" : (c->elem_type == 1 ? "tet4" : "hex8"));
     json_set_string(o, "mesh_hash", c->mesh_hash);
     json_set(o, "element_size_mm", json_vec3(1e3 * c->h[0], 1e3 * c->h[1], 1e3 * c->h[2]));
+    if (c->settings.steady) {
+        JsonValue *st = json_set_object(o, "steady_state");
+        json_set_string(st, "solve", "no time: the temperature field that makes every node's heat balance vanish, iterated to convergence");
+        json_set_int(st, "max_iterations", c->settings.max_picard);
+        json_set_number(st, "temperature_tolerance_k", c->settings.picard_tol);
+        json_set_number(o, "initial_guess_c", c->settings.initial_temperature - 273.15);
+        if (c->settings.mechanical) json_set_number(o, "stress_free_temperature_c", c->settings.reference_temperature - 273.15);
+        goto materials;
+    }
     JsonValue *t = json_set_object(o, "time");
     bool adaptive = c->settings.stepping == THERMAL_STEPPING_ADAPTIVE;
     json_set_number(t, "end_s", c->settings.end_time);
@@ -814,6 +1126,7 @@ JsonValue *thermal_case_model_json(const ThermalCase *c) {
     json_set_string(t, "capacity", c->settings.consistent_capacity ? "consistent" : "lumped");
     json_set_number(o, "initial_temperature_c", c->settings.initial_temperature - 273.15);
     if (c->settings.mechanical) json_set_number(o, "stress_free_temperature_c", c->settings.reference_temperature - 273.15);
+materials:;
     JsonValue *mats = json_set_array(o, "materials");
     for (int i = 0; i < c->nmat; i++) {
         JsonValue *mo = json_object();
@@ -840,6 +1153,22 @@ JsonValue *thermal_case_model_json(const ThermalCase *c) {
         }
         if (b->kind == BC_TEMPERATURE) json_set_number(bo, "temperature_c", b->requested[0]);
         else json_set_number(bo, "nominal_power_w", b->requested[0]);
+        if (b->tabulated) { /* the integrals the mesh faces apply beside the same over the STL surface, in closed form */
+            JsonValue *tb = json_set_object(bo, "tabulated");
+            static const char *const KEY[2][2] = {{"integral_q_dA_w", NULL}, {"integral_h_dA_w_per_k", "integral_h_ambient_dA_w"}};
+            int conv = b->kind == BC_CONVECTION;
+            for (int k = 0; k < (conv ? 2 : 1); k++) {
+                JsonValue *io = json_set_object(tb, KEY[conv][k]);
+                json_set_number(io, "applied", b->table_applied[k]);
+                json_set_number(io, "stl_closed_form", b->table_stl[k]);
+                if (b->table_stl[k] != 0) json_set_number(io, "relative_difference", (b->table_applied[k] - b->table_stl[k]) / fabs(b->table_stl[k]));
+            }
+            json_set_string(tb, "evaluated", c->elem_type ? "at the points of every tetrahedral face's own rule (4 x 4 on a TET4 face, 6 x 6 on a curved "
+                                                            "TET10 face), each taken at its true position on the selection's STL triangles; the mesh "
+                                                            "integrals use the curved faces' own area"
+                                                          : "at the 2 x 2 Gauss points of every mesh face, each taken at its true position on the selection's STL "
+                                                            "triangles; the mesh integrals use the mesh faces' own area");
+        }
         json_push(bcs, bo);
     }
     json_set_int(o, "boundary_faces", c->ntfaces);

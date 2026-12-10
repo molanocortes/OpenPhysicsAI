@@ -30,7 +30,81 @@
  *      the captured bow shock (1.07). What the criterion is for is the wall: it is now judged 1.5 finest cells off
  *      the surface from the stagnation point to 90 degrees, the attached flow up to the shoulder, where the staircase
  *      wall gave 4.8 times the entropy. Same limits: entropy within 5 per cent, temperature below 1.02 T0, and the
- *      stagnation temperature within 2 per cent. */
+ *      stagnation temperature within 2 per cent.
+ *
+ * Added 2026-10-08 with the two remedies of GOALS.md G19 step 3 (V2v), criteria written before their first run:
+ *   `gastest compressions` runs G1 to G8 as written with the HLLE switch limited to compressions (src/lab/gas/gas.h,
+ *      GasHlleSwitch): they must all still pass. Plain `gastest` runs them with the default switch, as before.
+ *   G9 the carbuncle: Mach 6 air (1e5 Pa, 250 K, gamma 1.4) past a circular cylinder of radius R = 0.1 m at (0.5, 0),
+ *      planar, the whole body (no symmetry plane), in the nose region [0.2, 0.6] x [-0.2, 0.2] m (2 x 2 root blocks of
+ *      16 cells, three levels: finest cell R / 64, the body at the finest level), the inlet side inflow, the other three
+ *      outflow, 1.5 ms (seven passages of the free stream through the box), the switch limited to compressions. Pass:
+ *      (a) the shock stand-off on the stagnation line, from the body's front to where the pressure first reaches the
+ *      mean of the free stream's and the normal shock's, within 5 per cent of Billig's correlation for cylinders,
+ *      Delta / R = 0.386 exp(4.67 / M^2) = 0.4395 (F. S. Billig, J. Spacecraft Rockets 4, 1967, 822); (b) no odd-even
+ *      decoupling: in the shock layer ahead of the body, |y| < 0.3 R, from 3 finest cells behind the shock to 2 cells
+ *      off the wall, the pressure's second difference between neighbouring finest cells in y stays below 1 per cent of
+ *      the pressure (a smooth layer gives about 2 (h / R)^2, 5e-4; a sawtooth of amplitude e gives 4 e). Reported
+ *      without a criterion: the shock's x at y = +-0.5 R and +-R (its symmetry). `gastest controls` (first run as
+ *      `gastest g9-controls`, the same code) runs the same case with the switch at every jump (as before 2026-10-08) and
+ *      with HLLC alone, the control that shows whether this case raises a carbuncle on this solver at all; it prints
+ *      the same numbers and no verdict.
+ *      AMENDED 2026-10-08 after its first run, recorded: the first run FAILED (b) as measured, 1.19e-2 at x 0.3602 m,
+ *      y -0.0227 m, with the stand-off within 2.24 % of Billig's and the shock symmetric to 1e-5 m. The measurement had
+ *      counted the 3 cells from the shock's position on the stagnation line for every row, but the shock curves back by
+ *      up to one cell at |y| = 0.3 R, so that point lay 2.5 cells behind its own row's shock, inside the captured
+ *      shock's structure. The criterion's words (3 cells behind the shock) are now measured as written: from each
+ *      row's own shock, the stencil's three rows all 3 cells behind theirs. Seen in a diagnostic run of the same state:
+ *      the largest second difference is 0.10 within one cell of the local shock, 0.012 at 2 to 3 cells, 0.007 to 0.009
+ *      at 3 to 6 cells and at most 0.002 from 12 cells on, largest at |y| = 0.2 to 0.3 R where the shock crosses the
+ *      rows at a slant (a captured shock's row-to-row noise, alternating in sign), while 6.5 cells behind the shock it
+ *      is below 5e-4 within 0.05 R of the stagnation line and about 1e-3 at 0.1 R.
+ *   G10 an ambient side holds a gas at rest: a box at rest at the ambient state (1e5 Pa, 1.2 kg/m^3), every side
+ *      ambient (planar), or the x sides and the top ambient with the axis below (axisymmetric), 1 x 0.5 m, 200 steps:
+ *      the largest relative change of p and rho and the speed over the sound speed, over every fluid cell, below 1e-12.
+ *      With a body inside (the square of tools/nozzletest.c) the same is printed for information: the cut-cell scheme's
+ *      own drift with a body (N1 of tools/nozzletest.c, present before this side existed).
+ *   G11 an ambient side as a subsonic outlet: a straight duct 1 m long, 64 x 16 cells, a reservoir at x_low (total
+ *      pressure 1.3 times the ambient's, 300 K, air) and an ambient side at x_high (1e5 Pa, the reservoir's entropy),
+ *      walls on the y sides (planar) or the axis and a wall (axisymmetric), starting at rest at the ambient state,
+ *      0.1 s (ten acoustic round trips): the Mach number at ten points on the duct's middle line (x = 0.05 to 0.95 m)
+ *      within 0.1 per cent of the one-dimensional value of the pressure ratio,
+ *      M = sqrt(2 / (gamma - 1) ((p0 / pa)^((gamma - 1) / gamma) - 1)) = 0.62387.
+ *   G12 (added after G9's first runs, before its own: the cylinder raised no carbuncle even with HLLC alone, so it
+ *      cannot show the cure at work) Quirk's odd-even decoupling (Int. J. Numer. Meth. Fluids 18, 1994): a Mach 6 shock
+ *      running into air at rest (1e5 Pa, 1.2 kg/m^3) down a straight planar channel 3.2 x 0.1 m, 512 x 16 cells, no
+ *      refinement, walls on the y sides, the post-shock state (Rankine-Hugoniot) held at x_low, zero-gradient x_high,
+ *      starting at x = 0.2 m; the gas ahead carries a density perturbation of relative 1e-6 in one row (the ninth;
+ *      Quirk perturbed the grid's centre line by 1e-6 instead); run until the shock has run 2.8 m (about 450 cells).
+ *      Pass, with the switch limited to compressions: the shock's x in the sixteen rows (mid-pressure crossing)
+ *      spreads by less than half a cell, and behind it the largest |v| stays below 1 per cent of the post-shock speed.
+ *      `gastest controls` runs it with the switch at every jump and with HLLC alone (expected to decouple), no verdict.
+ *
+ * Added 2026-11-04, criteria written before their first run, after a survey of the nozzle bridge found that
+ * gas_plane_flux_below scales the open part of a face that straddles y_max by the fraction of the WHOLE row below
+ * y_max, as if the face were fully open (docs/lab/nozzle-flow.md, the correction of the plane-flux clip). G13 is taken
+ * on the branch fix/gas-body-level, so this case is G14.
+ *   G14 the flux through a plane below a height, on a uniform stream as created (gas_create, no step): air at Mach 2
+ *      (1.2 kg/m^3, 1e5 Pa, gamma 1.4, u = 2 sqrt(gamma p / rho)), the domain 1 x 0.25 m from (0, 0), 4 x 1 root blocks
+ *      of 16 cells, no refinement (dx = 1/64 m); the planes x = 0.4 m (snapped to the face at 0.40625 m) and x = 0.5 m
+ *      (a block edge); pa 5e4 Pa. The mass flow and the momentum flux, the integral of (rho u^2 + p - pa) dA, each
+ *      within 1e-12 relative of the closed form (rho u, or rho u^2 + p - pa, times the area; full revolution):
+ *      (a) axisymmetric, a pipe whose wall (a body from y = R to beyond the domain's top) lies at R = 10.3 dx:
+ *          y_max = R + 0.4 dx, y_max = 0 and y_max = -1 m (the whole plane): the area pi R^2; y_max = R - 0.2 dx (in
+ *          the wall's row, below the wall): pi (R - 0.2 dx)^2;
+ *      (b) axisymmetric, the same pipe round a centre body of radius Ri = 4.6 dx (an annulus, the body closed on the
+ *          axis): y_max = 4.8 dx: pi ((4.8 dx)^2 - Ri^2); y_max = 0: pi (R^2 - Ri^2); y_max = 4.3 dx (in the centre
+ *          body's row, below its wall): zero, both fluxes below 1e-12 of the pipe's (a) values;
+ *      (c) the planar twins of (a) and (b), the lengths R, R - 0.2 dx, 4.8 dx - Ri and R - Ri in place of the areas
+ *          (per unit width; the planar centre body reaches below the domain);
+ *      (d) a fully open row clipped at y_max: no body with y_max = 7.25 dx, and the pipe of (a) with y_max = 6.5 dx,
+ *          planar and axisymmetric: both fluxes within 1e-14 relative of the old formula's value (the full rows' areas
+ *          plus the clipped row's full area times the fraction of that row below y_max, rho u and the momentum flux
+ *          as above, computed here from the grid lines), and within 1e-12 of the closed form. G1 to G12 do not call
+ *          the plane flux; (d) is what keeps records whose clipped row is fully open (the level-1 nozzle's exit
+ *          plane, past the lip) unchanged.
+ *      G14 is run once on the code before the correction, to record that (a) fails there. `gastest g14` runs G14
+ *      alone (milliseconds). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +127,13 @@ static int failures;
 static void verdict(bool ok, const char *what) {
     printf("  %s: %s\n", what, ok ? "pass" : "FAIL");
     if (!ok) failures++;
+}
+
+/* the HLLE switch for G1 to G8: the default (as written), or limited to compressions (`gastest compressions`) */
+static int hlle_mode = GAS_HLLE_JUMPS;
+static void spec_defaults(GasSpec *s) {
+    gas_spec_defaults(s);
+    s->hlle_switch = hlle_mode;
 }
 
 /* ---- exact Riemann solver for the ideal gas (Toro, Riemann Solvers and Numerical Methods, ch. 4) ---- */
@@ -130,7 +211,7 @@ static St exact_riemann(St L, St R, double g, double xi) {
 }
 
 static void sod_spec(GasSpec *s, int nbx, int levels, bool walls) {
-    gas_spec_defaults(s);
+    spec_defaults(s);
     s->length = 1;
     s->nbx = nbx, s->nby = 1;
     s->max_level = levels;
@@ -246,7 +327,379 @@ static double shock_x(Gas *g, double y, double x0, double x1, double pmid) {
     return NAN;
 }
 
-int main(void) {
+/* ---- G9: Mach 6 past a cylinder, the carbuncle (see the header) ---- */
+typedef struct {
+    bool ran;
+    int steps, leaves;
+    double secs, standoff, billig, oddeven, odd_x, odd_y, h, hstag, xs[4];
+} G9Out;
+
+static G9Out run_g9(int mode) {
+    G9Out o;
+    memset(&o, 0, sizeof o);
+    const double g_ = 1.4, M = 6.0, Rg = 287.05, T1 = 250.0, p1 = 1e5, R = 0.1, cx = 0.5;
+    GasSpec s;
+    gas_spec_defaults(&s);
+    s.hlle_switch = mode;
+    s.x0 = 0.2, s.y0 = -0.2, s.length = 0.4, s.nbx = 2, s.nby = 2, s.max_level = 3;
+    double rho1 = p1 / (Rg * T1), c1 = sqrt(g_ * p1 / rho1);
+    GasPrim w = {rho1, M * c1, 0, p1, g_};
+    s.initial = s.inflow = w;
+    s.gas_constant = Rg;
+    s.boundary[0] = GAS_INFLOW, s.boundary[1] = GAS_OUTFLOW, s.boundary[2] = GAS_OUTFLOW, s.boundary[3] = GAS_OUTFLOW;
+    s.nbodies = 1;
+    s.bodies[0].kind = GAS_BODY_CIRCLE, s.bodies[0].cx = cx, s.bodies[0].cy = 0.0, s.bodies[0].r = R;
+    char err[256];
+    Gas *g = gas_create(&s, err, sizeof err);
+    if (!g) {
+        printf("  %s\n", err);
+        return o;
+    }
+    double c0 = wall();
+    o.ran = step_to(g, 1.5e-3, 400000);
+    o.secs = wall() - c0;
+    o.steps = gas_steps(g);
+    GasStats st;
+    gas_stats(g, &st);
+    o.leaves = st.leaves;
+    double p2 = p1 * (2 * g_ * M * M - (g_ - 1)) / (g_ + 1), pmid = 0.5 * (p1 + p2);
+    double front = cx - R;
+    double xs = shock_x(g, 0.0, 0.2, front, pmid);
+    o.standoff = (front - xs) / R;
+    o.billig = 0.386 * exp(4.67 / (M * M));
+    const double h = 0.4 / (2 * 16) / 8; /* the finest cell, R / 64 */
+    o.h = h;
+    o.hstag = gas_cell_size(g, front - 0.5 * h, 0.5 * h);
+    /* the odd-even indicator: finest-cell centres from 3 cells behind the shock to 2 cells off the wall, |y| < 0.3 R; the
+     * shock's position taken in each row, the stencil's three rows all 3 cells behind theirs (the amendment in the header) */
+    double xsr[38];
+    for (int j = -19; j <= 18; j++) xsr[j + 19] = shock_x(g, (j + 0.5) * h, 0.2, front, pmid);
+    double worst = 0;
+    for (int i = 0;; i++) {
+        double x = 0.2 + (i + 0.5) * h;
+        if (x > front - 2 * h) break;
+        double pj[38];
+        bool okj[38];
+        for (int j = -19; j <= 18; j++) {
+            GasPrim q;
+            okj[j + 19] = gas_sample(g, x, (j + 0.5) * h, &q);
+            pj[j + 19] = q.p;
+        }
+        for (int k = 1; k < 37; k++) {
+            if (!okj[k - 1] || !okj[k] || !okj[k + 1]) continue;
+            double xl = fmax(xsr[k - 1], fmax(xsr[k], xsr[k + 1]));
+            if (!(x >= xl + 3 * h)) continue; /* a row without a shock found (NaN) is left out */
+            double d = fabs(pj[k + 1] - 2 * pj[k] + pj[k - 1]) / pj[k];
+            if (d > worst) worst = d, o.odd_x = x, o.odd_y = (k - 19 + 0.5) * h;
+        }
+    }
+    o.oddeven = worst;
+    const double ys[4] = {0.5 * R, -0.5 * R, R, -R};
+    for (int k = 0; k < 4; k++) o.xs[k] = shock_x(g, ys[k], 0.2, cx, pmid);
+    gas_free(g);
+    return o;
+}
+
+static void report_g9(const char *label, const G9Out *o) {
+    printf("  %s: stand-off %.4f R against Billig's %.4f R (%+.2f %%); odd-even indicator %.2e (at x %.4f m, y %+.4f m); shock x at "
+           "y = +0.5 R, -0.5 R: %.5f, %.5f m, at +R, -R: %.5f, %.5f m (finest cell %.5f m, %.5f m at the stagnation point); %d steps, "
+           "%d leaves, %.1f s%s\n",
+           label, o->standoff, o->billig, 100 * (o->standoff / o->billig - 1), o->oddeven, o->odd_x, o->odd_y, o->xs[0], o->xs[1], o->xs[2],
+           o->xs[3], o->h, o->hstag, o->steps, o->leaves, o->secs, o->ran ? "" : " (stopped early)");
+}
+
+/* ---- G10: a box at rest with ambient sides ---- */
+static double square_body[8] = {0.4013, 0.1517, 0.6011, 0.1517, 0.6011, 0.3523, 0.4013, 0.3523};
+
+static double run_g10(bool axi, bool body) {
+    GasSpec s;
+    gas_spec_defaults(&s);
+    s.axisymmetric = axi;
+    s.x0 = 0, s.y0 = 0, s.length = 1.0, s.nbx = 4, s.nby = 2, s.max_level = 1;
+    GasPrim a = {1.2, 0, 0, 1.0e5, 1.4};
+    s.initial = s.inflow = s.ambient = a;
+    for (int k = 0; k < 4; k++) s.boundary[k] = GAS_AMBIENT;
+    if (axi) s.boundary[2] = GAS_AXIS;
+    if (body) {
+        s.nbodies = 1;
+        s.bodies[0].kind = GAS_BODY_POLYGON, s.bodies[0].npts = 4, s.bodies[0].pts = square_body;
+    }
+    char err[256];
+    Gas *g = gas_create(&s, err, sizeof err);
+    if (!g) {
+        printf("  %s\n", err);
+        return INFINITY;
+    }
+    for (int k = 0; k < 200; k++)
+        if (gas_step(g, 0) <= 0) {
+            gas_free(g);
+            return INFINITY;
+        }
+    double aa = sqrt(1.4 * 1.0e5 / 1.2), e = 0;
+    for (int i = 0; i < 128; i++)
+        for (int j = 0; j < 64; j++) {
+            GasPrim q;
+            if (!gas_sample(g, (i + 0.5) / 128.0, (j + 0.5) / 128.0, &q)) continue;
+            e = fmax(e, fmax(fabs(q.p / 1.0e5 - 1), fmax(fabs(q.rho / 1.2 - 1), hypot(q.u, q.v) / aa)));
+        }
+    gas_free(g);
+    return e;
+}
+
+/* ---- G11: a subsonic duct from a reservoir to an ambient side ---- */
+static double run_g11(bool axi, double M1d, double *mlo, double *mhi, double *pout) {
+    const double g_ = 1.4, Rg = 287.05, T0 = 300.0, pa = 1.0e5, ratio = 1.3;
+    double p0 = ratio * pa, rho0 = p0 / (Rg * T0), rho_a = rho0 * pow(pa / p0, 1.0 / g_);
+    GasSpec s;
+    gas_spec_defaults(&s);
+    s.axisymmetric = axi;
+    s.x0 = 0, s.y0 = 0, s.length = 1.0, s.nbx = 4, s.nby = 1, s.max_level = 0;
+    GasPrim a = {rho_a, 0, 0, pa, g_};
+    s.initial = s.inflow = s.ambient = a;
+    s.gas_constant = Rg;
+    s.res_p0 = p0, s.res_rho0 = rho0, s.res_gamma = g_;
+    s.boundary[0] = GAS_RESERVOIR, s.boundary[1] = GAS_AMBIENT, s.boundary[2] = axi ? GAS_AXIS : GAS_WALL, s.boundary[3] = GAS_WALL;
+    char err[256];
+    Gas *g = gas_create(&s, err, sizeof err);
+    if (!g) {
+        printf("  %s\n", err);
+        return INFINITY;
+    }
+    bool ok = step_to(g, 0.1, 1000000);
+    double worst = ok ? 0 : INFINITY;
+    *mlo = INFINITY, *mhi = -INFINITY;
+    for (int k = 0; k < 10; k++) {
+        GasPrim q;
+        if (!gas_sample(g, 0.05 + 0.1 * k, 0.125, &q)) {
+            worst = INFINITY;
+            continue;
+        }
+        double M = hypot(q.u, q.v) / sqrt(q.gamma * q.p / q.rho);
+        *mlo = fmin(*mlo, M), *mhi = fmax(*mhi, M);
+        worst = fmax(worst, fabs(M / M1d - 1));
+    }
+    GasPrim q;
+    *pout = gas_sample(g, 0.995, 0.125, &q) ? q.p / pa : NAN;
+    gas_free(g);
+    return worst;
+}
+
+/* ---- G12: Quirk's odd-even decoupling ---- */
+typedef struct {
+    bool ran;
+    int steps;
+    double spread_cells, vmax_rel, xs_mean, secs;
+} G12Out;
+
+static G12Out run_g12(int mode) {
+    G12Out o;
+    memset(&o, 0, sizeof o);
+    const double g_ = 1.4, M = 6.0, p1 = 1.0e5, rho1 = 1.2, h = 3.2 / 512;
+    double a1 = sqrt(g_ * p1 / rho1), W = M * a1; /* the shock's speed into the gas at rest */
+    double p2 = p1 * (2 * g_ * M * M - (g_ - 1)) / (g_ + 1), rho2 = rho1 * (g_ + 1) * M * M / ((g_ - 1) * M * M + 2);
+    double u2 = W * (1 - rho1 / rho2);
+    GasSpec s;
+    gas_spec_defaults(&s);
+    s.hlle_switch = mode;
+    s.x0 = 0, s.y0 = 0, s.length = 3.2, s.nbx = 32, s.nby = 1, s.max_level = 0;
+    GasPrim pre = {rho1, 0, 0, p1, g_}, post = {rho2, u2, 0, p2, g_}, pert = pre;
+    pert.rho = rho1 * (1 + 1e-6);
+    s.initial = pre, s.inflow = post;
+    s.boundary[0] = GAS_INFLOW, s.boundary[1] = GAS_OUTFLOW, s.boundary[2] = GAS_WALL, s.boundary[3] = GAS_WALL;
+    s.nregions = 2;
+    s.regions[0] = (GasRegion){GAS_REGION_BOX, -1, -1, 0.2, 1, 0, 0, 0, post};
+    s.regions[1] = (GasRegion){GAS_REGION_BOX, 0.2, 8 * h, 10, 9 * h, 0, 0, 0, pert};
+    char err[256];
+    Gas *g = gas_create(&s, err, sizeof err);
+    if (!g) {
+        printf("  %s\n", err);
+        return o;
+    }
+    double c0 = wall();
+    o.ran = step_to(g, 2.8 / W, 200000);
+    o.secs = wall() - c0;
+    o.steps = gas_steps(g);
+    double pmid = 0.5 * (p1 + p2), lo = INFINITY, hi = -INFINITY, sum = 0;
+    for (int j = 0; j < 16; j++) {
+        double x = shock_x(g, (j + 0.5) * h, 3.2, 0.0, pmid); /* scanning from the gas at rest back to the shock */
+        if (!isfinite(x)) {
+            lo = -INFINITY;
+            continue;
+        }
+        lo = fmin(lo, x), hi = fmax(hi, x), sum += x;
+    }
+    o.spread_cells = (hi - lo) / h;
+    o.xs_mean = sum / 16;
+    double vmax = 0;
+    for (int i = 0;; i++) {
+        double x = 0.25 + (i + 0.5) * h;
+        if (x > lo - 3 * h) break;
+        for (int j = 0; j < 16; j++) {
+            GasPrim q;
+            if (gas_sample(g, x, (j + 0.5) * h, &q)) vmax = fmax(vmax, fabs(q.v));
+        }
+    }
+    o.vmax_rel = vmax / u2;
+    gas_free(g);
+    return o;
+}
+
+static void report_g12(const char *label, const G12Out *o) {
+    printf("  %s: the shock at x %.4f m on average, spread over the 16 rows %.3f cells, largest |v| behind it %.2e of the post-shock "
+           "speed; %d steps, %.1f s%s\n",
+           label, o->xs_mean, o->spread_cells, o->vmax_rel, o->steps, o->secs, o->ran ? "" : " (stopped early)");
+}
+
+/* ---- G14: the flux through a plane below a height ---- */
+#define G14_DX (1.0 / 64)
+#define G14_PA 5.0e4
+
+typedef struct G14Out {
+    bool ran;
+    double worst;     /* largest relative error against the closed form (a zero against the pipe's own value) */
+    double worst_old; /* (d): largest relative difference from the old formula */
+    int checks;
+} G14Out;
+
+/* the uniform Mach 2 stream as created, with the pipe's wall at R = 10.3 dx and the centre body of radius 4.6 dx */
+static Gas *g14_gas(bool axi, bool pipe, bool rod, GasPrim *w) {
+    const double R = 10.3 * G14_DX, Ri = 4.6 * G14_DX, ylo = axi ? 0.0 : -0.1;
+    GasSpec s;
+    gas_spec_defaults(&s);
+    s.axisymmetric = axi;
+    s.x0 = 0, s.y0 = 0, s.length = 1.0, s.nbx = 4, s.nby = 1, s.max_level = 0, s.threads = 1;
+    GasPrim q = {1.2, 2 * sqrt(1.4 * 1.0e5 / 1.2), 0, 1.0e5, 1.4};
+    *w = q;
+    s.initial = s.inflow = q;
+    s.boundary[0] = GAS_INFLOW, s.boundary[1] = GAS_OUTFLOW, s.boundary[2] = axi ? GAS_AXIS : GAS_WALL, s.boundary[3] = GAS_WALL;
+    double pp[8] = {-0.1, R, 1.1, R, 1.1, 0.4, -0.1, 0.4};       /* the pipe's wall, from R to beyond the top (0.25 m) */
+    double rp[8] = {-0.1, ylo, 1.1, ylo, 1.1, Ri, -0.1, Ri};     /* the centre body, closed on the axis when axisymmetric */
+    if (pipe) s.bodies[s.nbodies].kind = GAS_BODY_POLYGON, s.bodies[s.nbodies].npts = 4, s.bodies[s.nbodies++].pts = pp;
+    if (rod) s.bodies[s.nbodies].kind = GAS_BODY_POLYGON, s.bodies[s.nbodies].npts = 4, s.bodies[s.nbodies++].pts = rp;
+    char err[256];
+    Gas *g = gas_create(&s, err, sizeof err); /* copies the outlines */
+    if (!g) printf("  %s\n", err);
+    return g;
+}
+
+/* the old formula on fully open rows of the grid's lines: the full rows below y_max, and the row that straddles y_max
+ * with its full area times the fraction of the row below y_max (axisymmetric: per radian) */
+static double g14_old_area(bool axi, double y_max) {
+    double A = 0;
+    for (int j = 0; j < 16; j++) {
+        double ya = j * G14_DX, yb = (j + 1) * G14_DX, a = axi ? 0.5 * (yb * yb - ya * ya) : yb - ya;
+        if (ya >= y_max) break;
+        if (yb > y_max) a *= axi ? (y_max * y_max - ya * ya) / (yb * yb - ya * ya) : (y_max - ya) / G14_DX;
+        A += a;
+    }
+    return A;
+}
+
+/* one height at both planes: area is the exact open area below y_max (m^2, full revolution, or m per unit width; 0 for
+ * none, judged against ref_area); old_area > 0 also compares with the old formula */
+static void g14_check(G14Out *o, Gas *g, const GasPrim *w, const char *label, double y_max, double area, double ref_area, double old_area) {
+    const double planes[2] = {0.4, 0.5};
+    double fm = w->rho * w->u, fmo = w->rho * w->u * w->u + w->p - G14_PA;
+    for (int k = 0; k < 2; k++) {
+        double md, mo;
+        gas_plane_flux_below(g, planes[k], y_max, G14_PA, &md, &mo);
+        double em = area > 0 ? fabs(md / (fm * area) - 1) : fabs(md) / (fm * ref_area);
+        double eo = area > 0 ? fabs(mo / (fmo * area) - 1) : fabs(mo) / (fmo * ref_area);
+        o->worst = fmax(o->worst, fmax(em, eo));
+        o->checks++;
+        printf("  %-44s x %.1f m, y_max %+7.3f dx: mass flow %.10e kg/s, %s %.2e, momentum %.2e", label, planes[k], y_max / G14_DX, md,
+               area > 0 ? "error" : "of the pipe's", em, eo);
+        if (old_area > 0) {
+            double dm = fabs(md / (fm * old_area) - 1), dmo = fabs(mo / (fmo * old_area) - 1);
+            o->worst_old = fmax(o->worst_old, fmax(dm, dmo));
+            printf("; against the old formula %.2e, %.2e", dm, dmo);
+        }
+        printf("\n");
+    }
+}
+
+static G14Out run_g14(void) {
+    G14Out o = {0};
+    const double R = 10.3 * G14_DX, Ri = 4.6 * G14_DX, dx = G14_DX;
+    o.ran = true;
+    for (int axi = 1; axi >= 0; axi--) {
+        const char *geo = axi ? "axisymmetric" : "planar";
+        /* the area below a height y over a body ending at y0: pi (y^2 - y0^2), or y - y0 per unit width */
+#define G14_AREA(y, y0) (axi ? M_PI * ((y) * (y) - (y0) * (y0)) : (y) - (y0))
+        GasPrim w;
+        char lab[64];
+        Gas *g = g14_gas(axi, true, false, &w);
+        if (!g) {
+            o.ran = false;
+            continue;
+        }
+        snprintf(lab, sizeof lab, "(%s) %s pipe, R 10.3 dx", axi ? "a" : "c", geo);
+        g14_check(&o, g, &w, lab, R + 0.4 * dx, G14_AREA(R, 0), 0, 0);
+        g14_check(&o, g, &w, lab, 0.0, G14_AREA(R, 0), 0, 0);
+        g14_check(&o, g, &w, lab, -1.0, G14_AREA(R, 0), 0, 0);
+        g14_check(&o, g, &w, lab, R - 0.2 * dx, G14_AREA(R - 0.2 * dx, 0), 0, 0);
+        snprintf(lab, sizeof lab, "(d) %s pipe, a fully open row", geo);
+        g14_check(&o, g, &w, lab, 6.5 * dx, G14_AREA(6.5 * dx, 0), 0, (axi ? 2 * M_PI : 1) * g14_old_area(axi, 6.5 * dx));
+        gas_free(g);
+        g = g14_gas(axi, true, true, &w);
+        if (!g) {
+            o.ran = false;
+            continue;
+        }
+        snprintf(lab, sizeof lab, "(%s) %s annulus, Ri 4.6 dx", axi ? "b" : "c", geo);
+        g14_check(&o, g, &w, lab, 4.8 * dx, G14_AREA(4.8 * dx, Ri), 0, 0);
+        g14_check(&o, g, &w, lab, 0.0, G14_AREA(R, Ri), 0, 0);
+        g14_check(&o, g, &w, lab, 4.3 * dx, 0, G14_AREA(R, 0), 0);
+        gas_free(g);
+        g = g14_gas(axi, false, false, &w);
+        if (!g) {
+            o.ran = false;
+            continue;
+        }
+        snprintf(lab, sizeof lab, "(d) %s, no body, a fully open row", geo);
+        g14_check(&o, g, &w, lab, 7.25 * dx, G14_AREA(7.25 * dx, 0), 0, (axi ? 2 * M_PI : 1) * g14_old_area(axi, 7.25 * dx));
+        gas_free(g);
+#undef G14_AREA
+    }
+    return o;
+}
+
+static bool g14_verdict(void) {
+    printf("== G14: the flux through a plane below a height, a uniform Mach 2 stream as created (no step)\n");
+    G14Out o = run_g14();
+    printf("  %d measurements: largest error against the closed form %.2e (limit 1e-12), largest difference from the old formula on "
+           "fully open rows %.2e (limit 1e-14)\n",
+           o.checks, o.worst, o.worst_old);
+    bool ok = o.ran && o.checks == 36 && o.worst < 1e-12 && o.worst_old < 1e-14;
+    verdict(ok, "G14");
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "g14")) {
+        g14_verdict();
+        return failures ? 1 : 0;
+    }
+    bool controls = argc > 1 && (!strcmp(argv[1], "controls") || !strcmp(argv[1], "g9-controls"));
+    if (argc > 1 && !strcmp(argv[1], "compressions")) hlle_mode = GAS_HLLE_COMPRESSIONS;
+    else if (argc > 1 && !controls) {
+        fprintf(stderr, "usage: gastest [compressions | controls | g14]\n");
+        return 2;
+    }
+    if (controls) {
+        printf("== G9 controls: the Mach 6 cylinder with the switch at every jump, and with HLLC alone (no verdict)\n");
+        G9Out a = run_g9(GAS_HLLE_JUMPS);
+        report_g9("switch at every jump (as before 2026-10-08)", &a);
+        G9Out b = run_g9(GAS_HLLE_NEVER);
+        report_g9("HLLC alone", &b);
+        printf("== G12 controls: Quirk's odd-even decoupling with the switch at every jump, and with HLLC alone (no verdict)\n");
+        G12Out c = run_g12(GAS_HLLE_JUMPS);
+        report_g12("switch at every jump (as before 2026-10-08)", &c);
+        G12Out d = run_g12(GAS_HLLE_NEVER);
+        report_g12("HLLC alone", &d);
+        return 0;
+    }
+    printf("(G1 to G8 with the HLLE switch %s)\n", hlle_mode == GAS_HLLE_COMPRESSIONS ? "limited to compressions" : "at every jump, the default");
     printf("== G1: Sod shock tube, uniform grids\n");
     double t128, t512;
     Gas *g128 = run_sod(8, 0, false, &t128);
@@ -295,7 +748,7 @@ int main(void) {
     printf("== G4: a uniform stream in an axisymmetric domain\n");
     {
         GasSpec s;
-        gas_spec_defaults(&s);
+        spec_defaults(&s);
         s.axisymmetric = true;
         s.nbx = 4, s.nby = 2, s.max_level = 0;
         GasPrim w = {1.225, 2 * sqrt(1.4 * 101325 / 1.225), 0, 101325, 1.4};
@@ -322,7 +775,7 @@ int main(void) {
     {
         const double g_ = 1.4, M = 2.5, th = 15 * M_PI / 180;
         GasSpec s;
-        gas_spec_defaults(&s);
+        spec_defaults(&s);
         s.length = 1.2, s.nbx = 8, s.nby = 4, s.max_level = 2;
         double c = sqrt(1.4 * 101325 / 1.225);
         GasPrim w = {1.225, M * c, 0, 101325, 1.4};
@@ -376,7 +829,7 @@ int main(void) {
         double p02_p01 = pow((g_ + 1) * Mn1 * Mn1 / ((g_ - 1) * Mn1 * Mn1 + 2), g_ / (g_ - 1)) * pow((g_ + 1) / (2 * g_ * Mn1 * Mn1 - (g_ - 1)), 1 / (g_ - 1));
         double pc = p0 * p02_p01 / pow(1 + 0.5 * (g_ - 1) * Mc * Mc, g_ / (g_ - 1));
         GasSpec s;
-        gas_spec_defaults(&s);
+        spec_defaults(&s);
         s.axisymmetric = true;
         s.length = 1.0, s.nbx = 8, s.nby = 4, s.max_level = 2;
         double c = sqrt(1.4 * 101325 / 1.225);
@@ -414,7 +867,7 @@ int main(void) {
     printf("== G7: a blast in a closed box with a body, conservation\n");
     for (int axi = 0; axi < 2; axi++) {
         GasSpec s;
-        gas_spec_defaults(&s);
+        spec_defaults(&s);
         s.axisymmetric = axi, s.length = 2, s.nbx = 8, s.nby = 4, s.max_level = 2;
         for (int k = 0; k < 4; k++) s.boundary[k] = GAS_WALL;
         if (axi) s.boundary[2] = GAS_AXIS;
@@ -440,7 +893,7 @@ int main(void) {
     {
         const double g_ = 1.4, M = 3.0, R = 287.05, T1 = 250.0, p1 = 1e5;
         GasSpec s;
-        gas_spec_defaults(&s);
+        spec_defaults(&s);
         s.length = 1.6, s.nbx = 8, s.nby = 4, s.max_level = 2, s.y0 = -0.4;
         double rho1 = p1 / (R * T1), c1 = sqrt(g_ * p1 / rho1);
         GasPrim w = {rho1, M * c1, 0, p1, g_};
@@ -492,6 +945,39 @@ int main(void) {
         verdict(ok && smax / s2 < 1.05 && Tmax / T0 < 1.02, "G8");
         gas_free(g);
     }
+    printf("== G9: Mach 6 past a cylinder, the HLLE switch limited to compressions (the carbuncle)\n");
+    {
+        G9Out o = run_g9(GAS_HLLE_COMPRESSIONS);
+        report_g9("limited to compressions", &o);
+        verdict(o.ran && fabs(o.standoff / o.billig - 1) < 0.05 && o.oddeven < 0.01, "G9");
+    }
+    printf("== G10: a box at rest with ambient sides\n");
+    {
+        double e0 = run_g10(false, false), e1 = run_g10(true, false);
+        printf("  largest relative change of p, rho or speed / sound speed after 200 steps: planar %.3e, axisymmetric %.3e\n", e0, e1);
+        printf("  with a body inside (the cut-cell scheme's own drift, for information): planar %.3e, axisymmetric %.3e\n", run_g10(false, true),
+               run_g10(true, true));
+        verdict(e0 < 1e-12 && e1 < 1e-12, "G10");
+    }
+    printf("== G11: a subsonic duct from a reservoir to an ambient side\n");
+    {
+        double M1d = sqrt(2 / 0.4 * (pow(1.3, 0.4 / 1.4) - 1)), lo, hi, po, worst = 0;
+        for (int axi = 0; axi < 2; axi++) {
+            double e = run_g11(axi, M1d, &lo, &hi, &po);
+            printf("  %s: Mach %.5f to %.5f along the duct against %.5f (one-dimensional), worst %.2e; static pressure at the outlet %.6f of "
+                   "the ambient's\n",
+                   axi ? "axisymmetric" : "planar", lo, hi, M1d, e, po);
+            worst = fmax(worst, e);
+        }
+        verdict(worst < 1e-3, "G11");
+    }
+    printf("== G12: Quirk's odd-even decoupling, a Mach 6 shock down a channel, the HLLE switch limited to compressions\n");
+    {
+        G12Out o = run_g12(GAS_HLLE_COMPRESSIONS);
+        report_g12("limited to compressions", &o);
+        verdict(o.ran && o.spread_cells < 0.5 && o.vmax_rel < 0.01, "G12");
+    }
+    g14_verdict();
     printf(failures ? "gastest: %d FAILED\n" : "gastest: all passed\n", failures);
     return failures ? 1 : 0;
 }

@@ -52,6 +52,7 @@ struct Gas {
     double dt;
     double *dtmin; /* per thread */
     int nthreads;
+    GasPrim amb; /* the room behind ambient sides at the time of the pass under way (gas_ambient_at; spec.ambient without a ramp) */
 };
 
 /* ---- geometry ---------------------------------------------------------------------------------------------- */
@@ -86,8 +87,30 @@ static double phi_at(const Gas *g, double x, double y) {
     return p;
 }
 
+/* the body whose surface is nearest (x, y) */
+static int nearest_body(const Gas *g, double x, double y) {
+    double yy = g->spec.axisymmetric ? fabs(y) : y, best = INFINITY;
+    int b = 0;
+    for (int k = 0; k < g->spec.nbodies; k++) {
+        double d = fabs(body_phi(&g->spec.bodies[k], x, yy));
+        if (d < best) best = d, b = k;
+    }
+    return b;
+}
+
 static GasPrim initial_at(const GasSpec *s, double x, double y) {
     GasPrim w = s->initial;
+    if (s->nprof >= 2 && x >= s->prof_x[0] && x <= s->prof_x[s->nprof - 1]) {
+        int k = 0;
+        while (k < s->nprof - 2 && x > s->prof_x[k + 1]) k++;
+        double t = (x - s->prof_x[k]) / (s->prof_x[k + 1] - s->prof_x[k]);
+        double ym = s->prof_y[k] + t * (s->prof_y[k + 1] - s->prof_y[k]), M = s->prof_M[k] + t * (s->prof_M[k + 1] - s->prof_M[k]);
+        if (fabs(y) <= ym) {
+            double gm = s->res_gamma, tt = 1.0 + 0.5 * (gm - 1.0) * M * M;
+            double p = s->res_p0 * pow(tt, -gm / (gm - 1.0)), rho = s->res_rho0 * pow(tt, -1.0 / (gm - 1.0));
+            w.rho = rho, w.p = p, w.gamma = gm, w.u = M * sqrt(gm * p / rho), w.v = 0;
+        }
+    }
     for (int k = 0; k < s->nregions; k++) {
         const GasRegion *r = &s->regions[k];
         bool in = r->kind == GAS_REGION_BOX ? (x >= r->x0 && x < r->x1 && y >= r->y0 && y < r->y1) : (hypot(x - r->cx, y - r->cy) < r->r);
@@ -418,6 +441,54 @@ static void level_cell(const Gas *g, int L, int ci, int cj, double out[NV]) {
     for (int v = 0; v < NV; v++) out[v] = B->U[v * n + IDX(I, J)];
 }
 
+/* the state behind a plenum side (a reservoir, or the room behind an ambient side through which gas enters) whose
+ * inward normal is (nx, ny), given the first interior cell's primitive state Wi: total enthalpy and entropy of the
+ * plenum (total pressure p0, total density rho0, gamma gam), the outgoing invariant J = u_n - 2 a / (gamma - 1) of the
+ * interior, flow normal to the side; a plenum never swallows gas (u_n >= 0) */
+static void plenum_state(double p0, double rho0, double gam, const double Wi[5], double nx, double ny, double Wb[5]) {
+    double k = 0.5 * (gam - 1.0);
+    double a0sq = gam * p0 / rho0;
+    double gi = 1.0 + 1.0 / Wi[4], ai = sqrt(gi * Wi[3] / Wi[0]);
+    double J = (Wi[1] * nx + Wi[2] * ny) - 2.0 * ai / (gi - 1.0);
+    double disc = k * ((k + 1.0) * a0sq - k * k * J * J), ub = 0.0;
+    if (disc > 0) ub = (k * k * J + sqrt(disc)) / (k * k + k);
+    if (!(ub > 0)) ub = 0.0;
+    double absq = a0sq - k * ub * ub;
+    if (absq < 1e-6 * a0sq) absq = 1e-6 * a0sq;
+    double pb = p0 * pow(absq / a0sq, gam / (gam - 1.0));
+    Wb[0] = gam * pb / absq, Wb[1] = ub * nx, Wb[2] = ub * ny, Wb[3] = pb, Wb[4] = 1.0 / (gam - 1.0);
+}
+
+static void reservoir_state(const GasSpec *s, const double Wi[5], double nx, double ny, double Wb[5]) {
+    plenum_state(s->res_p0, s->res_rho0, s->res_gamma, Wi, nx, ny, Wb);
+}
+
+/* the state behind an ambient side whose inward normal is (nx, ny) (gas.h, GAS_AMBIENT). Leaving supersonically: the
+ * interior's state. Leaving subsonically, or at rest: the ambient's static pressure, the interior's entropy, tangential
+ * velocity and outgoing invariant u_out + 2 a / (gamma - 1). Entering, or where that outlet relation would turn the flow
+ * inward (the room's pressure exceeds what the interior can hold): the room as a plenum at rest, its total pressure and
+ * total density the ambient's. A cell at the ambient state and at rest gives back the ambient state at rest, so a
+ * quiescent box stays at rest (G10 of tools/gastest.c). A is the room at the stage's time (gas_ambient_at). */
+static void ambient_state(const GasPrim *A, const double Wi[5], double nx, double ny, double Wb[5]) {
+    double gi = 1.0 + 1.0 / Wi[4], ai = sqrt(gi * Wi[3] / Wi[0]);
+    double uin = Wi[1] * nx + Wi[2] * ny, uout = -uin;
+    if (uout >= ai) {
+        for (int k = 0; k < 5; k++) Wb[k] = Wi[k];
+        return;
+    }
+    if (uout >= 0) {
+        double rb = Wi[0] * pow(A->p / Wi[3], 1.0 / gi);
+        double ab = sqrt(gi * A->p / rb);
+        double ub = uout + 2.0 * (ai - ab) / (gi - 1.0);
+        if (ub >= 0) {
+            double tx = Wi[1] - uin * nx, ty = Wi[2] - uin * ny; /* the tangential velocity */
+            Wb[0] = rb, Wb[1] = tx - ub * nx, Wb[2] = ty - ub * ny, Wb[3] = A->p, Wb[4] = Wi[4];
+            return;
+        }
+    }
+    plenum_state(A->p, A->rho, A->gamma, Wi, nx, ny, Wb);
+}
+
 static void fill_ghosts_block(Gas *g, Block *B) {
     const size_t n = (size_t)S * S;
     const GasSpec *s = &g->spec;
@@ -428,22 +499,49 @@ static void fill_ghosts_block(Gas *g, Block *B) {
         for (int I = 0; I < S; I++) {
             if (I >= NG && I < NB + NG && J >= NG && J < NB + NG) continue;
             int ci = ci0 + I, cj = cj0 + J;
-            int flipx = 0, flipy = 0; /* +1: reflect the velocity component; 2: the inflow state */
+            int flipx = 0, flipy = 0; /* +1: reflect the velocity component; 2: the inflow state; 3: the reservoir; 4: the ambient */
+            int rside = -1;
             if (ci < 0 || ci >= ncx) {
                 int side = ci < 0 ? 0 : 1, bc = s->boundary[side];
                 if (bc == GAS_INFLOW) flipx = 2;
+                else if (bc == GAS_RESERVOIR) flipx = 3, rside = side;
+                else if (bc == GAS_AMBIENT) flipx = 4, rside = side;
                 else if (bc == GAS_OUTFLOW) ci = ci < 0 ? 0 : ncx - 1;
                 else ci = ci < 0 ? -1 - ci : 2 * ncx - 1 - ci, flipx = 1;
             }
             if (cj < 0 || cj >= ncy) {
                 int side = cj < 0 ? 2 : 3, bc = s->boundary[side];
                 if (bc == GAS_INFLOW) flipy = 2;
+                else if (bc == GAS_RESERVOIR) flipy = 3, rside = rside < 0 ? side : rside;
+                else if (bc == GAS_AMBIENT) flipy = 4, rside = rside < 0 ? side : rside;
                 else if (bc == GAS_OUTFLOW) cj = cj < 0 ? 0 : ncy - 1;
                 else cj = cj < 0 ? -1 - cj : 2 * ncy - 1 - cj, flipy = 1;
             }
             size_t c = IDX(I, J);
             if (flipx == 2 || flipy == 2) {
                 prim_to_cons(&s->inflow, B->U + c, n);
+                continue;
+            }
+            if (flipx == 3 || flipy == 3 || flipx == 4 || flipy == 4) {
+                /* the first interior cell across the reservoir or ambient side, in this row or column (at a corner of
+                 * the two, the side met first: x before y) */
+                int ii = ci, jj = cj;
+                if (rside == 0) ii = 0;
+                if (rside == 1) ii = ncx - 1;
+                if (rside == 2) jj = 0;
+                if (rside == 3) jj = ncy - 1;
+                if (ii < 0) ii = 0;
+                if (ii >= ncx) ii = ncx - 1;
+                if (jj < 0) jj = 0;
+                if (jj >= ncy) jj = ncy - 1;
+                double u[NV], Wi[5], Wb[5];
+                level_cell(g, L, ii, jj, u);
+                double rho = u[0], vx = u[1] / rho, vy = u[2] / rho;
+                Wi[0] = rho, Wi[1] = vx, Wi[2] = vy, Wi[3] = (u[3] - 0.5 * rho * (vx * vx + vy * vy)) / u[4], Wi[4] = u[4];
+                double nx = rside == 0 ? 1 : rside == 1 ? -1 : 0, ny = rside == 2 ? 1 : rside == 3 ? -1 : 0;
+                if (s->boundary[rside] == GAS_AMBIENT) ambient_state(&g->amb, Wi, nx, ny, Wb);
+                else reservoir_state(s, Wi, nx, ny, Wb);
+                w_to_cons(Wb, B->U, c);
                 continue;
             }
             double u[NV];
@@ -633,6 +731,24 @@ static void block_fluxes(Gas *g, Block *B, double *W) {
             double ay = fmax(fabs(P[c + S] - p) / fmin(P[c + S], p), fabs(P[c - S] - p) / fmin(P[c - S], p));
             sx[c] = ax, sy[c] = ay;
         }
+    /* the switch limited to compressions (gas.h, GasHlleSwitch): a cell whose gas is not compressed, by the sign of its
+     * velocity divergence from central differences (with v / r in an axisymmetric run), carries no jump for the switch */
+    if (g->spec.hlle_switch == GAS_HLLE_COMPRESSIONS) {
+        const double *U = W + n, *V = W + 2 * n;
+        const bool axi = g->spec.axisymmetric;
+        for (int J = 1; J < S - 1; J++)
+            for (int I = 1; I < S - 1; I++) {
+                size_t c = IDX(I, J);
+                double div = (U[c + 1] - U[c - 1]) + (V[c + S] - V[c - S]);
+                if (axi) {
+                    double r = cell_y(B, J);
+                    if (r != 0) div += 2.0 * B->dx * V[c] / r;
+                }
+                if (!(div < 0)) sx[c] = sy[c] = 0;
+            }
+    } else if (g->spec.hlle_switch == GAS_HLLE_NEVER) {
+        memset(B->sens, 0, 2 * n * sizeof(double));
+    }
     const bool first = g->spec.first_order;
     const double SW = 0.5; /* a pressure jump of 50 per cent across a neighbour: a strong shock */
     for (int dir = 0; dir < 2; dir++) {
@@ -781,6 +897,19 @@ static void block_provisional(Gas *g, Block *B, double dt) {
                 double un = (W[1] * wx + W[2] * wr) / wa;
                 double pw = wall_pressure(W[0], W[3], 1 + 1 / W[4], un);
                 d[1] += pw * wx, d[2] += pw * wr;
+                /* bleed: mass, momentum, total enthalpy and the injected gas's G through the wall */
+                for (int q = 0; q < g->spec.nbleeds; q++) {
+                    const GasBleed *bl = &g->spec.bleeds[q];
+                    double xc = cell_x(B, i + NG), yc = cell_y(B, j + NG);
+                    if (xc < bl->x0 || xc > bl->x1 || yc < bl->y0 || yc > bl->y1) continue;
+                    if (g->spec.nbodies > 1 && nearest_body(g, xc, yc) != bl->body) continue;
+                    double md = bl->mass_flux * wa, rinj = W[3] / (bl->gas_constant * bl->t0);
+                    double V = bl->mass_flux / rinj, Q = md / rinj;
+                    double ex = isfinite(bl->angle) ? cos(bl->angle) : -wx / wa, ey = isfinite(bl->angle) ? sin(bl->angle) : -wr / wa;
+                    double h0 = bl->gamma / (bl->gamma - 1.0) * bl->gas_constant * bl->t0;
+                    d[0] -= md, d[1] -= md * V * ex, d[2] -= md * V * ey, d[3] -= md * h0;
+                    d[4] -= Q / (bl->gamma - 1.0), d[5] -= Q;
+                }
             }
             for (int v = 0; v < 4; v++) B->Uh[v * n + c] = B->U[v * n + c] - dt * d[v] / vol;
             B->Uh[4 * n + c] = W[4] - dt * (d[4] - W[4] * d[5]) / vol;
@@ -1174,9 +1303,31 @@ Gas *gas_create(const GasSpec *spec, char *err, size_t errlen) {
         snprintf(err, errlen, "gas: an axisymmetric run starts at the axis, y0 = 0");
         return NULL;
     }
+    for (int k = 0; k < 4; k++)
+        if (s->boundary[k] == GAS_AMBIENT && !(s->ambient.p > 0 && s->ambient.rho > 0 && s->ambient.gamma > 1.0 && s->ambient.gamma < 3.0)) {
+            snprintf(err, errlen, "gas: an ambient side needs the ambient's pressure, density and gamma (1 to 3)");
+            return NULL;
+        }
+    if (s->hlle_switch < GAS_HLLE_JUMPS || s->hlle_switch > GAS_HLLE_NEVER) {
+        snprintf(err, errlen, "gas: hlle_switch is GAS_HLLE_JUMPS, GAS_HLLE_COMPRESSIONS or GAS_HLLE_NEVER");
+        return NULL;
+    }
+    if (s->nramp != 0) { /* the ambient's ramp (gas.h, GasSpec.nramp) */
+        bool ok = s->nramp >= 2 && s->nramp <= GAS_MAX_RAMP && s->ambient.p > 0 && s->ambient.rho > 0;
+        for (int k = 0; ok && k < s->nramp; k++)
+            ok = isfinite(s->ramp_t[k]) && s->ramp_t[k] >= 0 && (k == 0 || s->ramp_t[k] > s->ramp_t[k - 1]) && s->ramp_p[k] > 0 &&
+                 isfinite(s->ramp_p[k]) && s->ramp_rho[k] > 0 && isfinite(s->ramp_rho[k]);
+        if (ok) ok = fabs(s->ramp_p[0] / s->ambient.p - 1.0) <= 1e-12 && fabs(s->ramp_rho[0] / s->ambient.rho - 1.0) <= 1e-12;
+        if (!ok) {
+            snprintf(err, errlen, "gas: the ambient's ramp needs 2 to %d knots, times from 0 on and increasing, pressures and densities above 0, "
+                     "the first knot the ambient's own pressure and density", GAS_MAX_RAMP);
+            return NULL;
+        }
+    }
     Gas *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     g->spec = *s;
+    gas_ambient_at(&g->spec, 0.0, &g->amb);
     if (g->spec.body_level < 0 || g->spec.body_level > g->spec.max_level) g->spec.body_level = g->spec.max_level;
     if (g->spec.regrid_every < 1) g->spec.regrid_every = 4;
     for (int k = 0; k < s->nbodies; k++) {
@@ -1230,6 +1381,7 @@ void gas_free(Gas *g) {
 /* ---- the step ------------------------------------------------------------------------------------------------ */
 
 double gas_step(Gas *g, double t_stop) {
+    gas_ambient_at(&g->spec, g->t, &g->amb); /* the room for the regrid's ghost cells and the first stage: now */
     if (g->steps > 0 && g->steps % g->spec.regrid_every == 0 && g->spec.max_level > 0) regrid_once(g, true);
     double *W = malloc((size_t)g->nthreads * 5 * S * S * sizeof(double));
     if (!W) return 0;
@@ -1254,6 +1406,7 @@ double gas_step(Gas *g, double t_stop) {
     for (int stage = 0; stage < 2; stage++) {
         g->stage = stage;
         if (stage == 1) {
+            gas_ambient_at(&g->spec, g->t + dt, &g->amb); /* the second stage evaluates the state at the step's end */
             run_pass(g, PASS_GHOST, W);
             run_pass(g, PASS_BODY, W);
         }
@@ -1272,6 +1425,22 @@ double gas_step(Gas *g, double t_stop) {
 
 double gas_time(const Gas *g) { return g->t; }
 int gas_steps(const Gas *g) { return g->steps; }
+
+void gas_ambient_at(const GasSpec *s, double t, GasPrim *out) {
+    *out = s->ambient;
+    if (s->nramp < 2 || !(t > s->ramp_t[0])) return; /* no ramp, or not started: the ambient itself */
+    int n = s->nramp, k = 0;
+    if (t >= s->ramp_t[n - 1]) {
+        out->p = s->ramp_p[n - 1], out->rho = s->ramp_rho[n - 1];
+        return;
+    }
+    while (k + 2 < n && t >= s->ramp_t[k + 1]) k++;
+    double f = (t - s->ramp_t[k]) / (s->ramp_t[k + 1] - s->ramp_t[k]);
+    out->p = s->ramp_p[k] * pow(s->ramp_p[k + 1] / s->ramp_p[k], f);
+    out->rho = s->ramp_rho[k] * pow(s->ramp_rho[k + 1] / s->ramp_rho[k], f);
+}
+
+void gas_ambient_now(const Gas *g, GasPrim *out) { gas_ambient_at(&g->spec, g->t, out); }
 
 void gas_stats(const Gas *g, GasStats *st) {
     const size_t n = (size_t)S * S;
@@ -1316,6 +1485,112 @@ bool gas_sample(const Gas *g, double x, double y, GasPrim *out) {
 double gas_cell_size(const Gas *g, double x, double y) {
     int id = leaf_at(g, x, g->spec.axisymmetric ? fabs(y) : y);
     return id < 0 ? 0 : g->b[id].dx;
+}
+
+/* ---- measurements for nozzles ------------------------------------------------------------------------------- */
+
+void gas_body_forces(const Gas *g, double pa, double *fx, double *fy) { gas_body_forces_box(g, pa, NULL, fx, fy); }
+
+void gas_body_forces_box(const Gas *g, double pa, const double *box, double *fx, double *fy) {
+    for (int k = 0; k < g->spec.nbodies; k++) fx[k] = fy[k] = 0;
+    for (int kl = 0; kl < g->nleaves; kl++) {
+        const Block *B = &g->b[g->leaves[kl]];
+        for (int j = NG; j < NB + NG; j++)
+            for (int i = NG; i < NB + NG; i++) {
+                size_t c = IDX(i, j);
+                double wx = B->wall[2 * c], wr = B->wall[2 * c + 1], wa = hypot(wx, wr);
+                if (!(wa > 0) || !(B->vol[c] > 0)) continue;
+                double W[5];
+                cons_to_w(B->U, c, W);
+                double xc = cell_x(B, i), yc = cell_y(B, j);
+                if (box && (xc < box[0] || yc < box[1] || xc > box[2] || yc > box[3])) continue;
+                double pw = wall_pressure(W[0], W[3], 1 + 1 / W[4], (W[1] * wx + W[2] * wr) / wa) - pa;
+                int b = nearest_body(g, xc, yc);
+                fx[b] += pw * wx, fy[b] += pw * wr;
+            }
+    }
+    if (g->spec.axisymmetric)
+        for (int k = 0; k < g->spec.nbodies; k++) fx[k] *= 2 * M_PI, fy[k] *= 2 * M_PI;
+}
+
+void gas_plane_flux(const Gas *g, double x, double pa, double *mdot, double *momentum) {
+    gas_plane_flux_below(g, x, 0.0, pa, mdot, momentum);
+}
+
+void gas_plane_flux_below(const Gas *g, double x, double y_max, double pa, double *mdot, double *momentum) {
+    const size_t n = (size_t)S * S;
+    double m = 0, mo = 0;
+    for (int kl = 0; kl < g->nleaves; kl++) {
+        const Block *B = &g->b[g->leaves[kl]];
+        if (x < B->ox || x >= B->ox + NB * B->dx) continue;
+        int f = (int)lround((x - B->ox) / B->dx);
+        if (f < 0) f = 0;
+        if (f > NB) f = NB;
+        for (int jr = 0; jr < NB; jr++) {
+            double A = B->ax[(size_t)jr * (NB + 1) + f];
+            if (!(A > 0)) continue;
+            if (y_max > 0) {
+                /* a face that straddles y_max: only its open part [y0, y1] carries flow (the interval block_geometry made
+                 * B->ax from, the same level set at the face's two ends), and that part is clipped at y_max. Until
+                 * 2026-11-04 the open area was scaled by the fraction of the whole row below y_max instead, which is right
+                 * only for a fully open face (G14 of tools/gastest.c, docs/lab/nozzle-flow.md) */
+                double ya = B->oy + jr * B->dx, yb = B->oy + (jr + 1) * B->dx;
+                if (ya >= y_max) continue;
+                if (yb > y_max) {
+                    double t0 = 0, t1 = 1, xf = B->ox + f * B->dx;
+                    if (g->spec.nbodies) edge_open(phi_at(g, xf, ya), phi_at(g, xf, yb), &t0, &t1);
+                    double y0 = B->oy + (jr + t0) * B->dx, y1 = fmin(B->oy + (jr + t1) * B->dx, y_max);
+                    if (!(y1 > y0)) continue;
+                    A = g->spec.axisymmetric ? 0.5 * (y1 * y1 - y0 * y0) : y1 - y0;
+                }
+            }
+            size_t cl = IDX(f + NG - 1, jr + NG), cr = cl + 1;
+            double Wl[5], Wr[5], acc_m = 0, acc_mo = 0;
+            int nfl = 0;
+            const size_t cs[2] = {cl, cr};
+            for (int side = 0; side < 2; side++) {
+                size_t cc = cs[side];
+                if (!(B->kap[cc] > 0)) continue;
+                double *Wc = side ? Wr : Wl;
+                cons_to_w(B->U, cc, Wc);
+                acc_m += Wc[0] * Wc[1];
+                acc_mo += Wc[0] * Wc[1] * Wc[1] + Wc[3] - pa;
+                nfl++;
+            }
+            if (!nfl) continue;
+            m += A * acc_m / nfl;
+            mo += A * acc_mo / nfl;
+            (void)n;
+        }
+    }
+    if (g->spec.axisymmetric) m *= 2 * M_PI, mo *= 2 * M_PI;
+    *mdot = m, *momentum = mo;
+}
+
+void gas_set_bleed_flux(Gas *g, int which, double mass_flux) {
+    if (which >= 0 && which < g->spec.nbleeds) g->spec.bleeds[which].mass_flux = mass_flux;
+}
+
+void gas_bleed_rates(const Gas *g, int which, double *mdot, double *area) {
+    *mdot = *area = 0;
+    for (int kl = 0; kl < g->nleaves; kl++) {
+        const Block *B = &g->b[g->leaves[kl]];
+        for (int j = NG; j < NB + NG; j++)
+            for (int i = NG; i < NB + NG; i++) {
+                size_t c = IDX(i, j);
+                double wa = hypot(B->wall[2 * c], B->wall[2 * c + 1]);
+                if (!(wa > 0) || !(B->vol[c] > 0)) continue;
+                for (int q = 0; q < g->spec.nbleeds; q++) {
+                    if (which >= 0 && q != which) continue;
+                    const GasBleed *bl = &g->spec.bleeds[q];
+                    double xc = cell_x(B, i), yc = cell_y(B, j);
+                    if (xc < bl->x0 || xc > bl->x1 || yc < bl->y0 || yc > bl->y1) continue;
+                    if (g->spec.nbodies > 1 && nearest_body(g, xc, yc) != bl->body) continue;
+                    *mdot += bl->mass_flux * wa, *area += wa;
+                }
+            }
+    }
+    if (g->spec.axisymmetric) *mdot *= 2 * M_PI, *area *= 2 * M_PI;
 }
 
 /* ---- output -------------------------------------------------------------------------------------------------- */
@@ -1394,13 +1669,34 @@ void gas_write_frame(Gas *g, LabWriter *w, const char *fields) {
 }
 
 char *gas_header_json(const GasSpec *s, const char *title) {
-    char *h = malloc(2048);
+    char *h = malloc(4096);
     if (!h) return NULL;
-    snprintf(h, 2048,
-             "{\"domain\":\"gas\",\"title\":\"%s\",\"solver\":\"src/lab/gas: Euler, HLLC/HLLE, MUSCL-MC, SSP-RK2, block AMR\","
-             "\"geometry\":\"%s\",\"length_m\":%.9g,\"root_blocks\":[%d,%d],\"block_cells\":%d,\"max_level\":%d,"
+    /* the solver's words as before 2026-10-08 unless a run chose otherwise (G19 step 3, V2v) */
+    const char *sw = s->hlle_switch == GAS_HLLE_COMPRESSIONS ? " (HLLE at compressions only)" : s->hlle_switch == GAS_HLLE_NEVER ? " (HLLC only)" : "";
+    bool amb = false;
+    for (int k = 0; k < 4; k++) amb |= s->boundary[k] == GAS_AMBIENT;
+    char ambient[1920] = "";
+    if (amb) {
+        size_t w = (size_t)snprintf(ambient, sizeof ambient, ",\"ambient\":{\"pressure_pa\":%.9g,\"density_kg_m3\":%.9g,\"gamma\":%.6g}",
+                                    s->ambient.p, s->ambient.rho, s->ambient.gamma);
+        if (s->nramp >= 2) { /* the room's ramp (GasSpec.nramp), its knots to 17 digits; nothing is added without one */
+            const char *key[3] = {"time_s", "pressure_pa", "density_kg_m3"};
+            const double *val[3] = {s->ramp_t, s->ramp_p, s->ramp_rho};
+            w += (size_t)snprintf(ambient + w, sizeof ambient - w, ",\"ambient_ramp\":{");
+            for (int a = 0; a < 3 && w < sizeof ambient; a++) {
+                w += (size_t)snprintf(ambient + w, sizeof ambient - w, "%s\"%s\":[", a ? "," : "", key[a]);
+                for (int k = 0; k < s->nramp && w < sizeof ambient; k++) w += (size_t)snprintf(ambient + w, sizeof ambient - w, "%s%.17g", k ? "," : "", val[a][k]);
+                if (w < sizeof ambient) w += (size_t)snprintf(ambient + w, sizeof ambient - w, "]");
+            }
+            if (w < sizeof ambient) snprintf(ambient + w, sizeof ambient - w, "}");
+        }
+    }
+    snprintf(h, 4096,
+             "{\"domain\":\"gas\",\"title\":\"%s\",\"solver\":\"src/lab/gas: Euler, HLLC/HLLE%s, MUSCL-MC, SSP-RK2, block AMR\","
+             "\"geometry\":\"%s\",\"length_m\":%.9g,\"root_blocks\":[%d,%d],\"block_cells\":%d,\"max_level\":%d%s,"
              "\"fields\":{\"rho\":\"kg/m^3\",\"p\":\"Pa\",\"u\":\"m/s\",\"v\":\"m/s\",\"mach\":\"1\",\"T\":\"K\",\"gamma\":\"1\","
              "\"vorticity\":\"1/s\",\"solid\":\"1\"}}",
-             title ? title : "", s->axisymmetric ? "axisymmetric (x axis, y radius)" : "planar", s->length, s->nbx, s->nby, NB, s->max_level);
+             title ? title : "", sw, s->axisymmetric ? "axisymmetric (x axis, y radius)" : "planar", s->length, s->nbx, s->nby, NB, s->max_level,
+             ambient);
     return h;
 }

@@ -1,0 +1,135 @@
+{
+ "about": "The outside engines of OpenPhysicsAI (GOALS.md G26): pinned versions, where each runs, how it is installed. machine is where the engine is installed now: mac, a node of ~/.openphysicsai/nodes.json (tools/remote.py), or none (not installed anywhere; install_on names the node its script is meant for). Each runs as a separate program; none is linked into the lab. Installed per machine under ~/.openphysicsai/engines/. A sha256 of null is pinned at the first download and written here then.",
+ "micromamba": {
+  "version": "2.9.0-0",
+  "linux-64": {
+   "url": "https://github.com/mamba-org/micromamba-releases/releases/download/2.9.0-0/micromamba-linux-64",
+   "sha256": "366cd9cd8be14df1ab8ed50352a82111082a36686b2d389fdb79a92c3fafb3e3"
+  },
+  "osx-arm64": {
+   "url": "https://github.com/mamba-org/micromamba-releases/releases/download/2.9.0-0/micromamba-osx-arm64",
+   "sha256": "ec2a072f028e1a7cf20f3e2e74d5a8127cf5a5f27636375b5359811565f4e5be"
+  }
+ },
+ "engines": {
+  "openfoam": {
+   "name": "OpenFOAM",
+   "version": "14 (Foundation), commit a4867fc914c10ee10c2f6f83c294c3d3160dd573",
+   "licence": "GPL-3.0",
+   "machine": "surface",
+   "was_on": "the desktop node (built there 2026-10-09; retired 2026-10-28); rebuilt on the Surface node 2026-10-29",
+   "install": "node/openfoam14.sh",
+   "source": {
+    "url": "https://github.com/OpenFOAM/OpenFOAM-14/archive/a4867fc914c10ee10c2f6f83c294c3d3160dd573.tar.gz",
+    "sha256": "65e57e1c6246a4c445ec384d84482d813c90832480cb51eb9c88dcf3036611fd"
+   },
+   "conda": [
+    "gcc=13",
+    "gxx=13",
+    "make",
+    "flex",
+    "bison",
+    "zlib",
+    "openmpi=5"
+   ]
+  },
+  "additivefoam": {
+   "name": "AdditiveFOAM",
+   "version": "2.0.0",
+   "licence": "GPL-3.0",
+   "machine": "surface",
+   "was_on": "the desktop node (built there 2026-10-09; retired 2026-10-28); rebuilt on the Surface node 2026-10-29",
+   "install": "node/additivefoam.sh",
+   "needs": [
+    "openfoam"
+   ],
+   "source": {
+    "url": "https://github.com/ORNL/AdditiveFOAM/archive/refs/tags/2.0.0.tar.gz",
+    "sha256": "1bcc44d2e186b731105271b7edf8fae242f2afaf82c89f2c210f135397c6c167"
+   }
+  },
+  "exaca": {
+   "name": "ExaCA",
+   "version": "2.1.0",
+   "licence": "BSD-3-Clause",
+   "machine": "surface",
+   "was_on": "the desktop node (built there 2026-10-09; retired 2026-10-28); rebuilt on the Surface node 2026-10-29",
+   "install": "node/exaca.sh",
+   "source": {
+    "url": "https://github.com/LLNL/ExaCA/archive/refs/tags/2.1.0.tar.gz",
+    "sha256": "ed171bc0a8ca92aea04d43c397d2da285d0fea516c5c8be608c9cc3f89c86c68"
+   },
+   "conda": [
+    "gxx=13",
+    "cmake",
+    "make",
+    "openmpi=5",
+    "kokkos=4.6.00=hbbfbac7_3",
+    "nlohmann_json"
+   ]
+  },
+  "code_aster": {
+   "name": "Code_Aster",
+   "version": "18.1.8",
+   "licence": "GPL-3.0",
+   "machine": "surface",
+   "install": "node/code_aster.sh",
+   "conda": [
+    "code-aster=18.1.8"
+   ],
+   "smoke_inputs": {
+    "from": "https://gitlab.com/codeaster/src, tag 18.1.8, astest/",
+    "sha256": {
+     "sslv101a.export": "52d510363cc2c058c01621121f30b07ef383d0ee2bbeedb6dab0b2e7c8381875",
+     "sslv101a.comm": "86ecf60cfc9b81c3f222ba241954a742bd243a767372433fc754a04ce3eab22b",
+     "sslv101a.mmed": "46bde7f3e1a26bbf7fd859613220e1210fbd31e147b3cfecaee6cbed49631fb6",
+     "sslv101a.21": "c755e77b5fd29d71488f88c341cb6654a54257018dd5f29b597324edd8f36100",
+     "sslv101a.22": "80d42a4c831f5724fd4acb830955f9e33402b763c7b40d00adc20486aae44657"
+    }
+   }
+  },
+  "moose": {
+   "name": "MOOSE",
+   "version": "2026.09.25",
+   "licence": "LGPL-2.1",
+   "machine": "surface",
+   "install": "node/moose.sh",
+   "conda_channel": "https://conda.software.inl.gov/public",
+   "conda": [
+    "moose=2026.09.25"
+   ]
+  },
+  "freecad": {
+   "name": "FreeCAD",
+   "version": "1.1.3",
+   "licence": "LGPL-2.0-or-later",
+   "machine": "mac",
+   "install": "local",
+   "conda": [
+    "freecad=1.1.3"
+   ]
+  },
+  "prusaslicer": {
+   "name": "PrusaSlicer",
+   "version": "2.9.6",
+   "licence": "AGPL-3.0",
+   "machine": "mac",
+   "install": "local",
+   "source": {
+    "url": "https://github.com/prusa3d/PrusaSlicer/releases/download/version_2.9.6/PrusaSlicer-2.9.6.dmg",
+    "sha256": "94fd7b8a9f87c9631e1c71739b15b184fc5f4c0ceabd69072f1c78f229a4fe40"
+   }
+  },
+  "orcaslicer": {
+   "name": "OrcaSlicer",
+   "version": "2.4.2",
+   "licence": "AGPL-3.0",
+   "machine": "mac",
+   "install": "local",
+   "source": {
+    "url": "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.4.2/OrcaSlicer_Mac_universal_V2.4.2.dmg",
+    "sha256": null
+   }
+  }
+ }
+}

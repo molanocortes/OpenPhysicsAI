@@ -5,7 +5,8 @@
 #include <string.h>
 
 static const char *BC_NAMES[BC_KIND_COUNT] = {"fixed",       "displacement", "frictionless_support", "force",     "pressure",  "traction",
-                                              "gravity",     "temperature",  "heat_flux",            "convection", "radiation", "heat_source"};
+                                              "gravity",     "temperature",  "heat_flux",            "convection", "radiation", "heat_source",
+                                              "cyclic_symmetry", "coupled_displacement"};
 
 const char *bc_kind_name(BcKind k) { return k >= 0 && k < BC_KIND_COUNT ? BC_NAMES[k] : "?"; }
 
@@ -15,7 +16,7 @@ int bc_kind_from_name(const char *s) {
     return -1;
 }
 
-bool bc_is_constraint(BcKind k) { return k == BC_FIXED || k == BC_DISPLACEMENT || k == BC_FRICTIONLESS; }
+bool bc_is_constraint(BcKind k) { return k == BC_FIXED || k == BC_DISPLACEMENT || k == BC_FRICTIONLESS || k == BC_CYCLIC || k == BC_COUPLED; }
 
 bool bc_is_thermal(BcKind k) { return k >= BC_TEMPERATURE && k <= BC_HEAT_SOURCE; }
 
@@ -44,6 +45,14 @@ double contact_conductance(const ThermalContact *c) {
     default: return 1.0 / 0.0;
     }
 }
+
+void bc_free_data(BoundaryCondition *b) {
+    json_free(b->table[0]);
+    json_free(b->table[1]);
+    b->table[0] = b->table[1] = NULL;
+}
+
+bool bc_is_tabulated(const BoundaryCondition *b) { return b && (b->table[0] || b->table[1]); }
 
 void selection_free_data(Selection *s) {
     json_free(s->query);

@@ -14,7 +14,7 @@
     }
   ],
   "capabilities": {
-    "tools": "75 typed operations (50 of the engineering core, 25 of mechanics): project, geometry import and repair, voxel meshing, selections, materials with provenance, boundary conditions, static structural, transient thermal, thermomechanical, conjugate heat transfer, FFF print, LPBF build with calibration, comparison studies with evidence records, results queries, probes, renders and exports"
+    "tools": "76 typed operations (50 of the engineering core, 26 of mechanics): project, geometry import and repair, voxel meshing, selections, materials with provenance, boundary conditions, static structural, transient thermal, thermomechanical, conjugate heat transfer, FFF print, LPBF build with calibration, comparison studies with evidence records, results queries, probes, renders and exports"
   },
   "keywords": ["simulation", "finite element", "additive manufacturing", "3D printing", "LPBF", "distortion", "residual stress", "thermal", "CFD", "engineering", "validation", "benchmark"]
 }

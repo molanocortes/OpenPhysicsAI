@@ -18,6 +18,7 @@
 #include "../geom/patches.h"
 #include "../geom/surface.h"
 #include "setup.h"
+#include "stltags.h"
 
 typedef enum { ROLE_PART = 0, ROLE_SUPPORT, ROLE_BUILD_PLATE, ROLE_COUNT } BodyRole;
 const char *body_role_name(BodyRole r);
@@ -69,6 +70,14 @@ typedef struct Body {
     Bvh bvh;                       /* over build_v, built on demand */
     bool bvh_ready;
     uint64_t geom_revision;        /* changes whenever geometry or placement changes */
+    /* surface tags (docs/contracts/stl-tags.md): read from the STL's attribute fields only when a sidecar names them */
+    StlTagTable tags;              /* tags.n == 0: the body carries no tags */
+    uint16_t *file_tag;            /* file_mesh.tri_count: the tag id of each facet as stored (NULL without tags) */
+    uint16_t *tri_tag;             /* surf.nt: the tag of each analysis triangle, the one of the facet it came from */
+    char tags_file[256];           /* the stored sidecar, relative to the project directory */
+    char tags_sha256[65];
+    int tags_unused;               /* ids the sidecar names that no facet carries */
+    uint32_t attributes_nonzero;   /* without a sidecar: records whose attribute field is not 0 (not read as tags) */
 } Body;
 
 typedef struct Assumption {
@@ -117,6 +126,16 @@ bool body_name_valid(const char *s);
 void body_free(Body *b);
 Body *body_load(const char *path, const char *name, const char *units, const SurfaceRepairOptions *repair,
                 uint64_t max_bytes, uint32_t max_triangles, char *err, size_t errlen);
+/* the same with surface tags: tags_path names the sidecar (NULL: none, the attribute fields are not read as tags). A
+ * sidecar that does not match the file refuses the body, and *tags_problem (optional) says the refusal is the
+ * sidecar's rather than the geometry's. */
+Body *body_load_tagged(const char *path, const char *tags_path, const char *name, const char *units, const SurfaceRepairOptions *repair,
+                       uint64_t max_bytes, uint32_t max_triangles, bool *tags_problem, char *err, size_t errlen);
+/* the name of an analysis triangle's tag, NULL when it carries none */
+const char *body_triangle_tag(const Body *b, int tri);
+/* per tag: id, name, triangles and area (mm2) on the analysis surface, and the untagged rest; NULL for a body without
+ * tags and without non-zero attribute fields */
+JsonValue *body_tags_json(const Body *b);
 double length_unit_scale(const char *unit);
 /* recomputes R, t and the build-frame caches from the placement settings */
 bool placement_apply(Body *b, char *err, size_t errlen);

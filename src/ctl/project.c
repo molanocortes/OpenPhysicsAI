@@ -1,6 +1,8 @@
 /* project.c - bodies, placement, patches, setup entries, JSON views and project.json persistence */
 #include "project.h"
 #include "../core/sha256.h"
+#include "../core/units.h"
+#include "bctable.h"
 #include "selection.h"
 
 #include <errno.h>
@@ -106,6 +108,9 @@ void body_free(Body *b) {
     free(b->build_centroid);
     free(b->build_area);
     if (b->bvh_ready) bvh_free(&b->bvh);
+    stltags_free(&b->tags);
+    free(b->file_tag);
+    free(b->tri_tag);
     free(b);
 }
 
@@ -118,6 +123,7 @@ void project_free(Project *p) {
     free(p->selections);
     free(p->materials);
     json_free(p->user_materials);
+    for (int i = 0; i < p->nbcs; i++) bc_free_data(&p->bcs[i]);
     free(p->bcs);
     free(p->contacts);
     mesh_state_free(&p->mesh);
@@ -251,6 +257,7 @@ BoundaryCondition *project_add_bc(Project *p) {
 bool project_remove_bc(Project *p, const char *name) {
     for (int i = 0; i < p->nbcs; i++) {
         if (strcmp(p->bcs[i].name, name) != 0) continue;
+        bc_free_data(&p->bcs[i]);
         memmove(p->bcs + i, p->bcs + i + 1, (size_t)(p->nbcs - i - 1) * sizeof *p->bcs);
         p->nbcs--;
         return true;
@@ -470,6 +477,12 @@ static void file_to_build_mm(const Body *b, const double *x, double *out) {
 
 Body *body_load(const char *path, const char *name, const char *units, const SurfaceRepairOptions *repair, uint64_t max_bytes,
                 uint32_t max_triangles, char *err, size_t errlen) {
+    return body_load_tagged(path, NULL, name, units, repair, max_bytes, max_triangles, NULL, err, errlen);
+}
+
+Body *body_load_tagged(const char *path, const char *tags_path, const char *name, const char *units, const SurfaceRepairOptions *repair,
+                       uint64_t max_bytes, uint32_t max_triangles, bool *tags_problem, char *err, size_t errlen) {
+    if (tags_problem) *tags_problem = false;
     double scale = length_unit_scale(units);
     if (!(scale > 0)) {
         snprintf(err, errlen, "unknown length unit '%s'", units ? units : "");
@@ -480,17 +493,36 @@ Body *body_load(const char *path, const char *name, const char *units, const Sur
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    if (!mesh_load_stl_ex(path, &b->file_mesh, &b->stl, max_bytes, max_triangles, err, errlen)) {
+    uint16_t *attr = NULL;
+    if (!mesh_load_stl_attr(path, &b->file_mesh, &b->stl, max_bytes, max_triangles, &attr, err, errlen)) {
         free(b);
         return NULL;
     }
     uint64_t bytes = 0;
     if (!sha256_file(path, b->sha256, &bytes)) {
         snprintf(err, errlen, "cannot read '%s' to hash it", path);
+        free(attr);
         body_free(b);
         return NULL;
     }
     b->file_bytes = bytes;
+    /* surface tags: the attribute fields are tag ids only when a sidecar names them (some writers store a colour) */
+    if (tags_path) {
+        char terr[512];
+        if (!stltags_read(tags_path, &b->tags, terr, sizeof terr) ||
+            !stltags_check(&b->tags, attr, b->file_mesh.tri_count, b->sha256, &b->tags_unused, terr, sizeof terr) ||
+            !sha256_file(tags_path, b->tags_sha256, NULL)) {
+            snprintf(err, errlen, "surface tags (%s): %s", path_basename(tags_path), terr);
+            if (tags_problem) *tags_problem = true;
+            free(attr);
+            body_free(b);
+            return NULL;
+        }
+        b->file_tag = attr;
+    } else {
+        for (uint32_t t = 0; attr && t < b->file_mesh.tri_count; t++) b->attributes_nonzero += attr[t] != 0;
+        free(attr);
+    }
     snprintf(b->name, sizeof b->name, "%s", name);
     snprintf(b->units, sizeof b->units, "%s", units);
     b->unit_scale = scale;
@@ -500,6 +532,15 @@ Body *body_load(const char *path, const char *name, const char *units, const Sur
         !patches_build(&b->surf, PATCH_PLANAR_TOL_DEG, PATCH_FEATURE_ANGLE_DEG, &b->patches, err, errlen)) {
         body_free(b);
         return NULL;
+    }
+    if (b->file_tag) { /* every analysis triangle keeps the tag of the facet it came from */
+        b->tri_tag = malloc((size_t)(b->surf.nt ? b->surf.nt : 1) * sizeof *b->tri_tag);
+        if (!b->tri_tag) {
+            snprintf(err, errlen, "out of memory for the surface tags");
+            body_free(b);
+            return NULL;
+        }
+        for (int t = 0; t < b->surf.nt; t++) b->tri_tag[t] = b->file_tag[b->surf.src[t]];
     }
     snprintf(b->place.up_axis, sizeof b->place.up_axis, "+Z");
     b->place.up_source = PROV_DEFAULT;
@@ -513,6 +554,56 @@ Body *body_load(const char *path, const char *name, const char *units, const Sur
 /* ---- JSON views -------------------------------------------------------------------------------- */
 
 static JsonValue *vec_mm(const double *m) { return json_vec3(1e3 * m[0], 1e3 * m[1], 1e3 * m[2]); }
+
+const char *body_triangle_tag(const Body *b, int tri) {
+    if (!b || !b->tri_tag || tri < 0 || tri >= b->surf.nt || !b->tri_tag[tri]) return NULL;
+    return stltags_name(&b->tags, b->tri_tag[tri]);
+}
+
+JsonValue *body_tags_json(const Body *b) {
+    if (!b->tags.n && !b->attributes_nonzero) return NULL;
+    JsonValue *o = json_object();
+    if (!b->tags.n) {
+        json_set_int(o, "tags", 0);
+        json_set_int(o, "records_with_nonzero_attribute", b->attributes_nonzero);
+        json_set_string(o, "note", "the STL's attribute fields are not zero on these records, but no sidecar names them, so they are not read as tags "
+                                   "(some writers store a colour there); docs/contracts/stl-tags.md");
+        return o;
+    }
+    json_set_string(o, "format", STLTAGS_FORMAT);
+    if (b->tags_file[0]) json_set_string(o, "sidecar", b->tags_file);
+    if (b->tags.generator[0]) json_set_string(o, "generator", b->tags.generator);
+    int n = b->tags.n;
+    int *count = calloc((size_t)n + 1, sizeof *count);
+    double *area = calloc((size_t)n + 1, sizeof *area);
+    if (!count || !area) {
+        free(count), free(area);
+        json_free(o);
+        return NULL;
+    }
+    for (int t = 0; t < b->surf.nt; t++) {
+        int k = b->tri_tag && b->tri_tag[t] ? stltags_index(&b->tags, b->tri_tag[t]) : -1;
+        if (k < 0) k = n; /* untagged */
+        count[k]++;
+        area[k] += b->build_area[t];
+    }
+    JsonValue *arr = json_set_array(o, "tags");
+    for (int i = 0; i < n; i++) {
+        JsonValue *to = json_object();
+        json_set_int(to, "id", b->tags.tag[i].id);
+        json_set_string(to, "name", b->tags.tag[i].name);
+        json_set_int(to, "triangles", count[i]);
+        json_set_number(to, "area_mm2", 1e6 * area[i]);
+        json_push(arr, to);
+    }
+    JsonValue *un = json_set_object(o, "untagged");
+    json_set_int(un, "triangles", count[n]);
+    json_set_number(un, "area_mm2", 1e6 * area[n]);
+    if (b->tags_unused) json_set_int(o, "named_ids_without_triangles", b->tags_unused);
+    json_set_string(o, "frame", "areas of the analysis surface in mm2; select a tag with {\"tag\": NAME} or {\"tag_prefix\": PREFIX}");
+    free(count), free(area);
+    return o;
+}
 
 static JsonValue *placement_json(const Body *b) {
     const Placement *pl = &b->place;
@@ -558,6 +649,7 @@ JsonValue *body_json(const Body *b, bool detailed) {
     json_set_int(o, "surface_patches", b->patches.n);
     json_set_bool(o, "closed_solid", b->diag.closed_solid);
     json_set_int(o, "geometry_revision", (long long)b->geom_revision);
+    if (b->tags.n) json_set_int(o, "surface_tags", b->tags.n);
     if (detailed) {
         JsonValue *src = json_set_object(o, "source");
         json_set_string(src, "original_path", b->source_path);
@@ -568,6 +660,10 @@ JsonValue *body_json(const Body *b, bool detailed) {
         if (b->stl.binary && b->stl.header[0]) json_set_string(src, "header", b->stl.header);
         if (!b->stl.binary && b->stl.solid_name[0]) json_set_string(src, "solid_name", b->stl.solid_name);
         if (b->stl.trailing_bytes) json_set_int(src, "ignored_trailing_bytes", (long long)b->stl.trailing_bytes);
+        if (b->tags_file[0]) {
+            json_set_string(src, "tags_file", b->tags_file);
+            json_set_string(src, "tags_sha256", b->tags_sha256);
+        }
         json_set(o, "placement", placement_json(b));
         JsonValue *rep = json_set_object(o, "repair_options");
         json_set_bool(rep, "remove_degenerate", b->repair.remove_degenerate);
@@ -652,6 +748,8 @@ JsonValue *body_diagnostics_json(const Body *b) {
         json_push(comps, co);
     }
     if (b->surf.ncomp > 50) json_set_int(o, "components_not_listed", b->surf.ncomp - 50);
+    JsonValue *tags = body_tags_json(b);
+    if (tags) json_set(o, "surface_tags", tags);
 
     JsonValue *checks = json_set_object(o, "checks");
     if (d->self_intersections >= 0) {
@@ -816,22 +914,43 @@ static JsonValue *bc_to_json(const BoundaryCondition *b) {
     }
     case BC_FORCE: json_set(o, "force_n", json_vec3(b->vec[0], b->vec[1], b->vec[2])); break;
     case BC_TRACTION: json_set(o, "traction_mpa", json_vec3(1e-6 * b->vec[0], 1e-6 * b->vec[1], 1e-6 * b->vec[2])); break;
-    case BC_PRESSURE: json_set_number(o, "pressure_mpa", 1e-6 * b->magnitude); break;
+    /* a tabulated value is kept as it was given (bctable.h), so that reopening parses exactly the same table */
+    case BC_PRESSURE:
+        if (b->table[0]) json_set(o, "pressure_table", json_clone(b->table[0]));
+        else json_set_number(o, "pressure_mpa", 1e-6 * b->magnitude);
+        break;
     case BC_GRAVITY: json_set(o, "acceleration_m_s2", json_vec3(b->vec[0], b->vec[1], b->vec[2])); break;
     case BC_TEMPERATURE: json_set_number(o, "temperature_c", b->magnitude - 273.15); break;
-    case BC_HEAT_FLUX: json_set_number(o, "heat_flux_w_m2", b->magnitude); break;
+    case BC_HEAT_FLUX:
+        if (b->table[0]) json_set(o, "heat_flux_table", json_clone(b->table[0]));
+        else json_set_number(o, "heat_flux_w_m2", b->magnitude);
+        break;
     case BC_CONVECTION:
-        json_set_number(o, "convection_w_m2k", b->magnitude);
-        json_set_number(o, "ambient_c", b->ambient - 273.15);
+        if (b->table[0]) json_set(o, "convection_table", json_clone(b->table[0]));
+        else json_set_number(o, "convection_w_m2k", b->magnitude);
+        if (b->table[1]) json_set(o, "ambient_table", json_clone(b->table[1]));
+        else json_set_number(o, "ambient_c", b->ambient - 273.15);
         break;
     case BC_RADIATION:
         json_set_number(o, "emissivity", b->magnitude);
         json_set_number(o, "ambient_c", b->ambient - 273.15);
         break;
     case BC_HEAT_SOURCE: json_set_number(o, "power_density_w_m3", b->magnitude); break;
+    case BC_CYCLIC:
+        json_set_string(o, "partner_selection", b->partner);
+        json_set(o, "axis_origin_mm", json_vec3(1e3 * b->origin[0], 1e3 * b->origin[1], 1e3 * b->origin[2]));
+        json_set(o, "axis_direction", json_vec3(b->vec[0], b->vec[1], b->vec[2]));
+        json_set_number(o, "angle_deg", b->magnitude * 180 / M_PI);
+        if (b->partner_hash[0]) json_set_string(o, "partner_hash", b->partner_hash);
+        break;
+    case BC_COUPLED:
+        json_set(o, "direction", json_vec3(b->vec[0], b->vec[1], b->vec[2]));
+        json_set_number(o, "force_n", b->magnitude);
+        break;
     default: break;
     }
     if (b->body[0]) json_set_string(o, "body", b->body);
+    if (b->at_point) json_set(o, "point_mm", json_vec3(1e3 * b->point[0], 1e3 * b->point[1], 1e3 * b->point[2]));
     if (b->nschedule > 0) {
         JsonValue *sc = json_set_array(o, "schedule");
         for (int i = 0; i < b->nschedule; i++) {
@@ -886,9 +1005,26 @@ static bool bc_from_json(const JsonValue *o, BoundaryCondition *b) {
         b->ambient = json_get_num(o, "ambient_c", 20) + 273.15;
         break;
     case BC_HEAT_SOURCE: b->magnitude = json_get_num(o, "power_density_w_m3", 0); break;
+    case BC_CYCLIC:
+        snprintf(b->partner, sizeof b->partner, "%s", json_get_str(o, "partner_selection", ""));
+        snprintf(b->partner_hash, sizeof b->partner_hash, "%s", json_get_str(o, "partner_hash", ""));
+        if (json_get_numbers(json_get(o, "axis_origin_mm"), v, 3))
+            for (int k = 0; k < 3; k++) b->origin[k] = 1e-3 * v[k];
+        if (json_get_numbers(json_get(o, "axis_direction"), v, 3)) memcpy(b->vec, v, sizeof v);
+        b->magnitude = json_get_num(o, "angle_deg", 0) * M_PI / 180;
+        if (!b->partner[0]) return false;
+        break;
+    case BC_COUPLED:
+        if (json_get_numbers(json_get(o, "direction"), v, 3)) memcpy(b->vec, v, sizeof v);
+        b->magnitude = json_get_num(o, "force_n", 0);
+        break;
     default: break;
     }
     snprintf(b->body, sizeof b->body, "%s", json_get_str(o, "body", ""));
+    if (json_get_numbers(json_get(o, "point_mm"), v, 3)) {
+        b->at_point = 1;
+        for (int k = 0; k < 3; k++) b->point[k] = 1e-3 * v[k];
+    }
     const JsonValue *sc = json_get(o, "schedule");
     if (sc && sc->type == JSON_ARRAY) {
         if (json_len(sc) > BC_SCHEDULE_MAX) return false;
@@ -904,6 +1040,28 @@ static bool bc_from_json(const JsonValue *o, BoundaryCondition *b) {
     int src = provenance_from_name(json_get_str(o, "source", "user"));
     b->source = src >= 0 ? (Provenance)src : PROV_USER;
     snprintf(b->selection_hash, sizeof b->selection_hash, "%s", json_get_str(o, "selection_hash", ""));
+    /* tabulated values, checked as boundary_apply checks them */
+    static const struct {
+        BcKind kind;
+        const char *key;
+        int slot;
+        Dimension dim;
+    } TABLES[] = {{BC_PRESSURE, "pressure_table", 0, DIM_PRESSURE},
+                  {BC_HEAT_FLUX, "heat_flux_table", 0, DIM_HEAT_FLUX},
+                  {BC_CONVECTION, "convection_table", 0, DIM_HEAT_TRANSFER_COEFFICIENT},
+                  {BC_CONVECTION, "ambient_table", 1, DIM_TEMPERATURE}};
+    for (size_t i = 0; i < sizeof TABLES / sizeof TABLES[0]; i++) {
+        const JsonValue *tv = json_get(o, TABLES[i].key);
+        if (!tv) continue;
+        BcTable t;
+        char terr[256];
+        if (TABLES[i].kind != b->kind || !bctable_parse(tv, TABLES[i].dim, &t, terr, sizeof terr)) {
+            bc_free_data(b);
+            return false;
+        }
+        bctable_free(&t);
+        b->table[TABLES[i].slot] = json_clone(tv);
+    }
     return true;
 }
 
@@ -932,6 +1090,10 @@ JsonValue *project_to_json(const Project *p) {
         json_set_string(src, "sha256", b->sha256);
         json_set_int(src, "bytes", (long long)b->file_bytes);
         json_set_string(src, "format", b->stl.binary ? "binary" : "ascii");
+        if (b->tags_file[0]) { /* surface tags: the stored sidecar, checked by its hash when the project is opened */
+            json_set_string(src, "tags_file", b->tags_file);
+            json_set_string(src, "tags_sha256", b->tags_sha256);
+        }
         JsonValue *u = json_set_object(bo, "units");
         json_set_string(u, "value", b->units);
         json_set_string(u, "source", provenance_name(b->units_source));
@@ -1076,7 +1238,17 @@ Project *project_load_file(const char *json_path, uint64_t max_bytes, uint32_t m
         ro.orient_outward = json_get_bool(rep, "orient_outward", ro.orient_outward);
         ro.weld_tolerance_rel = json_get_num(rep, "weld_tolerance_rel", ro.weld_tolerance_rel);
         char berr[512];
-        Body *b = body_load(full, name, json_get_str(u, "value", ""), &ro, max_bytes, max_triangles, berr, sizeof berr);
+        const char *tags_rel = json_get_str(src, "tags_file", "");
+        char tags_full[NV_PATH_MAX];
+        if (tags_rel[0]) {
+            if (strstr(tags_rel, "..") || tags_rel[0] == '/') {
+                snprintf(err, errlen, "body %zu in the project has an invalid tags file", i);
+                goto fail;
+            }
+            path_join(tags_full, sizeof tags_full, dir, tags_rel);
+        }
+        Body *b = body_load_tagged(full, tags_rel[0] ? tags_full : NULL, name, json_get_str(u, "value", ""), &ro, max_bytes, max_triangles, NULL, berr,
+                                   sizeof berr);
         if (!b) {
             snprintf(err, errlen, "body '%s': %s", name, berr);
             goto fail;
@@ -1087,6 +1259,14 @@ Project *project_load_file(const char *json_path, uint64_t max_bytes, uint32_t m
             body_free(b);
             goto fail;
         }
+        const char *want_tags = json_get_str(src, "tags_sha256", "");
+        if (tags_rel[0] && strcmp(want_tags, b->tags_sha256) != 0) {
+            snprintf(err, errlen, "body '%s': stored tags file %s has SHA-256 %s but the project records %s (the sidecar was modified)", name, tags_rel,
+                     b->tags_sha256, want_tags);
+            body_free(b);
+            goto fail;
+        }
+        if (tags_rel[0]) snprintf(b->tags_file, sizeof b->tags_file, "%s", tags_rel);
         int role = body_role_from_name(json_get_str(bo, "role", "part"));
         b->role = role >= 0 ? (BodyRole)role : ROLE_PART;
         snprintf(b->source_path, sizeof b->source_path, "%s", json_get_str(src, "original_path", ""));

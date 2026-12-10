@@ -194,7 +194,12 @@ static JsonValue *do_tools_call(McpSession *s, const JsonValue *id, const JsonVa
     if (!name) return rpc_error(id, -32602, "tools/call requires params.name");
     char err[512];
     if (!ensure_tools(s, err, sizeof err)) return rpc_error(id, -32603, "cannot list tools: %s", err);
-    if (!find_tool(s, name)) return rpc_error(id, -32602, "Unknown tool: %s", name);
+    if (!find_tool(s, name)) {
+        char why[300];
+        if (s->be.explain_unknown && s->be.explain_unknown(s->be.ctx, name, why, sizeof why) && why[0])
+            return rpc_error(id, -32602, "Unknown tool: %s (%s)", name, why);
+        return rpc_error(id, -32602, "Unknown tool: %s", name);
+    }
     const JsonValue *args = json_get(params, "arguments");
     if (args && args->type == JSON_NULL) args = NULL;
     if (args && args->type != JSON_OBJECT) return rpc_error(id, -32602, "tools/call arguments must be an object");

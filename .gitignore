@@ -8,6 +8,8 @@ build/
 /navier-ctl
 /navier-mcp
 /navier-server
+/openphysics-queue
+/navier-queue
 OpenPhysicsAI.app/Contents/MacOS/
 OpenPhysicsAI.app/Contents/Resources/
 *.o

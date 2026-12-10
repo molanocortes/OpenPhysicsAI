@@ -51,3 +51,10 @@ void mesh_repair_defaults(MeshRepairOptions *o);
  * returns true, with the report saying what is left. */
 bool mesh_repair(const Mesh *in, const MeshRepairOptions *o, Mesh *out, MeshRepairReport *rep, char *err,
                  size_t errlen);
+/* The same, carrying a 16-bit tag per facet (surface tags, docs/contracts/stl-tags.md): in_tag holds one per input
+ * facet, *out_tag receives one per output facet (owned by the caller). A kept facet keeps the tag of the input facet it
+ * came from (of exact duplicates, the first in file order is the one kept); a facet that fills a hole takes the tag that
+ * owns the largest share of the hole's boundary by length, the tag of each boundary edge being that of the kept facet
+ * along it, ties going to the lower id (untagged counts as id 0). in_tag NULL: as mesh_repair, and *out_tag NULL. */
+bool mesh_repair_tagged(const Mesh *in, const uint16_t *in_tag, const MeshRepairOptions *o, Mesh *out, uint16_t **out_tag,
+                        MeshRepairReport *rep, char *err, size_t errlen);

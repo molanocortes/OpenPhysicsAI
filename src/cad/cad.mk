@@ -21,9 +21,18 @@ else
 CAD_LIBS = -Wl,--start-group $(wildcard $(OCCT_DIR)/lib/libTK*.a) $(MANIFOLD_DIR)/lib/libmanifold.a -Wl,--end-group -lpthread -ldl
 endif
 CAD_CORE := build/obj/core/json.o build/obj/core/sbuf.o build/obj/core/errors.o build/obj/geom/bvh.o
-# the support module's periodic cell solver and what it needs (G23 step 5: a lattice core's cell homogenised)
+# the step feature's path checks (the read roots, as the engine checks its own)
+CAD_CORE += build/obj/core/paths.o
+# the part's preview (src/render's software renderer and its PNG writer) and the tag sidecar's SHA-256
+CAD_CORE += build/obj/render/swrender.o build/obj/core/png.o build/obj/core/sha256.o
+# the support module's periodic cell solver and what it needs (G23 step 5: a lattice core's cell homogenised); since the
+# platform merge solid.o also calls the multigrid preconditioner (amg.o) and the constraint map (cmap.o)
 CAD_CELL := build/obj/mech/support_cell.o build/obj/fem/solid.o build/obj/fem/hex8.o build/obj/fem/dense.o build/obj/fem/sparse.o \
-	build/obj/fem/krylov.o build/obj/fem/tet.o build/obj/threads.o build/obj/common.o
+	build/obj/fem/krylov.o build/obj/fem/tet.o build/obj/fem/vmg.o build/obj/fem/amg.o build/obj/fem/cmap.o build/obj/threads.o \
+	build/obj/common.o
+# since 2026-11-04 solid.c and tet.c factor their static solves through src/fem/direct.c and the supernodal Cholesky
+# (docs/analysis.md, "The direct solver"), so the cell solver links them too
+CAD_CELL += build/obj/fem/direct.o build/obj/fem/snchol.o
 
 .PHONY: cad
 cad: $(CAD_STAMP)
@@ -34,7 +43,7 @@ build/cadtest: tools/cadtest.cpp $(CAD_STAMP)
 	@mkdir -p build
 	clang++ $(CAD_CXXFLAGS) $< $(CAD_LIBS) -o $@
 
-build/obj/cad/cadpart.o: src/cad/cadpart.cpp src/cad/cadpart.h $(CAD_STAMP)
+build/obj/cad/cadpart.o: src/cad/cadpart.cpp src/cad/cadpart.h src/cad/cadpreview.h $(CAD_STAMP)
 	@mkdir -p $(dir $@)
 	clang++ $(CAD_CXXFLAGS) -c $< -o $@
 
@@ -46,7 +55,11 @@ build/obj/cad/cadmesh.o: src/cad/cadmesh.cpp src/cad/cadmesh.h src/geom/bvh.h $(
 	@mkdir -p $(dir $@)
 	clang++ $(CAD_CXXFLAGS) -c $< -o $@
 
-build/obj/cad/printcheck.o: src/cad/printcheck.cpp src/cad/printcheck.h src/cad/cadmesh.h src/geom/bvh.h $(CAD_STAMP)
+build/obj/cad/cadpreview.o: src/cad/cadpreview.cpp src/cad/cadpreview.h src/render/swrender.h
+	@mkdir -p $(dir $@)
+	clang++ $(CAD_CXXFLAGS) -c $< -o $@
+
+build/obj/cad/printcheck.o: src/cad/printcheck.cpp src/cad/printcheck.h src/cad/cadmesh.h src/cad/cadpreview.h src/geom/bvh.h $(CAD_STAMP)
 	@mkdir -p $(dir $@)
 	clang++ $(CAD_CXXFLAGS) -c $< -o $@
 
@@ -54,7 +67,8 @@ build/obj/cad/specimen.o: src/cad/specimen.cpp src/cad/specimen.h src/fem/solid.
 	@mkdir -p $(dir $@)
 	clang++ $(CAD_CXXFLAGS) -I. -c $< -o $@
 
-CAD_OBJ := build/obj/cad/cadpart.o build/obj/cad/lattice.o build/obj/cad/cadmesh.o build/obj/cad/printcheck.o build/obj/cad/specimen.o
+CAD_OBJ := build/obj/cad/cadpart.o build/obj/cad/lattice.o build/obj/cad/cadmesh.o build/obj/cad/printcheck.o build/obj/cad/specimen.o \
+	build/obj/cad/cadpreview.o
 build/openphysics-cad: src/bin/openphysics_cad.cpp $(CAD_OBJ) $(CAD_CORE) $(CAD_CELL) $(CAD_STAMP)
 	clang++ $(CAD_CXXFLAGS) $< $(CAD_OBJ) $(CAD_CORE) $(CAD_CELL) $(CAD_LIBS) -o $@
 

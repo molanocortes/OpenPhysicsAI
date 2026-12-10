@@ -380,7 +380,8 @@ done:
  * strain E is applied as the initial strain -E, the periodic w follows from constraints that tie every node of an upper
  * face to its partner on the lower face, and the volume average of the stress is a column of the effective matrix.
  * Voigt order xx yy zz xy yz zx, engineering shear. Cn is that matrix over the solid's Young's modulus. */
-static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36], int *nelem, char *err, size_t errlen) {
+static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36], int *nelem, double *area_z, double *szz, char *err,
+                             size_t errlen) {
     int n = C->n, nz = C->nz, N1 = n + 1, NZ1 = nz + 1;
     size_t nv = (size_t)n * n * nz, ngrid = (size_t)N1 * N1 * NZ1;
     int *par = malloc(nv * sizeof(int)), *node_of = malloc(ngrid * sizeof(int)), *conn = NULL, *hn = NULL, *hm = NULL, *hma = NULL;
@@ -433,6 +434,18 @@ static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36],
         }
     free(size), free(anchored);
     *nelem = ne;
+    /* the load-bearing horizontal area fraction: the narrowest voxel layer of what carries load (supports.md section 6) */
+    if (area_z) {
+        double amin = INFINITY;
+        for (int k = 0; k < nz; k++) {
+            double a = 0;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++)
+                    if (keep[V3(i, j, k)]) a += C->phi[V3(i, j, k)];
+            amin = fmin(amin, a / ((double)n * n));
+        }
+        *area_z = isfinite(amin) ? amin : 0;
+    }
     if (!ne) { /* nothing carries: the cell has no stiffness */
         success = true;
         goto done;
@@ -447,11 +460,17 @@ static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36],
     }
     static const int corner[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
     int nn = 0, e = 0;
+    int *vox_of = szz ? malloc((size_t)ne * sizeof(int)) : NULL; /* the voxel of each element, for szz */
+    if (szz && !vox_of) {
+        free(gidx);
+        goto done;
+    }
     for (int k = 0; k < nz; k++)
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++) {
                 size_t v = V3(i, j, k);
                 if (!keep[v]) continue;
+                if (vox_of) vox_of[e] = (int)v;
                 for (int a = 0; a < 8; a++) {
                     int ii = i + corner[a][0], jj = j + corner[a][1], kk = k + corner[a][2];
                     size_t g = G3(ii, jj, kk);
@@ -470,7 +489,7 @@ static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36],
     hn = malloc((size_t)nn * sizeof(int)), hm = malloc((size_t)nn * sizeof(int)), hma = malloc(4 * (size_t)nn * sizeof(int));
     hw = malloc(4 * (size_t)nn * sizeof(double));
     if (!fixed || !hn || !hm || !hma || !hw) {
-        free(gidx);
+        free(gidx), free(vox_of);
         goto done;
     }
     int nh = 0, pin = -1;
@@ -498,6 +517,7 @@ static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36],
     if (zper) {
         if (pin < 0) {
             snprintf(err, errlen, "the periodic cell has no interior node to hold");
+            free(vox_of);
             goto done;
         }
         fixed[3 * pin] = fixed[3 * pin + 1] = fixed[3 * pin + 2] = 1;
@@ -513,13 +533,22 @@ static bool stiffness_matrix(const Cell *C, bool zper, double nu, double Cn[36],
         SolidLoads ld = {.fixed = fixed, .eps0 = eps0};
         solid_result_free(&res);
         memset(&res, 0, sizeof res);
-        if (!solid_solve(&hmod, &ld, &opt, &res, err, errlen)) goto done;
+        if (!solid_solve(&hmod, &ld, &opt, &res, err, errlen)) {
+            free(vox_of);
+            goto done;
+        }
         for (int q = 0; q < ne; q++) {
             double w = C->h * C->h * C->hz / 8.0;
             for (int g = 0; g < 8; g++)
                 for (int k = 0; k < 6; k++) Cn[6 * k + col] += w * res.gp_stress[48 * (size_t)q + 6 * g + (size_t)k] / V;
+            if (vox_of) { /* the element mean of sigma_zz under this unit macroscopic strain (zero where nothing carries) */
+                double m = 0;
+                for (int g = 0; g < 8; g++) m += res.gp_stress[48 * (size_t)q + 6 * g + 2] / 8;
+                szz[(size_t)col * nv + (size_t)vox_of[q]] = m;
+            }
         }
     }
+    free(vox_of);
     for (int a = 0; a < 6; a++) /* symmetric up to the solver's tolerance: take the mean */
         for (int b = a + 1; b < 6; b++) Cn[6 * a + b] = Cn[6 * b + a] = 0.5 * (Cn[6 * a + b] + Cn[6 * b + a]);
     success = true;
@@ -554,7 +583,7 @@ bool support_cell_stiffness(const double *phi, int n, int nz, double P, double H
         C.phi[v] = f, C.occ[v] = f > 0, nocc += f > 0;
     }
     int ne = 0;
-    bool ok = nocc ? stiffness_matrix(&C, zper, nu, Cout, &ne, err, errlen) : true;
+    bool ok = nocc ? stiffness_matrix(&C, zper, nu, Cout, &ne, NULL, NULL, err, errlen) : true;
     if (elements) *elements = ne;
     cell_free(&C);
     return ok;
@@ -567,6 +596,7 @@ bool support_cell_solve(const SupportSpec *s, double d0, double d1, double nu, i
     if (s->type == SUPPORT_HOMOGENEOUS || s->type == SUPPORT_EXPLICIT) { /* explicit supports are solid voxels */
         double f = s->type == SUPPORT_EXPLICIT ? 1.0 : s->fraction, D[6][6];
         out->solid_fraction = f;
+        out->area_z = s->type == SUPPORT_EXPLICIT ? 1.0 : 0.0; /* the homogeneous type has no geometry */
         out->stiff_z = out->stiff_x = out->cond_z = out->cond_x = out->cond_y = f;
         isotropic_D(1.0, nu, D);
         for (int a = 0; a < 36; a++) out->C[a] = f * D[a / 6][a % 6];
@@ -591,7 +621,7 @@ bool support_cell_solve(const SupportSpec *s, double d0, double d1, double nu, i
     bool zper = support_prismatic(s) && !tooth_band;
     bool ok = true;
     if (nocc) {
-        ok = stiffness_matrix(&C, zper, nu, out->C, &out->elements, err, errlen);
+        ok = stiffness_matrix(&C, zper, nu, out->C, &out->elements, &out->area_z, NULL, err, errlen);
         double c33 = (1 - nu) / ((1 + nu) * (1 - 2 * nu)); /* C33 of the solid over E */
         out->stiff_z = out->C[14] / c33, out->stiff_x = out->C[0] / c33;
         out->cond_z = conduction(&C, 2), out->cond_x = conduction(&C, 0), out->cond_y = conduction(&C, 1);
@@ -612,6 +642,88 @@ bool support_cell_solve(const SupportSpec *s, double d0, double d1, double nu, i
                 }
         out->surface_per_volume = area / (C.P * C.P * C.H);
     }
+    cell_free(&C);
+    return ok;
+}
+
+double support_wall_stress(double sigma_zz, double area_z) { return area_z > 0 ? sigma_zz / area_z : NAN; }
+
+/* the solution of the 6 x 6 system A x = b by Gaussian elimination with partial pivoting (A and b overwritten) */
+static bool solve6(double A[36], double b[6], double x[6]) {
+    for (int c = 0; c < 6; c++) {
+        int p = c;
+        for (int r = c + 1; r < 6; r++)
+            if (fabs(A[6 * r + c]) > fabs(A[6 * p + c])) p = r;
+        if (!(fabs(A[6 * p + c]) > 0)) return false;
+        if (p != c) {
+            for (int k = 0; k < 6; k++) {
+                double q = A[6 * c + k];
+                A[6 * c + k] = A[6 * p + k], A[6 * p + k] = q;
+            }
+            double q = b[c];
+            b[c] = b[p], b[p] = q;
+        }
+        for (int r = c + 1; r < 6; r++) {
+            double f = A[6 * r + c] / A[6 * c + c];
+            for (int k = c; k < 6; k++) A[6 * r + k] -= f * A[6 * c + k];
+            b[r] -= f * b[c];
+        }
+    }
+    for (int r = 5; r >= 0; r--) {
+        double s = b[r];
+        for (int k = r + 1; k < 6; k++) s -= A[6 * r + k] * x[k];
+        x[r] = s / A[6 * r + r];
+    }
+    return true;
+}
+
+bool support_cell_section_stress(const SupportSpec *s, double d0, double d1, double nu, int voxels, double *mean, double *section,
+                                 double *area_z, char *err, size_t errlen) {
+    *mean = *section = *area_z = NAN;
+    if (!support_spec_check(s, err, errlen)) return false;
+    if (s->type == SUPPORT_HOMOGENEOUS || s->type == SUPPORT_EXPLICIT) {
+        snprintf(err, errlen, "a %s support has no unit cell to solve", support_type_name(s->type));
+        return false;
+    }
+    Cell C = {0};
+    if (!cell_build(&C, s, d0, d1, voxels)) {
+        cell_free(&C);
+        snprintf(err, errlen, "out of memory for the unit cell");
+        return false;
+    }
+    bool tooth_band = s->tooth_height > 0 && s->contact_fraction < 1 && d0 < s->tooth_height;
+    bool zper = support_prismatic(s) && !tooth_band;
+    size_t nv = (size_t)C.n * C.n * C.nz;
+    double *szz = calloc(6 * nv, sizeof(double)), Cn[36], az = 0;
+    int ne = 0;
+    bool ok = szz && stiffness_matrix(&C, zper, nu, Cn, &ne, &az, szz, err, errlen);
+    if (!szz) snprintf(err, errlen, "out of memory for the cell's stresses");
+    double D[6][6], A[36], b[6] = {0, 0, 1, 0, 0, 0}, eps[6];
+    isotropic_D(1.0, nu, D);
+    for (int a = 0; ok && a < 36; a++) A[a] = Cn[a] + 1e-6 * D[a / 6][a % 6]; /* the matrix the build applies */
+    if (ok && !solve6(A, b, eps)) {
+        snprintf(err, errlen, "the cell's matrix is singular");
+        ok = false;
+    }
+    if (ok) {
+        double total = 0, best_a = INFINITY, best_s = 0;
+        for (int k = 0; k < C.nz; k++) {
+            double fsum = 0, asum = 0;
+            for (int j = 0; j < C.n; j++)
+                for (int i = 0; i < C.n; i++) {
+                    size_t v = VOX(&C, i, j, k);
+                    double sz = 0;
+                    for (int col = 0; col < 6; col++) sz += eps[col] * szz[(size_t)col * nv + v];
+                    total += sz;
+                    if (sz != 0) fsum += sz, asum += C.phi[v]; /* a voxel that carries: its force per voxel area, its solid area */
+                }
+            if (asum > 0 && asum < best_a) best_a = asum, best_s = fsum / asum;
+        }
+        *mean = total / (double)nv;
+        *section = best_s;
+        *area_z = az;
+    }
+    free(szz);
     cell_free(&C);
     return ok;
 }

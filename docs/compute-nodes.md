@@ -28,6 +28,46 @@ python3 tools/remote.py log JOB                    # the end of its log
 python3 tools/remote.py fetch JOB path/in/repo ... # results to build/remote/NODE/JOB/ on this machine
 ```
 
+## Lanes: one place per piece of work
+
+Several sessions share a node, each from its own worktree on its own branch. Synced into one copy, they would
+overwrite each other's sources under each other's running jobs. So each piece of work gets a lane: its own place on
+the node, beside the shared copy.
+
+```
+~/openphysics/        the shared copy: the integrated branch, the house's own jobs (tests, the overnight queue)
+~/jobs/               the shared copy's jobs
+~/lanes/LANE/repo/    a lane's copy of its checkout's tracked files, and its own build
+~/lanes/LANE/jobs/    its jobs: command, log, state, exit code, seconds
+~/lanes/LANE/tmp/     its scratch: TMPDIR for every job and command in the lane
+~/lanes/LANE/ABOUT    the lane's name, the branch it holds, when it was last synced
+```
+
+```bash
+python3 tools/remote.py lane my-feature            # once per worktree; kept in its own git directory
+python3 tools/remote.py status                     # the node's load, and every lane's job count
+python3 tools/remote.py sync && python3 tools/remote.py build      # this lane's copy, this lane's build
+python3 tools/remote.py run --name what-it-answers -- 'COMMAND'    # this lane's jobs; results come back to
+python3 tools/remote.py fetch JOB path/in/repo ... # build/remote/NODE/LANE/JOB/ on the Mac
+python3 tools/remote.py --lane NAME COMMAND ...    # one command in another of your own lanes
+python3 tools/remote.py --checkout DIR COMMAND ... # from another worktree, one that does not carry this tool yet
+```
+
+- A lane is named after its branch's last part (`goal/my-feature` is `my-feature`). Every command prints the
+  lane it works in; a command that says "the shared copy" from a worktree with a lane of its own is a mistake.
+- A lane reads and writes only its own folder. Other lanes' files, jobs and logs are not opened: `status` counts
+  them and no more. Entries that compete with each other (Claude's and ChatGPT's nozzles) never look at each other's
+  lane.
+- The engine's thread pool takes every core, so two heavy jobs at once each run at about half speed. One heavy job
+  per lane at a time; before starting one, `status`: when the load is above the thread count less two, or less than
+  12 GB of memory is free, wait, and say so in the lane's notes rather than starting anyway.
+- A job's name says what number it answers. Once its numbers are fetched and recorded, its workspace in the lane is
+  deleted; a finished piece of work's lane is deleted by its owner.
+- Files a job needs that git does not track go with `put FILE... --to DIR` into a folder of the node (the outside
+  engines' adapters send their decks this way, [engines.md](engines.md)); `sync --to DIR` and `build|run --in DIR`
+  use such a folder instead of the copy, and `fetch JOB /absolute/path` brings a file back from it. Fetched files land
+  in `build/remote/NODE/LANE/JOB/`; a tool that calls remote.py finds them with `remote.fetch_dir(NODE, JOB)`.
+
 ## A Windows machine as a node: Linux in WSL2
 
 This is how the first node was set up (8 October 2026). Every step can be undone.
@@ -74,14 +114,44 @@ What bit us, so that nobody pays for it twice:
 - rsync works through it with `--rsync-path="wsl -d DISTRO rsync"`; this was checked bit for bit.
 - A node that changes address (Wi-Fi and cable give it different ones) is best named by its mDNS name. By name,
   macOS may connect over IPv6 link-local, which a key line restricted with `from=` to IPv4 addresses refuses as
-  "Permission denied (publickey)"; `AddressFamily inet` for that name in `~/.ssh/config` avoids it.
+  "Permission denied (publickey)". `remote.py` therefore connects with `-o AddressFamily=inet` and probes the mDNS
+  name with `nc -4` itself (2026-10-22), so no `~/.ssh/config` entry is needed; the monitor takes an edited address
+  in `nodes.json` from its next connection.
 - A job that takes more memory than the node has makes Linux swap and, on a failing disk, can stall the whole node:
   the WSL disk image went read-only, every later `wsl.exe -- bash -s` hung, and the hung sessions used up Windows'
   socket buffers until even SSH timed out. Jobs that can take much memory run under a ceiling (`ulimit -v`), a memory
   guard such as `earlyoom` in the node's Linux ends the largest process before Linux freezes, the swap file belongs on
   a sound disk, and a scheduled task in Windows can end orphaned `wsl.exe` sessions and restart the keep-alive.
+- On the first node (retired since 2026-10-28) WSLg's compositor (weston) crashed every 102 s (signal 11), and each
+  crash left a 107 MB dump in `%LOCALAPPDATA%\Temp\wsl-crashes` on its nearly full C:. Nodes run nothing graphical,
+  so a node's `.wslconfig` has `guiApplications=false` (the owner, 2026-10-22; keep the file before as
+  `.wslconfig.before-gui-off-DATE`), applied with `wsl --shutdown`, which ends every job in the Linux.
 - WSL warns "Failed to start the systemd user session" on every call. It is harmless, and `remote.py` hides it.
   Long jobs do not depend on the per-user service manager.
+
+A laptop as a node (the second node, a Surface Laptop Studio, 8 October 2026), the same steps and three more:
+
+- **Power on mains**: sleep, hibernation and disk timeouts off, the screen off after 5 minutes, Wi-Fi at maximum
+  performance; the lid's action "do nothing" on mains (sleep kept on battery). On a Surface the lid's setting is hidden:
+  `powercfg -attributes 4f971e89-eebd-4455-a8de-9e59040e7347 5ca83367-6e45-459f-a27b-476b1d01c936 -ATTRIB_HIDE`, then
+  `powercfg /setacvalueindex SCHEME_CURRENT 4f971e89-eebd-4455-a8de-9e59040e7347 5ca83367-6e45-459f-a27b-476b1d01c936 0`.
+  The earlier values are kept in `C:\ProgramData\OpenPhysicsNode\power.before.txt`.
+- **Modern Standby ignores the lid's "do nothing"**: on a laptop with S0 low-power idle (a Surface), closing the lid
+  still enters Modern Standby, Wi-Fi off ("Adaptive Connected Standby", Kernel-Power events 506 and 172) and
+  background programs paused. Turned off with `HKLM\SYSTEM\CurrentControlSet\Control\Power`,
+  `PlatformAoAcOverride` = 0 and a restart: `powercfg /a` then lists only hibernation, the lid on mains does nothing
+  and on battery hibernates. Checked with the lid shut: reachable 18 of 18 times over 3 minutes, no standby entry, and
+  a restart with the lid shut back in a minute with its Linux and keep-alive. SSH then takes keys only
+  (`sshd_config.before-openphysics` kept; restart sshd through a one-time SYSTEM task, since a process started inside
+  the SSH session dies with it), and Windows Update restarts only from 08:00 to 14:00 (active hours 14:00 to 08:00).
+- **A fresh Windows answers SSH in `cmd`**: `remote.py` speaks PowerShell, so the OpenSSH server's default shell is set
+  (`HKLM\SOFTWARE\OpenSSH`, `DefaultShell` = PowerShell's path). Until then, send PowerShell as
+  `powershell -EncodedCommand` (UTF-16LE in base64), which no shell's quoting can break.
+- **WSL2 itself**: `wsl.exe --install --no-distribution` and a restart, then Canonical's image
+  (`ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz` from cloud-images.ubuntu.com, its SHA-256 checked) imported with
+  `wsl --import` into `C:\ProgramData\OpenPhysicsNode\wsl`; the keep-alive is a scheduled task at startup
+  ("OpenPhysicsAI WSL keep-alive", S4U, no stored password). A laptop on mains all the time keeps its battery full:
+  its firmware's battery limit (a Surface: "Enable Battery Limit Mode" in its UEFI) is the owner's to set.
 
 To undo it all:
 
@@ -163,11 +233,31 @@ python3 tools/monitor/monitor.py serve --port 8796 --read-only --mirror http://1
   instruction, so over the mission's 8 d 3 h 18 min 35 s they could execute at most 1.2e11 instructions. One mission
   is that many of our instructions, one for one, which favours Apollo.
 
+## Benchmarks: which machine for which run
+
+[tools/bench/](../tools/bench/RESULTS.md) compares the Mac and the nodes with one suite from one commit: peak
+floating point and memory bandwidth (one thread and all), the engine's build from clean, one fixed lab simulation and
+one fixed finite-element study. Every run records what else the machine was doing; on a node it starts only when no
+other job outside the idle-priority class runs, and stops at once when one wants the processors, so it never slows
+another lane. The criteria were written before the first run; the results, and which runs belong on which machine,
+are in [tools/bench/RESULTS.md](../tools/bench/RESULTS.md), and the monitor page reads them from
+`~/.openphysicsai/monitor/bench.json`.
+
+```bash
+python3 tools/bench/bench.py run --machine mac --scratch DIR      # on the Mac, detached (nohup ... &): it waits for the owner to be away
+python3 tools/remote.py run NODE --name bench -- 'python3 tools/bench/bench.py run --machine NODE --out build/bench/result-NODE.json'
+python3 tools/bench/bench.py follow --out FOLLOW.jsonl &         # on the Mac while the nodes run: the monitor's view
+python3 tools/bench/bench.py merge --out ~/.openphysicsai/monitor/bench.json --monitor FOLLOW.jsonl result-*.json
+```
+
 ## Rules
 
 - A node runs what the development machine sends. Nothing else on a node is read, copied or sent anywhere: not its
   owners' files, and on a machine that belongs to someone else, none of its owner's data. Only the repository's
-  tracked files go there, and only the jobs' results come back.
+  tracked files go there (and with `sync --untracked` or `put`, the files of a job named on the command line), and only
+  the jobs' results come back. On a Windows node, WSL shows the Windows disks under `/mnt/` and can start Windows
+  programs: neither is used, ever.
+- Nothing on a node's system changes (packages, services, settings, the Windows side) without the owner's word.
 - Long runs belong on a node: AGENTS.md rule 8 limits runs on the shared laptop, and a node's jobs are detached by
   construction. The laptop still runs the cheap verification cases first; a node runs the long last step.
 - A node is reached with a key only, from the local network only.

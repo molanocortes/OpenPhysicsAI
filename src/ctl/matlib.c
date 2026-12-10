@@ -29,6 +29,8 @@ static const struct {
     [MATP_E_ACROSS] = {"youngs_modulus_across_layers_pa", "Pa", 1e3, 2e12},
     [MATP_TS_ALONG] = {"tensile_strength_along_layers_pa", "Pa", 1e3, 1e11},
     [MATP_TS_ACROSS] = {"tensile_strength_across_layers_pa", "Pa", 1e3, 1e11},
+    [MATP_YIELD_ALONG] = {"yield_strength_along_layers_pa", "Pa", 1e3, 1e11},
+    [MATP_YIELD_ACROSS] = {"yield_strength_across_layers_pa", "Pa", 1e3, 1e11},
 };
 
 /* recorded for people and agents, not used by a solver: a polymer's melting temperature, elongation, and the print
@@ -191,7 +193,8 @@ bool material_from_json(const JsonValue *rec, bool builtin, MaterialRecord *out,
                                              "tensile_strength_pa", "hardening_modulus_pa", "expansion_1_per_k",
                                              "conductivity_w_per_mk", "specific_heat_j_per_kgk", "strength_pa",
                                              "youngs_modulus_along_layers_pa", "youngs_modulus_across_layers_pa",
-                                             "tensile_strength_along_layers_pa", "tensile_strength_across_layers_pa", NULL};
+                                             "tensile_strength_along_layers_pa", "tensile_strength_across_layers_pa",
+                                             "yield_strength_along_layers_pa", "yield_strength_across_layers_pa", NULL};
         for (int i = 0; VALUED[i]; i++) {
             const JsonValue *v = json_get(rec, VALUED[i]);
             if (!v || v->type != JSON_OBJECT) continue;

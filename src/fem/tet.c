@@ -1,6 +1,8 @@
 /* tet.c - TET4 and TET10 elements, and the static solve on a tetrahedral model (docs/contracts/tet-mesh.md) */
 #include "tet.h"
+#include "amg.h"
 #include "dense.h"
+#include "direct.h"
 #include "solid.h"
 
 #include <math.h>
@@ -173,6 +175,50 @@ void tet_initial_strain_load(int type, const double (*X)[3], const double D[6][6
     }
 }
 
+void tet_initial_strain_load_gp(int type, const double (*X)[3], const double D[6][6], const double *eps0_gp, double *fe) {
+    int n = tet_nodes(type), ng = tet_gauss_count(type), nd = 3 * n;
+    double L[TET_MAX_GP][4], w[TET_MAX_GP], dN[TET_MAX_NODES][3], dNdx[TET_MAX_NODES][3], J[3][3], B[6 * 30], s0[6];
+    tet_gauss_points(type, L, w);
+    memset(fe, 0, (size_t)nd * sizeof(double));
+    for (int g = 0; g < ng; g++) {
+        const double *e0 = eps0_gp + 6 * g;
+        for (int i = 0; i < 6; i++) {
+            s0[i] = 0;
+            for (int k = 0; k < 6; k++) s0[i] += D[i][k] * e0[k];
+        }
+        tet_shape(type, L[g], NULL, dN);
+        double det = tet_jacobian(type, X, (const double (*)[3])dN, J, dNdx);
+        bmat(n, (const double (*)[3])dNdx, B);
+        for (int j = 0; j < nd; j++) {
+            double s = 0;
+            for (int i = 0; i < 6; i++) s += B[i * nd + j] * s0[i];
+            fe[j] += s * det * w[g];
+        }
+    }
+}
+
+void tet_gauss_strain_stress_gp(int type, const double (*X)[3], const double D[6][6], const double *ue, const double *eps0_gp, double (*eps)[6],
+                                double (*sig)[6]) {
+    int n = tet_nodes(type), ng = tet_gauss_count(type), nd = 3 * n;
+    double L[TET_MAX_GP][4], w[TET_MAX_GP], dN[TET_MAX_NODES][3], dNdx[TET_MAX_NODES][3], J[3][3], B[6 * 30];
+    tet_gauss_points(type, L, w);
+    for (int g = 0; g < ng; g++) {
+        tet_shape(type, L[g], NULL, dN);
+        tet_jacobian(type, X, (const double (*)[3])dN, J, dNdx);
+        bmat(n, (const double (*)[3])dNdx, B);
+        for (int i = 0; i < 6; i++) {
+            double s = 0;
+            for (int j = 0; j < nd; j++) s += B[i * nd + j] * ue[j];
+            eps[g][i] = s;
+        }
+        for (int i = 0; i < 6; i++) {
+            double s = 0;
+            for (int k = 0; k < 6; k++) s += D[i][k] * (eps[g][k] - (eps0_gp ? eps0_gp[6 * g + k] : 0));
+            sig[g][i] = s;
+        }
+    }
+}
+
 void tet_body_load(int type, const double (*X)[3], const double b[3], double *fe) {
     int n = tet_nodes(type), ng = tet_gauss_count(type);
     double L[TET_MAX_GP][4], w[TET_MAX_GP], N[TET_MAX_NODES], dN[TET_MAX_NODES][3], J[3][3];
@@ -188,7 +234,7 @@ void tet_body_load(int type, const double (*X)[3], const double b[3], double *fe
 }
 
 /* the face as a 3- or 6-node triangle: its node indices in the element (corners, then mid-edge nodes) */
-static int face_nodes(int type, int face, int *idx) {
+int tet_face_nodes(int type, int face, int *idx) {
     for (int q = 0; q < 3; q++) idx[q] = TET_FACE[face][q];
     if (type != SOLID_ELEM_TET10) return 3;
     for (int q = 0; q < 3; q++) idx[3 + q] = TET10_FACE_MID[face][q];
@@ -205,8 +251,13 @@ static const double TRI6[6][4] = {
     {0.816847572980459, 0.091576213509771, 0.091576213509771, 0.109951743655322},
 };
 
+int tet_face_rule(const double (**rule)[4]) {
+    *rule = TRI6;
+    return 6;
+}
+
 /* shape functions of the face triangle and the area vector (x_s1 x x_s2) at barycentrics s */
-static void face_eval(int nfn, const double (*F)[3], const double s[3], double *N, double nda[3]) {
+void tet_face_shape(int nfn, const double (*F)[3], const double s[3], double *N, double nda[3]) {
     double d1[6], d2[6];
     if (nfn == 3) {
         N[0] = s[0], N[1] = s[1], N[2] = s[2];
@@ -227,14 +278,14 @@ static void face_eval(int nfn, const double (*F)[3], const double s[3], double *
 }
 
 static void face_integrate(int type, const double (*X)[3], int face, const double *t, double p, double *fe, double *area, double normal[3]) {
-    int idx[6], nfn = face_nodes(type, face, idx), n = tet_nodes(type);
+    int idx[6], nfn = tet_face_nodes(type, face, idx), n = tet_nodes(type);
     double F[6][3];
     for (int a = 0; a < nfn; a++) memcpy(F[a], X[idx[a]], sizeof F[a]);
     memset(fe, 0, 3 * (size_t)n * sizeof(double));
     double A = 0, nsum[3] = {0, 0, 0};
     for (int g = 0; g < 6; g++) {
         double N[6], nda[3];
-        face_eval(nfn, (const double (*)[3])F, TRI6[g], N, nda);
+        tet_face_shape(nfn, (const double (*)[3])F, TRI6[g], N, nda);
         double w = 0.5 * TRI6[g][3], dA = sqrt(nda[0] * nda[0] + nda[1] * nda[1] + nda[2] * nda[2]);
         A += w * dA;
         for (int k = 0; k < 3; k++) nsum[k] += w * nda[k];
@@ -257,13 +308,13 @@ void tet_face_pressure(int type, const double (*X)[3], int face, double p, doubl
 }
 
 void tet_face_load_fn(int type, const double (*X)[3], int face, TetTractionFn fn, void *ctx, double *fe) {
-    int idx[6], nfn = face_nodes(type, face, idx), n = tet_nodes(type);
+    int idx[6], nfn = tet_face_nodes(type, face, idx), n = tet_nodes(type);
     double F[6][3];
     for (int a = 0; a < nfn; a++) memcpy(F[a], X[idx[a]], sizeof F[a]);
     memset(fe, 0, 3 * (size_t)n * sizeof(double));
     for (int g = 0; g < 6; g++) {
         double N[6], nda[3], x[3] = {0, 0, 0}, t[3];
-        face_eval(nfn, (const double (*)[3])F, TRI6[g], N, nda);
+        tet_face_shape(nfn, (const double (*)[3])F, TRI6[g], N, nda);
         double dA = sqrt(nda[0] * nda[0] + nda[1] * nda[1] + nda[2] * nda[2]), w = 0.5 * TRI6[g][3], nu[3];
         for (int k = 0; k < 3; k++) nu[k] = dA > 0 ? nda[k] / dA : 0;
         for (int a = 0; a < nfn; a++)
@@ -323,6 +374,42 @@ void tet_interpolate(int type, const double *nodal, int ncomp, const double L[4]
         for (int a = 0; a < n; a++) s += N[a] * nodal[(size_t)a * ncomp + k];
         out[k] = s;
     }
+}
+
+bool tet_point_coords(int type, const double (*X)[3], const double x[3], double tol, double L[4]) {
+    double xi[3] = {0.25, 0.25, 0.25};
+    int n = tet_nodes(type);
+    bool converged = false;
+    for (int it = 0; it < 30 && !converged; it++) {
+        double N[TET_MAX_NODES], dN[TET_MAX_NODES][3], J[3][3], f[3] = {0, 0, 0};
+        L[0] = 1 - xi[0] - xi[1] - xi[2], L[1] = xi[0], L[2] = xi[1], L[3] = xi[2];
+        tet_shape(type, L, N, dN);
+        for (int a = 0; a < n; a++)
+            for (int k = 0; k < 3; k++) f[k] += N[a] * X[a][k];
+        for (int k = 0; k < 3; k++) f[k] -= x[k];
+        double det = tet_jacobian(type, X, (const double (*)[3])dN, J, NULL);
+        if (!(fabs(det) > 0) || !isfinite(det)) return false;
+        double inv[3][3];
+        inv[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) / det;
+        inv[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) / det;
+        inv[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) / det;
+        inv[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) / det;
+        inv[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) / det;
+        inv[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) / det;
+        inv[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) / det;
+        inv[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) / det;
+        inv[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) / det;
+        double step = 0;
+        for (int i = 0; i < 3; i++) {
+            double d = -(inv[i][0] * f[0] + inv[i][1] * f[1] + inv[i][2] * f[2]);
+            xi[i] += d;
+            step = fmax(step, fabs(d));
+        }
+        if (!isfinite(step) || step > 1e3) return false;
+        converged = step < 1e-13;
+    }
+    L[0] = 1 - xi[0] - xi[1] - xi[2], L[1] = xi[0], L[2] = xi[1], L[3] = xi[2];
+    return converged && L[0] >= -tol && L[1] >= -tol && L[2] >= -tol && L[3] >= -tol;
 }
 
 /* ---- the solver on a tetrahedral model ------------------------------------------------------------------------ */
@@ -387,7 +474,7 @@ static int tet_regions(const HexModel *m, int *region) {
     return nr;
 }
 
-bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, ConstraintReport *rep) {
+bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, const CmapSet *set, ConstraintReport *rep) {
     memset(rep, 0, sizeof *rep);
     int ne = m->nelems, nn = m->nnodes, npe = tet_nodes(m->elem_type);
     int *region = malloc((size_t)(ne ? ne : 1) * sizeof(int));
@@ -456,6 +543,12 @@ bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, Constr
         }
     }
     for (int r = 0; r < nr; r++) {
+        double L = 0;
+        for (int k = 0; k < 3; k++) L = fmax(L, hi[3 * r + k] - lo[3 * r + k]);
+        if (!(L > 0)) L = 1;
+        double Gs[36] = {0}; /* sliding, coupled and tied conditions (cmap.h) */
+        cmap_rigid_gram(set, fixed, m->xyz, nn, node_region, r, cen + 4 * r, L, Gs);
+        for (int i = 0; i < 36; i++) G[36 * (size_t)r + i] += Gs[i];
         double A[36], w[6], V[36];
         memcpy(A, G + 36 * (size_t)r, sizeof A);
         dense_sym_eigen(A, 6, w, V);
@@ -476,6 +569,7 @@ bool tet_check_constraints(const HexModel *m, const unsigned char *fixed, Constr
             is->free_modes = nfree;
             memcpy(is->modes, modes, sizeof modes);
             is->weak_links = weak[r];
+            is->scale = L;
         }
     }
 done:
@@ -493,6 +587,7 @@ typedef struct {
     bool failed;
     int bad_elem;
     double *mindet; /* per thread */
+    const Cmap *cm; /* elements with a node that is not plain are assembled through the constraint map */
 } TAsm;
 
 static void elem_x(const HexModel *m, int e, double (*X)[3]) {
@@ -518,6 +613,29 @@ static void tasm_range(void *vctx, int begin, int end, int tid) {
         double sc = m->elem_scale ? m->elem_scale[e] : 1.0;
         if (sc != 1.0)
             for (int i = 0; i < nd * nd; i++) Ke[i] *= sc;
+        if (cmap_elem_general(c->cm, n, m->conn + (size_t)n * e)) { /* T^T Ke T and T^T (fl - Ke g) */
+            memset(fl, 0, sizeof fl);
+            /* the same initial strain as the plain path below: per quadrature point when given, else per element (an element
+             * beside a sliding plane, a coupled face or a tie expands like any other) */
+            if (c->L->eps0_gp) {
+                tet_initial_strain_load_gp(type, (const double (*)[3])X, c->D[mi], c->L->eps0_gp + 6 * (size_t)tet_gauss_count(type) * e, fl);
+                if (sc != 1.0)
+                    for (int i = 0; i < nd; i++) fl[i] *= sc;
+            } else if (c->L->eps0) {
+                tet_initial_strain_load(type, (const double (*)[3])X, c->D[mi], c->L->eps0 + 6 * (size_t)e, fl);
+                if (sc != 1.0)
+                    for (int i = 0; i < nd; i++) fl[i] *= sc;
+            }
+            if (c->L->gravity[0] != 0 || c->L->gravity[1] != 0 || c->L->gravity[2] != 0) {
+                double rho = m->mat[mi].density, b[3] = {rho * c->L->gravity[0], rho * c->L->gravity[1], rho * c->L->gravity[2]};
+                tet_body_load(type, (const double (*)[3])X, b, fb);
+                for (int a = 0; a < n; a++)
+                    for (int k = 0; k < 3; k++) c->fext_full[3 * (size_t)m->conn[(size_t)n * e + a] + k] += fb[3 * a + k];
+                for (int i = 0; i < nd; i++) fl[i] += fb[i];
+            }
+            cmap_assemble(c->cm, c->K, c->f, n, m->conn + (size_t)n * e, Ke, fl);
+            continue;
+        }
         for (int a = 0; a < n; a++)
             for (int k = 0; k < 3; k++) dofs[3 * a + k] = c->eq[3 * m->conn[(size_t)n * e + a] + k];
         csr_add_element(c->K, nd, dofs, Ke);
@@ -539,7 +657,11 @@ static void tasm_range(void *vctx, int begin, int end, int tid) {
                     fe[i] -= s;
                 }
         }
-        if (c->L->eps0) {
+        if (c->L->eps0_gp) { /* a strain at every quadrature point (the thermal strain of the interpolated temperature) */
+            tet_initial_strain_load_gp(type, (const double (*)[3])X, c->D[mi], c->L->eps0_gp + 6 * (size_t)tet_gauss_count(type) * e, fl);
+            if (sc != 1.0)
+                for (int i = 0; i < nd; i++) fl[i] *= sc;
+        } else if (c->L->eps0) {
             tet_initial_strain_load(type, (const double (*)[3])X, c->D[mi], c->L->eps0 + 6 * (size_t)e, fl);
             if (sc != 1.0)
                 for (int i = 0; i < nd; i++) fl[i] *= sc;
@@ -575,8 +697,10 @@ static void trec_range(void *vctx, int begin, int end, int tid) {
         elem_x(m, e, X);
         for (int a = 0; a < n; a++)
             for (int k = 0; k < 3; k++) ue[3 * a + k] = c->res->u[3 * m->conn[(size_t)n * e + a] + k];
-        const double *e0 = c->L->eps0 ? c->L->eps0 + 6 * (size_t)e : NULL;
-        tet_gauss_strain_stress(type, (const double (*)[3])X, c->D[mi], ue, e0, eps, sig);
+        const double *e0 = c->L->eps0 && !c->L->eps0_gp ? c->L->eps0 + 6 * (size_t)e : NULL;
+        const double *eg = c->L->eps0_gp ? c->L->eps0_gp + 6 * (size_t)ng * e : NULL; /* per quadrature point, ng x 6 */
+        if (eg) tet_gauss_strain_stress_gp(type, (const double (*)[3])X, c->D[mi], ue, eg, eps, sig);
+        else tet_gauss_strain_stress(type, (const double (*)[3])X, c->D[mi], ue, e0, eps, sig);
         double sc = m->elem_scale ? m->elem_scale[e] : 1.0;
         if (sc != 1.0)
             for (int g = 0; g < ng; g++)
@@ -585,12 +709,14 @@ static void trec_range(void *vctx, int begin, int end, int tid) {
         memcpy(c->res->gp_stress + 6 * (size_t)ng * e, sig, 6 * (size_t)ng * sizeof(double));
         if (!tet_stiffness(type, (const double (*)[3])X, c->D[mi], Ke, NULL)) continue;
         memset(f0, 0, sizeof f0);
-        if (e0) tet_initial_strain_load(type, (const double (*)[3])X, c->D[mi], e0, f0);
+        if (eg) tet_initial_strain_load_gp(type, (const double (*)[3])X, c->D[mi], eg, f0);
+        else if (e0) tet_initial_strain_load(type, (const double (*)[3])X, c->D[mi], e0, f0);
         tet_gauss_dv(type, (const double (*)[3])X, dv);
         double w = 0;
         for (int g = 0; g < ng; g++) {
             double s = 0;
-            for (int k = 0; k < 6; k++) s += sig[g][k] * (eps[g][k] - (e0 ? e0[k] : 0));
+            const double *ez = eg ? eg + 6 * g : e0;
+            for (int k = 0; k < 6; k++) s += sig[g][k] * (eps[g][k] - (ez ? ez[k] : 0));
             w += 0.5 * s * dv[g];
         }
         c->energy[tid] += w;
@@ -625,7 +751,7 @@ typedef struct {
     int *blk;            /* fine eq -> first eq of its block */
     int *bsz;            /* size of the block at its first eq */
     double omega;
-    CholFactor F;
+    DirectFactor F; /* the coarse level's factor (direct.h) */
     double *t1, *t2, *rc, *xc;
     ThreadPool *pool;
 } Pmg;
@@ -654,7 +780,7 @@ static void pmg_apply(Pmg *g, const double *r, double *z) {
     for (int q = 0; q < n; q++)
         for (int k = 0; k < 2; k++)
             if (g->pa[2 * q + k] >= 0) g->rc[g->pa[2 * q + k]] += g->pw[2 * q + k] * t[q];
-    chol_solve(&g->F, g->rc, g->xc);                             /* coarse solve */
+    direct_solve(&g->F, g->rc, g->xc);                           /* coarse solve */
     for (int q = 0; q < n; q++)                                  /* prolongation */
         for (int k = 0; k < 2; k++)
             if (g->pa[2 * q + k] >= 0) z[q] += g->pw[2 * q + k] * g->xc[g->pa[2 * q + k]];
@@ -691,7 +817,7 @@ static bool pmg_pcg(const HexModel *m, const CsrMatrix *K, const int *eq, const 
     g.K = K, g.neq = neq, g.pool = opt->pool;
     bool ok = false;
     int *ceq = malloc((size_t)(nn ? nn : 1) * 3 * sizeof(int)), *corner = calloc((size_t)(nn ? nn : 1), sizeof(int));
-    int *cdofs = malloc((size_t)(ne ? ne : 1) * 12 * sizeof(int)), *perm = NULL, *adj = NULL, *nstart = NULL, *nel = NULL, *mark = NULL;
+    int *cdofs = malloc((size_t)(ne ? ne : 1) * 12 * sizeof(int)), *adj = NULL, *nstart = NULL, *nel = NULL, *mark = NULL;
     int64_t *adjp = NULL;
     double *r = NULL, *z = NULL, *p = NULL, *Ap = NULL;
     CsrMatrix Kc = {0};
@@ -725,10 +851,9 @@ static bool pmg_pcg(const HexModel *m, const CsrMatrix *K, const int *eq, const 
     }
     /* nested dissection over the corner nodes */
     adjp = calloc((size_t)nn + 1, sizeof(int64_t));
-    perm = malloc((size_t)(nc ? nc : 1) * sizeof(int));
     mark = malloc((size_t)(nn ? nn : 1) * sizeof(int));
     nstart = calloc((size_t)nn + 1, sizeof(int));
-    if (!adjp || !perm || !mark || !nstart) goto oom;
+    if (!adjp || !mark || !nstart) goto oom;
     for (int e = 0; e < ne; e++)
         for (int a = 0; a < 4; a++) nstart[m->conn[10 * (size_t)e + a] + 1]++;
     for (int i = 0; i < nn; i++) nstart[i + 1] += nstart[i];
@@ -762,11 +887,12 @@ static bool pmg_pcg(const HexModel *m, const CsrMatrix *K, const int *eq, const 
             if (!adj) goto oom;
         }
     }
-    if (!nested_dissection_order(nn, m->xyz, adjp, adj, ceq, nc, perm, err, errlen)) goto fail;
     {
         SolveStats cs = {0};
+        DirectOptions dopt = {0, opt->pool, NULL, NULL, opt->direct_reference}; /* no guard on the coarse level, as before */
+        bool too_big = false;
         int bad = -1;
-        if (!chol_factor(&Kc, perm, &g.F, NULL, NULL, &cs, &bad, err, errlen)) goto fail;
+        if (!direct_factor(&g.F, &Kc, nn, m->xyz, adjp, adj, ceq, nc, &dopt, &cs, &too_big, &bad, err, errlen)) goto fail;
         st->factor_nnz = cs.factor_nnz, st->factor_mb = cs.factor_mb;
     }
     csr_free(&Kc);
@@ -879,9 +1005,9 @@ fail:
 done:
     snprintf(st->method, sizeof st->method, "pcg-two-level-tet4");
     st->seconds = now_seconds() - t0;
-    if (g.F.Lx || g.F.perm) chol_free(&g.F);
+    direct_free(&g.F);
     csr_free(&Kc);
-    free(ceq), free(corner), free(cdofs), free(perm), free(adj), free(nstart), free(nel), free(mark), free(adjp);
+    free(ceq), free(corner), free(cdofs), free(adj), free(nstart), free(nel), free(mark), free(adjp);
     free(g.pa), free(g.pw), free(g.binv), free(g.blk), free(g.bsz), free(g.t1), free(g.t2), free(g.rc), free(g.xc);
     free(r), free(z), free(p), free(Ap);
     return ok;
@@ -900,16 +1026,20 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
     }
     res->gp_per_elem = ng;
     bool ok = false;
-    int *eq = malloc((size_t)(nn ? nn : 1) * 3 * sizeof(int)), *color = malloc((size_t)(ne ? ne : 1) * sizeof(int));
-    int *order = malloc((size_t)(ne ? ne : 1) * sizeof(int)), *cstart = NULL, *elem_dofs = NULL, *perm = NULL, *block_of = NULL, *adj = NULL;
-    unsigned char *used = calloc((size_t)(nn ? nn : 1), 1);
-    uint64_t *node_colors = calloc((size_t)(nn ? nn : 1) * 4, sizeof(uint64_t));
+    const int *eq = NULL; /* Cmap.plain_eq */
+    int *color = malloc((size_t)(ne ? ne : 1) * sizeof(int));
+    int *order = malloc((size_t)(ne ? ne : 1) * sizeof(int)), *cstart = NULL, *elem_dofs = NULL, *block_of = NULL, *adj = NULL;
+    int *wkeys = NULL, *node_eqs = NULL;
+    unsigned char *used = calloc((size_t)(nn ? nn : 1), 1), *reported = NULL;
+    uint64_t *node_colors = NULL;
     double (*D)[6][6] = malloc((size_t)(m->nmat ? m->nmat : 1) * sizeof *D);
     double *f = NULL, *fext_full = NULL, *x = NULL, *fint = NULL, *nsum = NULL, *ncount = NULL, *energy = NULL, *mindet = NULL;
+    double *resid = NULL, *rred = NULL;
     int64_t *adjp = NULL;
     CsrMatrix K = {0};
+    Cmap cm = {0};
     int nthreads = opt.pool ? pool_size(opt.pool) : 1;
-    if (!eq || !color || !order || !used || !node_colors || !D) goto oom;
+    if (!color || !order || !used || !D) goto oom;
     for (int i = 0; i < m->nmat; i++) {
         if (!(m->mat[i].E > 0) || !(m->mat[i].nu > -1 && m->mat[i].nu < 0.5)) {
             snprintf(err, errlen, "material %d has invalid elastic constants (E = %g Pa, nu = %g)", i, m->mat[i].E, m->mat[i].nu);
@@ -922,22 +1052,30 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
     }
     for (int e = 0; e < ne; e++)
         for (int a = 0; a < n; a++) used[m->conn[(size_t)n * e + a]] = 1;
-    int neq = 0;
-    for (int nd = 0; nd < nn; nd++)
-        for (int k = 0; k < 3; k++) eq[3 * nd + k] = (used[nd] && !L->fixed[3 * (size_t)nd + k]) ? neq++ : -1;
+    /* the constraint map (cmap.h); with prescribed components only it is the numbering the solver always had */
+    if (!cmap_build(&cm, nn, 3, used, L->fixed, L->fixed_value, L->constraints, err, errlen)) goto fail;
+    eq = cm.plain_eq;
+    int neq = cm.neq;
     res->neq = neq;
-    /* greedy colouring with up to 256 colours (a tetrahedral node has more neighbours than a hexahedral one) */
+    res->ntied = cm.ntied, res->nframed = cm.nframed;
+    int keycap = n + 3 * n * (cm.maxterms > 1 ? cm.maxterms : 1);
+    node_colors = calloc(((size_t)nn + (size_t)cm.ncouple + 1) * 4, sizeof(uint64_t));
+    wkeys = malloc((size_t)keycap * sizeof(int));
+    if (!node_colors || !wkeys) goto oom;
+    /* greedy colouring with up to 256 colours (a tetrahedral node has more neighbours than a hexahedral one); an element
+     * writes to its nodes and to the rows of every unknown its nodes' terms reach */
     int ncolors = 0;
     for (int e = 0; e < ne; e++) {
+        int nw = cmap_elem_keys(&cm, n, m->conn + (size_t)n * e, wkeys, keycap);
         uint64_t mask[4] = {0, 0, 0, 0};
-        for (int a = 0; a < n; a++)
-            for (int w = 0; w < 4; w++) mask[w] |= node_colors[4 * (size_t)m->conn[(size_t)n * e + a] + w];
+        for (int a = 0; a < nw; a++)
+            for (int w = 0; w < 4; w++) mask[w] |= node_colors[4 * (size_t)wkeys[a] + w];
         int c = 0;
         while (c < 256 && (mask[c >> 6] >> (c & 63)) & 1) c++;
         if (c == 256) c = 255; /* the last colour is then assembled serially */
         color[e] = c;
         if (c + 1 > ncolors) ncolors = c + 1;
-        for (int a = 0; a < n; a++) node_colors[4 * (size_t)m->conn[(size_t)n * e + a] + (c >> 6)] |= (uint64_t)1 << (c & 63);
+        for (int a = 0; a < nw; a++) node_colors[4 * (size_t)wkeys[a] + (c >> 6)] |= (uint64_t)1 << (c & 63);
     }
     res->colors = ncolors;
     cstart = calloc((size_t)ncolors + 1, sizeof(int));
@@ -951,20 +1089,24 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
         for (int e = 0; e < ne; e++) order[fill[color[e]]++] = e;
         free(fill);
     }
-    elem_dofs = malloc((size_t)(ne ? ne : 1) * 3 * n * sizeof(int));
-    if (!elem_dofs) goto oom;
-    for (int e = 0; e < ne; e++)
-        for (int a = 0; a < n; a++)
-            for (int k = 0; k < 3; k++) elem_dofs[(size_t)3 * n * e + 3 * a + k] = eq[3 * m->conn[(size_t)n * e + a] + k];
-    if (!csr_from_elements(&K, neq, ne, 3 * n, elem_dofs, err, errlen)) goto fail;
-    free(elem_dofs);
-    elem_dofs = NULL;
+    if (cmap_is_plain(&cm)) {
+        elem_dofs = malloc((size_t)(ne ? ne : 1) * 3 * n * sizeof(int));
+        if (!elem_dofs) goto oom;
+        for (int e = 0; e < ne; e++)
+            for (int a = 0; a < n; a++)
+                for (int k = 0; k < 3; k++) elem_dofs[(size_t)3 * n * e + 3 * a + k] = eq[3 * m->conn[(size_t)n * e + a] + k];
+        if (!csr_from_elements(&K, neq, ne, 3 * n, elem_dofs, err, errlen)) goto fail;
+        free(elem_dofs);
+        elem_dofs = NULL;
+    } else if (!cmap_pattern(&cm, &K, ne, n, m->conn, err, errlen)) {
+        goto fail;
+    }
     f = calloc((size_t)(neq ? neq : 1), sizeof(double));
     fext_full = calloc((size_t)(nn ? nn : 1) * 3, sizeof(double));
     mindet = malloc((size_t)nthreads * sizeof(double));
     if (!f || !fext_full || !mindet) goto oom;
     for (int t = 0; t < nthreads; t++) mindet[t] = INFINITY;
-    TAsm actx = {m, L, eq, order, D, &K, f, fext_full, false, -1, mindet};
+    TAsm actx = {m, L, eq, order, D, &K, f, fext_full, false, -1, mindet, &cm};
     for (int c = 0; c < ncolors; c++) {
         int cnt = cstart[c + 1] - cstart[c];
         TAsm sub = actx;
@@ -984,21 +1126,29 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
                 double v = L->nodal_force[3 * (size_t)nd + k];
                 if (v == 0) continue;
                 fext_full[3 * (size_t)nd + k] += v;
-                int q = eq[3 * nd + k];
-                if (q >= 0) f[q] += v;
+                const int *q;
+                const double *w;
+                int nq = cmap_row(&cm, nd, k, &q, &w);
+                for (int i = 0; i < nq; i++) f[q[i]] += w[i] * v;
             }
+    for (int k = 0; k < cm.ncouple; k++) f[cm.couple_eq[k]] += cm.couple_force[k];
     res->u = calloc((size_t)(nn ? nn : 1) * 3, sizeof(double));
     x = calloc((size_t)(neq ? neq : 1), sizeof(double));
     if (!res->u || !x) goto oom;
     if (neq > 0) {
+        if (opt.solver == SOLID_SOLVER_MG) { /* the voxel multigrid (vmg.h) is for lattices of cubes only (solid.h) */
+            snprintf(err, errlen, "the multigrid solver needs a voxel mesh of hexahedra; a tetrahedral mesh takes the direct solver, pcg_amg or pcg_jacobi");
+            goto fail;
+        }
         bool direct = opt.solver == SOLID_SOLVER_DIRECT;
         if (opt.solver == SOLID_SOLVER_AUTO) direct = neq <= 250000;
+        DirectFactor DF;
+        memset(&DF, 0, sizeof DF);
         if (direct) {
             /* node adjacency from the connectivity, for the nested-dissection ordering */
             adjp = calloc((size_t)nn + 1, sizeof(int64_t));
-            perm = malloc((size_t)neq * sizeof(int));
             int *mark = malloc((size_t)(nn ? nn : 1) * sizeof(int)), *nstart = calloc((size_t)nn + 1, sizeof(int)), *nel = NULL;
-            if (!adjp || !perm || !mark || !nstart) {
+            if (!adjp || !mark || !nstart) {
                 free(mark), free(nstart);
                 goto oom;
             }
@@ -1039,47 +1189,57 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
                 }
             }
             free(mark), free(nstart), free(nel);
-            if (!nested_dissection_order(nn, m->xyz, adjp, adj, eq, neq, perm, err, errlen)) goto fail;
-            int64_t fnnz = chol_symbolic_nnz(&K, perm, err, errlen);
-            if (fnnz < 0 || fnnz > opt.max_factor_nnz) {
-                if (opt.solver == SOLID_SOLVER_DIRECT) {
-                    snprintf(err, errlen, "direct solver needs %lld factor entries (limit %lld); use the iterative solver", (long long)fnnz,
-                             (long long)opt.max_factor_nnz);
+            node_eqs = cmap_node_eqs(&cm);
+            if (!node_eqs) goto oom;
+            /* order (the plane-cut dissection, shared unknowns last), analyse, guard and factorise (direct.h) */
+            DirectOptions dopt = {opt.max_factor_nnz, opt.pool, opt.progress, opt.ctx, opt.direct_reference};
+            bool too_big = false;
+            int bad = -1;
+            if (!direct_factor(&DF, &K, nn, m->xyz, adjp, adj, node_eqs, cm.neq_nodal, &dopt, &res->stats, &too_big, &bad, err, errlen)) {
+                if (too_big && opt.solver != SOLID_SOLVER_DIRECT) {
+                    direct = false; /* the automatic choice goes iterative */
+                    memset(&res->stats, 0, sizeof res->stats);
+                } else {
+                    size_t l = strlen(err);
+                    if (too_big) snprintf(err + l, errlen - l, "; use the iterative solver");
+                    else if (bad >= 0 && bad < neq) {
+                        int nd = cm.eq_node[bad];
+                        if (nd >= 0)
+                            snprintf(err + l, errlen - l, " [node %d, at %.4g %.4g %.4g m]", nd, m->xyz[3 * nd], m->xyz[3 * nd + 1], m->xyz[3 * nd + 2]);
+                        else
+                            snprintf(err + l, errlen - l, " [the shared displacement of coupling %d: nothing holds it]", bad - cm.neq_nodal);
+                    }
                     goto fail;
                 }
-                direct = false;
             }
         }
         if (direct) {
-            CholFactor F;
-            int bad = -1;
-            if (!chol_factor(&K, perm, &F, opt.progress, opt.ctx, &res->stats, &bad, err, errlen)) {
-                for (int nd = 0; nd < nn && bad >= 0; nd++)
-                    for (int k = 0; k < 3; k++)
-                        if (eq[3 * nd + k] == bad) {
-                            size_t l = strlen(err);
-                            snprintf(err + l, errlen - l, " [node %d, component %c, at %.4g %.4g %.4g m]", nd, "xyz"[k], m->xyz[3 * nd],
-                                     m->xyz[3 * nd + 1], m->xyz[3 * nd + 2]);
-                        }
-                goto fail;
-            }
-            chol_solve(&F, f, x);
-            chol_free(&F);
+            bool solved = direct_solve(&DF, f, x);
+            direct_free(&DF);
+            if (!solved) goto oom;
             res->stats.converged = true;
-        } else if (type == SOLID_ELEM_TET10) {
+        } else if (type == SOLID_ELEM_TET10 && opt.solver == SOLID_SOLVER_PCG && cmap_is_plain(&cm)) {
+            /* the two-level preconditioner below (its coarse space is built on plain x y z components, so a model with
+             * sliding, coupled or tied conditions goes to multigrid); multigrid took its place for auto (a 418 176-unknown
+             * TET10 cantilever to 1e-12: 25.4 s and 42 iterations here, 8.8 s and 37 with multigrid; amgtest --large vi) */
             if (!pmg_pcg(m, &K, eq, (const double (*)[6][6])D, f, x, &opt, &res->stats, err, errlen)) goto fail;
         } else {
             block_of = malloc((size_t)neq * sizeof(int));
             if (!block_of) goto oom;
-            int nb = 0;
-            for (int nd = 0; nd < nn; nd++) {
-                bool anyq = false;
-                for (int k = 0; k < 3; k++)
-                    if (eq[3 * nd + k] >= 0) block_of[eq[3 * nd + k]] = nb, anyq = true;
-                if (anyq) nb++;
-            }
-            PcgOptions po = {PRECOND_BLOCK_JACOBI, block_of, opt.pcg_tol, opt.pcg_max_iter, opt.pool, opt.progress, opt.ctx};
-            if (!pcg_solve(&K, f, x, &po, &res->stats, err, errlen)) goto fail;
+            cmap_blocks(&cm, block_of); /* the unknowns of a node form a block, a shared unknown its own */
+            /* multigrid on the nodes' blocks with the six rigid-body modes (those of the map's unknowns when there are sliding,
+             * coupled or tied conditions), unless block-Jacobi was asked for */
+            bool amg = opt.solver == SOLID_SOLVER_PCG_AMG || opt.solver == SOLID_SOLVER_AUTO || (opt.solver == SOLID_SOLVER_PCG && !cmap_is_plain(&cm));
+            double *B = !amg ? NULL : cmap_is_plain(&cm) ? amg_rigid_modes(neq, nn, m->xyz, eq) : cmap_rigid_modes(&cm, m->xyz);
+            if (amg && !B) goto oom;
+            unsigned char *dense = NULL; /* a coupled face's shared unknown spans the whole face (AmgOptions.dense) */
+            if (cm.ncouple > 0 && (dense = calloc((size_t)neq, 1)))
+                for (int k = 0; k < cm.ncouple; k++) dense[cm.couple_eq[k]] = 1;
+            AmgOptions ao = {.node_of = block_of, .nb = 6, .B = B, .pool = opt.pool, .dense = dense};
+            PcgOptions po = {amg ? PRECOND_AMG : PRECOND_BLOCK_JACOBI, block_of, opt.pcg_tol, opt.pcg_max_iter, opt.pool, opt.progress, opt.ctx, NULL, &ao};
+            bool solved = pcg_solve(&K, f, x, &po, &res->stats, err, errlen);
+            free(B), free(dense);
+            if (!solved) goto fail;
         }
         double *Ax = malloc((size_t)neq * sizeof(double));
         if (Ax) {
@@ -1090,12 +1250,13 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
             free(Ax);
         }
     }
-    for (int nd = 0; nd < nn; nd++)
-        for (int k = 0; k < 3; k++) {
-            int q = eq[3 * nd + k];
-            if (q >= 0) res->u[3 * nd + k] = x[q];
-            else if (L->fixed[3 * (size_t)nd + k] && L->fixed_value) res->u[3 * nd + k] = L->fixed_value[3 * (size_t)nd + k];
-        }
+    cmap_expand(&cm, x, res->u);
+    res->ncouple = cm.ncouple;
+    if (cm.ncouple) {
+        res->couple_w = malloc((size_t)cm.ncouple * sizeof(double));
+        if (!res->couple_w) goto oom;
+        for (int k = 0; k < cm.ncouple; k++) res->couple_w[k] = x[cm.couple_eq[k]];
+    }
     csr_free(&K);
     res->gp_strain = malloc((size_t)(ne ? ne : 1) * 6 * ng * sizeof(double));
     res->gp_stress = malloc((size_t)(ne ? ne : 1) * 6 * ng * sizeof(double));
@@ -1115,21 +1276,28 @@ bool tet_solid_solve(const HexModel *m, const SolidLoads *L, const SolidOptions 
         else trec_range(&sub, 0, cnt, nthreads - 1);
     }
     for (int t = 0; t < nthreads; t++) res->strain_energy += energy[t];
+    /* the force each condition exerts, and T^T r as the equilibrium residual at the unknowns (cmap_reactions) */
+    resid = malloc((size_t)(nn ? nn : 1) * 3 * sizeof(double));
+    rred = malloc((size_t)(neq ? neq : 1) * sizeof(double));
+    reported = malloc((size_t)(nn ? nn : 1) * 3);
+    if (!resid || !rred || !reported) goto oom;
+    for (size_t i = 0; i < 3 * (size_t)nn; i++) resid[i] = fint[i] - fext_full[i];
+    cmap_reactions(&cm, L->constraints, L->fixed, resid, reported, rred);
+    for (int k = 0; k < cm.ncouple; k++) rred[cm.couple_eq[k]] -= cm.couple_force[k]; /* the resultant applied to a shared unknown */
     double rfree = 0, aload = 0, rsum2 = 0;
+    for (int q = 0; q < neq; q++) rfree += rred[q] * rred[q];
     for (int nd = 0; nd < nn; nd++) {
         if (ncount[nd] > 0)
             for (int k = 0; k < 6; k++) res->node_stress[6 * nd + k] = nsum[6 * nd + k] / ncount[nd];
         for (int k = 0; k < 3; k++) {
-            double r = fint[3 * nd + k] - fext_full[3 * nd + k];
+            double r = resid[3 * nd + k];
             res->load_total[k] += fext_full[3 * nd + k];
             aload += fext_full[3 * nd + k] * fext_full[3 * nd + k];
-            if (used[nd] && L->fixed[3 * (size_t)nd + k]) {
+            if (used[nd] && reported[3 * nd + k]) {
                 res->reaction[3 * nd + k] = r;
                 res->reaction_total[k] += r;
                 rsum2 += r * r;
                 res->external_work += r * res->u[3 * nd + k];
-            } else if (used[nd]) {
-                rfree += r * r;
             }
             res->external_work += fext_full[3 * nd + k] * res->u[3 * nd + k];
         }
@@ -1145,8 +1313,10 @@ oom:
 fail:
     solid_result_free(res);
 done:
-    free(eq), free(color), free(order), free(cstart), free(elem_dofs), free(perm), free(block_of), free(adj), free(used), free(node_colors), free(D);
+    free(color), free(order), free(cstart), free(elem_dofs), free(block_of), free(adj), free(used), free(node_colors), free(D);
     free(f), free(fext_full), free(x), free(fint), free(nsum), free(ncount), free(energy), free(mindet), free(adjp);
+    free(wkeys), free(node_eqs), free(resid), free(rred), free(reported);
     csr_free(&K);
+    cmap_free(&cm);
     return ok;
 }

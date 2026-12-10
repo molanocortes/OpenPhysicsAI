@@ -43,6 +43,10 @@ void hex8_initial_strain_load(const double X[8][3], const double D[6][6], Hex8Fo
 void hex8_body_load(const double X[8][3], const double b[3], double fe[24]);
 /* consistent load of a uniform traction t (Pa) on face `face`; returns the face area and its outward unit normal */
 void hex8_face_load(const double X[8][3], int face, const double t[3], double fe[24], double *area, double normal[3]);
+/* a traction that varies over the face: fn gives t (Pa) at a point x of the face with unit normal n (ds x dt of the
+ * face's corner order), integrated by the same 2 x 2 Gauss rule as hex8_face_load */
+typedef void (*Hex8TractionFn)(void *ctx, const double x[3], const double n[3], double t[3]);
+void hex8_face_load_fn(const double X[8][3], int face, Hex8TractionFn fn, void *ctx, double fe[24]);
 double hex8_volume(const double X[8][3]);
 /* Jacobian determinant at each of the 8 Gauss points (unit weights) */
 void hex8_gauss_detj(const double X[8][3], double detj[8]);

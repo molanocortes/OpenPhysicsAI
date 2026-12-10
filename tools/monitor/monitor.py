@@ -412,6 +412,18 @@ def stream_cmd(cfg):
 
 
 def follow(node):
+    """follow_node, started again if it ever fails: one bad line once stopped the desktop's thread for good, and the
+    node showed "connecting" for days (2026-10-21)"""
+    while True:
+        try:
+            follow_node(node)
+        except Exception as e:
+            print("monitor: following %s failed (%r); again in 30 s" % (node.name, e), flush=True)
+            node.proc = None
+            time.sleep(30)
+
+
+def follow_node(node):
     """one SSH connection that follows the node's live lines; reconnects after a sleep, an outage or a restart"""
     wait = 5
     errlog = DATA / node.name / "stream.err"
@@ -428,7 +440,8 @@ def follow(node):
         errlog.parent.mkdir(parents=True, exist_ok=True)
         with open(errlog, "w") as err:
             p = subprocess.Popen(stream_cmd(node.cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                                 text=True, bufsize=1)
+                                 text=True, encoding="utf-8", errors="replace", bufsize=1)   # Windows' own messages
+                                                                                             # are not UTF-8
             node.proc, node.stream_started = p, time.time()
             p.stdin.write("exec tail -n 1800 -F %s 2>/dev/null\n" % LIVE)
             p.stdin.flush()
@@ -449,7 +462,7 @@ def follow(node):
                     threading.Thread(target=copy_history, args=(node,), daemon=True).start()
             p.wait()
         node.proc = None
-        why = remote.clean(errlog.read_text()) if errlog.exists() else ""
+        why = remote.clean(errlog.read_text(errors="replace")) if errlog.exists() else ""
         if node.state != "silent":
             node.set("offline", why[-240:] or "the connection closed")
         time.sleep(wait)
@@ -1447,6 +1460,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        # this machine's names only: a web page that points its own domain at 127.0.0.1 (DNS rebinding)
+        # sends that domain as Host, and must not read the process list and the nodes
+        name = re.sub(r"^\[([^\]]*)\].*$|:\d+$", r"\1", (self.headers.get("Host") or "").strip().lower())
+        if not (name in ("localhost", "127.0.0.1", "::1") or name.endswith(".localhost")):
+            return self.send(421, "unknown host\n", "text/plain")
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
@@ -1493,6 +1511,8 @@ def take_config():
                     n.set("offline", "this read-only copy does not follow the nodes")
             elif not n.planned:
                 threading.Thread(target=follow, args=(n,), daemon=True).start()
+        elif not n.planned:
+            n.cfg.update(c)  # an edited address (the node moved between Wi-Fi and cable) is used from the next connection
         nodes.append(n)
     if OPTS["mac"]:
         mac = old.get("mac") if old.get("mac") and old["mac"].local else mac_node()

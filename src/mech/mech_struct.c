@@ -985,7 +985,7 @@ static bool printed_solve_tet(const StaticModel *m, const MechStructSetup *s, co
     }
     HexModel hm = {m->nnodes, m->nelems, m->xyz, m->conn, m->elem_mat, nmat, mats, m->settings.formulation, NULL, .mat_D = matD,
                    .elem_type = m->elem_type};
-    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}};
+    SolidLoads L = {m->fixed, m->fixed_value, m->nodal_force, NULL, {m->gravity[0], m->gravity[1], m->gravity[2]}, &m->cset};
     int threads = cpu_perf_count();
     ThreadPool *pool = pool_create(threads > 0 ? threads : 1);
     SolidOptions opt = {m->settings.solver, m->settings.pcg_tol > 0 ? m->settings.pcg_tol : 1e-10, 0, 0, pool, NULL, NULL};
@@ -1003,6 +1003,11 @@ static bool printed_solve_hex(const StaticModel *m, const MechStructSetup *s, co
                               size_t codelen, char *err, size_t errlen) {
     size_t nn = (size_t)m->nnodes, ne = (size_t)m->nelems;
     *wf_out = NULL;
+    if (m->cset.nslide > 0 || m->cset.ncouple > 0 || m->cset.ntie > 0) { /* ortho_solve knows no constraint map (mech_static_printed_attach) */
+        snprintf(code, codelen, "UNSUPPORTED");
+        snprintf(err, errlen, "the printed-material model on voxels holds prescribed displacement components only, not sliding, coupled or cyclic conditions");
+        return false;
+    }
     double *force = malloc(3 * (nn ? nn : 1) * sizeof *force);
     if (!force) {
         snprintf(code, codelen, "RESOURCE_LIMIT");
@@ -1497,6 +1502,16 @@ bool mech_static_printed_attach(const Project *p, const JsonValue *mm, StaticRes
     if (r->model.elem_type == SOLID_ELEM_TET4) {
         op_fail(out, NV_ERR_INVALID_PARAMS, "mesh the part with voxels or with second-order tetrahedra (mesh_generate method tet, order 2)",
                 "the printed-material model is solved on voxels (hex8) or TET10, not on linear tetrahedra, which lock in bending");
+        return false;
+    }
+    /* the voxel path (ortho_solve) holds prescribed components only: a sliding, coupled or cyclic condition of the constraint
+     * map (GOALS.md G22 item 2) would be dropped without a word, so it is refused; the TET10 path carries them */
+    const CmapSet *cs = &r->model.cset;
+    if (r->model.elem_type == SOLID_ELEM_HEX8 && (cs->nslide > 0 || cs->ncouple > 0 || cs->ntie > 0)) {
+        op_fail(out, NV_ERR_UNSUPPORTED, "mesh the part with second-order tetrahedra (mesh_generate method tet, order 2), which carry them",
+                "the printed-material model on voxels holds prescribed displacement components only; this setup has %d sliding, %d coupled "
+                "and %d cyclic node conditions",
+                cs->nslide, cs->ncouple, cs->ntie);
         return false;
     }
     MechStructSetup *s = calloc(1, sizeof *s);

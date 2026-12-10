@@ -67,6 +67,9 @@ mkdir -p "$EX/geometry"
 cp "$ROOT/examples/bracket_comparison/study.json" "$ROOT/examples/bracket_comparison/README.md" "$ROOT/examples/bracket_comparison/make_geometry.py" "$EX/"
 cp "$ROOT"/examples/bracket_comparison/geometry/*.stl "$EX/geometry/"
 cp "$ROOT/tools/studyflow.py" "$ROOT/tools/mcptest.py" "$P/share/openphysicsai/tests/"
+# mcptest.py's Client comes from the Python package since 2026-11-07 (docs/python.md); it looks for it in ../python
+mkdir -p "$P/share/openphysicsai/python/openphysicsai"
+cp "$ROOT"/python/openphysicsai/*.py "$P/share/openphysicsai/python/openphysicsai/"
 cp "$ROOT/tools/ccx_crosscheck.py" "$P/share/openphysicsai/tools/"
 # the independent-user test kit: participant files only (the facilitator reference stays in the source tree)
 KIT="$P/share/openphysicsai/user-test-kit"

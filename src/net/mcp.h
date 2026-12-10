@@ -24,6 +24,10 @@ typedef struct McpBackend {
     void *ctx;
     const char *server_title;
     const char *instructions;
+    /* optional: why a tool that tools/list does not hold was asked for, in a few words ("served by --profile full; this
+     * server runs --profile design", "did you mean nozzle_flow?"); true when it wrote into out. The refusal stays the
+     * JSON-RPC error -32602 "Unknown tool: NAME", with this in brackets after it. */
+    bool (*explain_unknown)(void *ctx, const char *name, char *out, size_t cap);
 } McpBackend;
 
 typedef struct McpSession McpSession;

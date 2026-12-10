@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../fem/dense.h"
+#include "../fem/direct.h"
 
 /* Voigt index pairs: 11 22 33 12 23 31 */
 static const int VI[6] = {0, 1, 2, 0, 1, 2}, VJ[6] = {0, 1, 2, 1, 2, 0};
@@ -257,15 +258,13 @@ static const double *elem_R(const OrthoModel *m, int e) {
     return m->axes + 9 * (size_t)(m->axes_count > 1 ? e : 0);
 }
 
-bool ortho_factor(int nn, const double *xyz, const CsrMatrix *K, const int *eq, int neq, int64_t max_factor_nnz, SolveProgressFn progress, void *ctx,
-                  CholFactor *F, SolveStats *st, bool *too_big, char *err, size_t errlen) {
-    *too_big = false;
-    memset(F, 0, sizeof *F);
+/* the node graph of K's pattern (nodes that share a nonzero), for the nested-dissection orderings */
+static bool node_graph(int nn, const CsrMatrix *K, const int *eq, int neq, int64_t **adjp_out, int **adj_out, char *err, size_t errlen) {
     bool ok = false;
     int64_t *adjp = calloc((size_t)nn + 1, sizeof(int64_t));
-    int *perm = malloc((size_t)(neq ? neq : 1) * sizeof(int)), *eq_node = malloc((size_t)(neq ? neq : 1) * sizeof(int));
+    int *eq_node = malloc((size_t)(neq ? neq : 1) * sizeof(int));
     int *mark = malloc((size_t)(nn ? nn : 1) * sizeof(int)), *adj = NULL;
-    if (!adjp || !perm || !eq_node || !mark) {
+    if (!adjp || !eq_node || !mark) {
         snprintf(err, errlen, "out of memory ordering %d equations", neq);
         goto done;
     }
@@ -299,6 +298,26 @@ bool ortho_factor(int nn, const double *xyz, const CsrMatrix *K, const int *eq, 
             if (o != nd && mark[o] != nd) mark[o] = nd, adj[w++] = o;
         }
     }
+    ok = true;
+done:
+    free(eq_node), free(mark);
+    if (!ok) free(adjp), free(adj), adjp = NULL, adj = NULL;
+    *adjp_out = adjp, *adj_out = adj;
+    return ok;
+}
+
+bool ortho_factor(int nn, const double *xyz, const CsrMatrix *K, const int *eq, int neq, int64_t max_factor_nnz, SolveProgressFn progress, void *ctx,
+                  CholFactor *F, SolveStats *st, bool *too_big, char *err, size_t errlen) {
+    *too_big = false;
+    memset(F, 0, sizeof *F);
+    bool ok = false;
+    int64_t *adjp = NULL;
+    int *adj = NULL, *perm = malloc((size_t)(neq ? neq : 1) * sizeof(int));
+    if (!perm) {
+        snprintf(err, errlen, "out of memory ordering %d equations", neq);
+        goto done;
+    }
+    if (!node_graph(nn, K, eq, neq, &adjp, &adj, err, errlen)) goto done;
     if (!nested_dissection_order(nn, xyz, adjp, adj, eq, neq, perm, err, errlen)) goto done;
     int64_t fnnz = chol_symbolic_nnz(K, perm, err, errlen);
     int64_t limit = max_factor_nnz > 0 ? max_factor_nnz : 60000000;
@@ -319,29 +338,47 @@ bool ortho_factor(int nn, const double *xyz, const CsrMatrix *K, const int *eq, 
     }
     ok = true;
 done:
-    free(adjp), free(perm), free(eq_node), free(mark), free(adj);
+    free(adjp), free(perm), free(adj);
     return ok;
 }
 
-/* direct solve; *fallback when the factor is too big for the automatic choice */
-static bool direct_solve(const OrthoModel *m, CsrMatrix *K, const int *eq, int neq, const double *f, double *x, const SolidOptions *opt, SolveStats *st,
+/* direct solve (direct.h: since 2026-11-04 the supernodal Cholesky in the plane-cut ordering, or with
+ * opt->direct_reference the up-looking factor of ortho_factor's ordering); *fallback when the factor is too big for the
+ * automatic choice */
+static bool ortho_direct(const OrthoModel *m, CsrMatrix *K, const int *eq, int neq, const double *f, double *x, const SolidOptions *opt, SolveStats *st,
                          bool *fallback, char *err, size_t errlen) {
-    CholFactor F;
+    int64_t *adjp = NULL;
+    int *adj = NULL, bad = -1;
     bool too_big = false;
     *fallback = false;
-    if (!ortho_factor(m->nnodes, m->xyz, K, eq, neq, opt->max_factor_nnz, opt->progress, opt->ctx, &F, st, &too_big, err, errlen)) {
+    if (!node_graph(m->nnodes, K, eq, neq, &adjp, &adj, err, errlen)) return false;
+    DirectFactor F;
+    DirectOptions dopt = {opt->max_factor_nnz > 0 ? opt->max_factor_nnz : 60000000, opt->pool, opt->progress, opt->ctx, opt->direct_reference};
+    bool ok = direct_factor(&F, K, m->nnodes, m->xyz, adjp, adj, eq, neq, &dopt, st, &too_big, &bad, err, errlen);
+    free(adjp), free(adj);
+    if (!ok) {
         if (too_big && opt->solver != SOLID_SOLVER_DIRECT) {
+            memset(st, 0, sizeof *st);
             *fallback = true;
             return true;
         }
-        if (too_big) {
-            size_t l = strlen(err);
-            snprintf(err + l, errlen - l, "; use the iterative solver");
-        }
+        size_t l = strlen(err);
+        if (too_big) snprintf(err + l, errlen - l, "; use the iterative solver");
+        for (int nd = 0; bad >= 0 && nd < m->nnodes; nd++)
+            for (int k = 0; k < 3; k++)
+                if (eq[3 * nd + k] == bad) {
+                    l = strlen(err);
+                    snprintf(err + l, errlen - l, " [node %d, component %c, at %.4g %.4g %.4g m]", nd, "xyz"[k], m->xyz[3 * nd], m->xyz[3 * nd + 1],
+                             m->xyz[3 * nd + 2]);
+                }
         return false;
     }
-    chol_solve(&F, f, x);
-    chol_free(&F);
+    bool solved = direct_solve(&F, f, x);
+    direct_free(&F);
+    if (!solved) {
+        snprintf(err, errlen, "out of memory in the direct solve (%d equations)", neq);
+        return false;
+    }
     st->converged = true;
     return true;
 }
@@ -469,10 +506,8 @@ bool ortho_solve(const OrthoModel *m, const OrthoLoads *L, const SolidOptions *o
     if (!res->u || !x) goto oom;
     if (neq > 0) {
         bool direct = opt.solver == SOLID_SOLVER_DIRECT || (opt.solver == SOLID_SOLVER_AUTO && neq <= 250000), fallback = false;
-        if (direct && !direct_solve(m, &K, eq, neq, f, x, &opt, &res->stats, &fallback, err, errlen)) goto fail;
-        if (direct && !fallback)
-            snprintf(res->stats.method, sizeof res->stats.method, "sparse Cholesky (nested dissection)");
-        else {
+        if (direct && !ortho_direct(m, &K, eq, neq, f, x, &opt, &res->stats, &fallback, err, errlen)) goto fail;
+        if (!direct || fallback) { /* the direct path names its method itself (direct.h) */
             block_of = malloc((size_t)neq * sizeof(int));
             if (!block_of) goto oom;
             int nb = 0;

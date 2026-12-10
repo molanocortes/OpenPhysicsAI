@@ -176,7 +176,9 @@ secrets = [
     ("a Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
 ]
 names = r"(^|/)\.env($|\.)|\.(pem|key|p12|pfx|keystore|jks)$|(^|/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$|(^|/)\.netrc$|(^|/)credentials(\.json)?$"
-P = [(label, re.compile(rx, re.I)) for label, rx in privacy]
+# Windows names its default hosts in capitals (the word DESKTOP, a hyphen, seven capitals or digits); matched without regard to case, the pattern also caught
+# ordinary words such as desktop-cards in a page test (2026-12-10).
+P = [(label, re.compile(rx, 0 if label.startswith("a default Windows") else re.I)) for label, rx in privacy]
 S = [(label, re.compile(rx)) for label, rx in secrets]
 STRINGS = re.compile(rb"[\x20-\x7e]{6,}")  # the printable runs of a binary file, as strings(1) finds them
 files = [f for f in subprocess.run(["git", "-C", target, "ls-files", "-z"], capture_output=True, check=True).stdout.decode().split("\0") if f]

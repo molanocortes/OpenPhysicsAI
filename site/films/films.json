@@ -1,0 +1,1386 @@
+{
+ "about": "The films page of the website (site/films/index.html, served at /films/). One entry per film: what it shows, the solver, how that solver was checked (a link into the physics map) and the public film it was made from. tools/site_build.py renders the page from this file, publishing only the entries with \"show\": true and copying only their files; tools/site_films.py encodes the films and posters into site/films/media/ and writes each entry's \"made\" block. How to add one: site/README.md.",
+ "domains": [
+  {
+   "id": "flows",
+   "title": "Flows around bodies"
+  },
+  {
+   "id": "shocks",
+   "title": "Shocks and speed"
+  },
+  {
+   "id": "fire",
+   "title": "Fire and air"
+  },
+  {
+   "id": "water",
+   "title": "Water"
+  },
+  {
+   "id": "solids",
+   "title": "Solids that stretch and shatter"
+  },
+  {
+   "id": "heat",
+   "title": "Heat and energy"
+  },
+  {
+   "id": "printing",
+   "title": "Printing"
+  },
+  {
+   "id": "waves",
+   "title": "Sound, radar and fields"
+  },
+  {
+   "id": "space",
+   "title": "Space and spacetime"
+  }
+ ],
+ "reel": {
+  "alt": "Eight of the lab films in turn: a glass bottle shatters, a capsule at hypersonic speed, a wave breaks around a pier, a heart valve opens and closes, a fire in a room, a flag in the wind, radar meets an aircraft, light near a black hole",
+  "encode": {
+   "size": "1280x720",
+   "kbps": 1500,
+   "fps": 30,
+   "fade": 0.4,
+   "poster_at": 0
+  },
+  "clips": [
+   {
+    "film": "glass-bottle",
+    "label": "Glass shatters",
+    "from": 0.25,
+    "to": 0.85,
+    "start_s": 0
+   },
+   {
+    "film": "capsule-hypersonic",
+    "label": "A hypersonic capsule",
+    "from": 0.3,
+    "to": 0.9,
+    "start_s": 2.576
+   },
+   {
+    "film": "breaking-wave",
+    "label": "A wave breaks",
+    "from": 0.35,
+    "to": 0.95,
+    "start_s": 5.416
+   },
+   {
+    "film": "heart-valve",
+    "label": "A heart valve",
+    "from": 0.2,
+    "to": 0.75,
+    "start_s": 8.376
+   },
+   {
+    "film": "room-fire",
+    "label": "A fire in a room",
+    "from": 0.5,
+    "to": 0.85,
+    "start_s": 11.276
+   },
+   {
+    "film": "flag",
+    "label": "A flag in the wind",
+    "from": 0.3,
+    "to": 0.95,
+    "start_s": 14.264
+   },
+   {
+    "film": "radar-aircraft",
+    "label": "Radar on an aircraft",
+    "from": 0.3,
+    "to": 0.9,
+    "start_s": 17.036
+   },
+   {
+    "film": "black-hole",
+    "label": "A black hole",
+    "from": 0.0,
+    "to": 0.7,
+    "start_s": 19.876
+   }
+  ],
+  "made": {
+   "film": "site/films/media/reel.mp4",
+   "poster": "site/films/media/reel.jpg",
+   "bytes": 4172735,
+   "poster_bytes": 85243,
+   "width": 1280,
+   "height": 720,
+   "seconds": 23.236,
+   "start_s": 0,
+   "kbps": 1500,
+   "recipe_sha256": "19c790894449bbedf7a9a27987c27e8f8f4f7db8eb43e5590fc15e37b7f61b8f"
+  }
+ },
+ "films": [
+  {
+   "id": "cylinder-in-stream",
+   "show": true,
+   "domain": "flows",
+   "title": "A cylinder standing in a stream",
+   "line": "Horseshoe, tip and wake vortices at Reynolds number 1000, on the GPU.",
+   "alt": "A finite cylinder standing on the ground in a stream: horseshoe, tip and wake vortices",
+   "solver": "Lattice Boltzmann, 3D",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "tools/lbm3dtest.c, cases L1 to L5 on the CPU and the GPU engine"
+   },
+   "run": "examples/lab/cylinder_mounted_3d.json",
+   "source": "docs/media/lab/cylinder-mounted-3d-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/cylinder-in-stream.mp4",
+    "poster": "site/films/media/cylinder-in-stream.jpg",
+    "bytes": 337774,
+    "poster_bytes": 74993,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 554,
+    "source_sha256": "3b0679d539a48ca2baa0e7484ca06b196782c3518f188f14d012f0ee2aa15289",
+    "recipe_sha256": "9291465c1c813b9254f623c4193cb230cf480db2df72e40d9fc616d88af06769"
+   }
+  },
+  {
+   "id": "flag",
+   "show": true,
+   "domain": "flows",
+   "title": "A flag in the wind",
+   "line": "Cloth and air solved together: it flutters at 6.2 Hz, a Strouhal number of 0.27.",
+   "alt": "A cloth flag on a pole flutters in a wind of 6 m/s; vortices leave the pole and the flag's edges",
+   "solver": "Immersed boundary with the sheet solver",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "Couette flow through an immersed plane; Hasimoto's periodic spheres -3.79 %; momentum 0.002 %"
+   },
+   "run": "examples/lab/flag_3d.json",
+   "source": "docs/media/lab/flag-3d.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/flag.mp4",
+    "poster": "site/films/media/flag.jpg",
+    "bytes": 375533,
+    "poster_bytes": 99014,
+    "width": 934,
+    "height": 700,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 594,
+    "source_sha256": "42c4b5e84dd206c99002cbc8933bad48c8f8797a1a9ba1844e42919e12e491f8",
+    "recipe_sha256": "f8b951ef93265b877de052f6ab59404b792d9e47bd97d1da462e87e78031ca66"
+   }
+  },
+  {
+   "id": "heart-valve",
+   "show": true,
+   "domain": "flows",
+   "title": "A heart valve",
+   "line": "Three leaflets open, jet and close through a heartbeat, sealing by contact.",
+   "alt": "A three-leaflet valve in an aortic root with three sinuses opens as blood jets through it and closes into a Y-shaped seal",
+   "solver": "Immersed boundary with the sheet solver",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "Couette flow through an immersed plane; Hasimoto's periodic spheres -3.79 %; momentum 0.002 %"
+   },
+   "run": "examples/lab/heart_valve.json",
+   "source": "docs/media/lab/heart-valve.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/heart-valve.mp4",
+    "poster": "site/films/media/heart-valve.jpg",
+    "bytes": 268175,
+    "poster_bytes": 63258,
+    "width": 800,
+    "height": 600,
+    "seconds": 6,
+    "start_s": 3.5,
+    "kbps": 436,
+    "source_sha256": "e9d30778b24ad7a676f5326a1e8b6a793cc5b43bad029bec70bafabe7efd17cd",
+    "recipe_sha256": "88170aaf45697ce6509a0eb6c4b11b702d558c0bd7c0998b95594fa761cb2ef6"
+   }
+  },
+  {
+   "id": "karman-street",
+   "show": true,
+   "domain": "flows",
+   "title": "A cylinder sheds a Karman street",
+   "line": "Reynolds number 105, as in Taneda's photograph: St = 0.175 against Roshko's 0.169.",
+   "alt": "Dye released at the shoulders of a cylinder at Reynolds number 105 rolls up into the alternating vortices of a Karman street",
+   "solver": "Lattice Boltzmann, a section",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "the Schaefer-Turek benchmark (1996): drag +2.0 %, Strouhal number +0.2 %"
+   },
+   "run": "examples/lab/cylinder_re105.json",
+   "source": "docs/media/lab/cylinder-re105.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/karman-street.mp4",
+    "poster": "site/films/media/karman-street.jpg",
+    "bytes": 283052,
+    "poster_bytes": 63630,
+    "width": 800,
+    "height": 600,
+    "seconds": 6.1,
+    "start_s": 3.6,
+    "kbps": 436,
+    "source_sha256": "fbd5b99cf2d50cfef6c2b61491b4986be35733f1d66ad6d1207e859a1ff6bd08",
+    "recipe_sha256": "077d35faddcb41627c4bf9263f640c5401c578b3a448c961afe75d49996cc179"
+   }
+  },
+  {
+   "id": "wing-stall",
+   "show": true,
+   "domain": "flows",
+   "title": "A wing stalls",
+   "line": "A NACA 0012 at 20 degrees: the smoke separates over the whole wing.",
+   "alt": "At 20 degrees smoke leaves the upper surface of a NACA 0012 near the leading edge and rolls into large vortices: it has stalled",
+   "solver": "Lattice Boltzmann, a section",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "the Schaefer-Turek benchmark (1996): drag +2.0 %, Strouhal number +0.2 %"
+   },
+   "run": "examples/lab/naca0012_re5300_aoa20.json",
+   "source": "docs/media/lab/wing-20.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/wing-stall.mp4",
+    "poster": "site/films/media/wing-stall.jpg",
+    "bytes": 264730,
+    "poster_bytes": 31826,
+    "width": 640,
+    "height": 480,
+    "seconds": 6.1,
+    "start_s": 3.6,
+    "kbps": 350,
+    "source_sha256": "e264d0fd61bfedd328fec83cc3020113944b097b4c2944ead33e68785fca17e0",
+    "recipe_sha256": "9ad1c3862a7507d94d4bfd9f50e4d18a48ee82001b34ebbd4091bb5135f4531c"
+   }
+  },
+  {
+   "id": "sailplane",
+   "show": true,
+   "domain": "flows",
+   "title": "The wake of a sailplane",
+   "line": "Smoke tracers in the computed airflow of the app's real-time tunnel.",
+   "alt": "A smoke sheet of tracer particles flows over a sailplane and is torn into lanes behind its wing",
+   "solver": "Lattice Boltzmann, the tunnel",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "the Schaefer-Turek benchmark (1996): drag +2.0 %, Strouhal number +0.2 %"
+   },
+   "run": "tools/showcase/flow_film.py",
+   "source": "docs/media/showcase-flow.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/sailplane.mp4",
+    "poster": "site/films/media/sailplane.jpg",
+    "bytes": 273860,
+    "poster_bytes": 102110,
+    "width": 960,
+    "height": 720,
+    "seconds": 3.52,
+    "start_s": 2.08,
+    "kbps": 628,
+    "source_sha256": "a79d6f208ecdf057a74909ff445a1d3eb47a0eb820a83e159461d7500c66bce8",
+    "recipe_sha256": "c01d9f0fa8a4299bbc2f4ae5f62422e131279018f9c4f491afbf5a3eaf784f61"
+   }
+  },
+  {
+   "id": "capsule-hypersonic",
+   "show": true,
+   "domain": "shocks",
+   "title": "A capsule at hypersonic speed",
+   "line": "Its shock layer and wake in 3D, at its trim angle. Inviscid: re-entry heat is not modelled.",
+   "alt": "An Apollo-shaped capsule at its trim angle in a hypersonic stream: the bow shock and the wake in 3D",
+   "solver": "Finite-volume Euler, 3D",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "Sod's shock tube along x, cases E1 to E3; a 3D sound wave, second order"
+   },
+   "run": "examples/lab/capsule_3d.json",
+   "source": "docs/media/lab/capsule-3d-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/capsule-hypersonic.mp4",
+    "poster": "site/films/media/capsule-hypersonic.jpg",
+    "bytes": 321138,
+    "poster_bytes": 53375,
+    "width": 902,
+    "height": 676,
+    "seconds": 5.4,
+    "start_s": 3.15,
+    "kbps": 554,
+    "source_sha256": "1fc605da9741fd051a66b2809128f6bfe9d19f3b94e3b877dc69b7466ab2db54",
+    "recipe_sha256": "3c294767669f853eadd2414fd4dac712caf8cb6d8fc4fd41ffa1acf099f97174"
+   }
+  },
+  {
+   "id": "capsule-mach6",
+   "show": true,
+   "domain": "shocks",
+   "title": "A capsule at Mach 6",
+   "line": "The Mach number above the axis; below it, the mesh the solver chose for itself.",
+   "alt": "An Apollo-shaped capsule at Mach 6: above the axis the Mach number, below it the adaptive mesh, finest along the shock, the body and the wake",
+   "solver": "Adaptive-mesh Euler with cut cells",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "the exact shock tube (L1 density error 0.0012 at 512 cells); oblique shocks within 0.02 degrees; the Taylor-Maccoll cone -0.07 %"
+   },
+   "run": "examples/lab/capsule_mach6.json",
+   "source": "docs/media/lab/capsule-mach6.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/capsule-mach6.mp4",
+    "poster": "site/films/media/capsule-mach6.jpg",
+    "bytes": 258169,
+    "poster_bytes": 74944,
+    "width": 960,
+    "height": 720,
+    "seconds": 5.2,
+    "start_s": 3.12,
+    "kbps": 628,
+    "source_sha256": "f6e62096279976aeec02b31b3538bb3e1a1a9cbad68a94eb91988a907f4aa943",
+    "recipe_sha256": "7b6074253ff4cead4aef8131280d82a7a85fa495284ec629625b685be59d1a9e"
+   }
+  },
+  {
+   "id": "double-mach",
+   "show": true,
+   "domain": "shocks",
+   "title": "Double Mach reflection",
+   "line": "A Mach 10 shock on a 30 degree wedge: Woodward and Colella's benchmark.",
+   "alt": "Double Mach reflection: a Mach 10 shock runs up a 30 degree wedge; two triple points and the jet along the wall",
+   "solver": "Adaptive-mesh Euler with cut cells",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "the exact shock tube (L1 density error 0.0012 at 512 cells); oblique shocks within 0.02 degrees; the Taylor-Maccoll cone -0.07 %"
+   },
+   "run": "examples/lab/double_mach_reflection.json",
+   "source": "docs/media/lab/double-mach.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/double-mach.mp4",
+    "poster": "site/films/media/double-mach.jpg",
+    "bytes": 156007,
+    "poster_bytes": 58216,
+    "width": 960,
+    "height": 720,
+    "seconds": 3.76,
+    "start_s": 2.24,
+    "kbps": 628,
+    "source_sha256": "e99163679669cc85382815647dc14256f983b11589c2cdfadea62f8caa6051f5",
+    "recipe_sha256": "0fffc5dc21b31c72f399eadae47bcfb3ecf6bd16467be34def5abcebc9e5a498"
+   }
+  },
+  {
+   "id": "helium-shock",
+   "show": true,
+   "domain": "shocks",
+   "title": "A shock through helium",
+   "line": "Haas and Sturtevant's experiment (1987): the light gas rolls into two vortices.",
+   "alt": "A Mach 1.22 shock passes through a cylinder of helium, which rolls into a kidney shape with two vortices",
+   "solver": "Adaptive-mesh Euler, two gases",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "the exact shock tube (L1 density error 0.0012 at 512 cells); oblique shocks within 0.02 degrees; the Taylor-Maccoll cone -0.07 %"
+   },
+   "run": "examples/lab/shock_helium_cylinder.json",
+   "source": "docs/media/lab/helium-bubble.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/helium-shock.mp4",
+    "poster": "site/films/media/helium-shock.jpg",
+    "bytes": 114872,
+    "poster_bytes": 53802,
+    "width": 720,
+    "height": 540,
+    "seconds": 3.72,
+    "start_s": 2.16,
+    "kbps": 353,
+    "source_sha256": "12d50592e3b2e6b9c645a112965c1d312c363512914503ff189a5ee3d73cef4d",
+    "recipe_sha256": "db6237c8cb31aa325ddc69ca8145608b1fff47772aa126641ec7189350f92ad1"
+   }
+  },
+  {
+   "id": "bow-shock",
+   "show": true,
+   "domain": "shocks",
+   "title": "The bow shock ahead of a sphere",
+   "line": "A little faster than sound: the curved shock settles at its standoff distance.",
+   "alt": "A sphere a little faster than sound: a curved shock forms ahead of it and settles at its standoff distance",
+   "solver": "Adaptive-mesh Euler with cut cells",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "the exact shock tube (L1 density error 0.0012 at 512 cells); oblique shocks within 0.02 degrees; the Taylor-Maccoll cone -0.07 %"
+   },
+   "run": "flags/gas-sphere-bowshock/FLAG.md",
+   "source": "docs/media/lab/sphere-bowshock.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/bow-shock.mp4",
+    "poster": "site/films/media/bow-shock.jpg",
+    "bytes": 108675,
+    "poster_bytes": 36357,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 554,
+    "source_sha256": "204032c2d872566b5a274af97344eab85de037bb47045c9997f02d86c798ad41",
+    "recipe_sha256": "a13b6bacd3817aa1b2b606d4765286f083bbdde7ed128b7c7e91621cccbd3305"
+   }
+  },
+  {
+   "id": "nozzle",
+   "show": true,
+   "domain": "shocks",
+   "title": "A nozzle at 10 bar",
+   "line": "A cold-gas jet into still air: shock diamonds and the vortex rings of its start.",
+   "alt": "A cold-gas nozzle at 10 bar firing into still air: shock diamonds and starting vortex rings",
+   "solver": "Adaptive-mesh Euler with cut cells",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#shocks-and-high-speed-gas",
+    "says": "the exact shock tube (L1 density error 0.0012 at 512 cells); oblique shocks within 0.02 degrees; the Taylor-Maccoll cone -0.07 %"
+   },
+   "run": "examples/lab/thruster_nozzle.json",
+   "source": "docs/media/lab/thruster-nozzle.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/nozzle.mp4",
+    "poster": "site/films/media/nozzle.jpg",
+    "bytes": 223203,
+    "poster_bytes": 52613,
+    "width": 960,
+    "height": 720,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 628,
+    "source_sha256": "44e45a89bf57e1cb2cd1405825bff83eb84fc2b5a2ce6723db00f3d4c568c50a",
+    "recipe_sha256": "d702ce20ac7eb2367a9eb635198ce3038bdea3111587fb9fb00f3ab5c0ef82c5"
+   }
+  },
+  {
+   "id": "room-fire",
+   "show": true,
+   "domain": "fire",
+   "title": "A fire in a room",
+   "line": "250 kW of methane: the hot layer deepens and smoke pours out of the top of the door.",
+   "alt": "A 250 kW fire in a room seen through a section at the doorway: the hot layer under the ceiling, smoke leaving by the top of the door, fresh air entering below",
+   "solver": "Low-Mach LES after NIST's FDS",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "rooms: a square duct -0.60 %, the heated cube +1.24 %, the first law -0.41 %; fire: Heskestad's flame height -16.4 %, McCaffrey's plume still open"
+   },
+   "run": "examples/lab/room_fire_3d.json",
+   "source": "docs/media/lab/room-fire.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.75
+   },
+   "made": {
+    "film": "site/films/media/room-fire.mp4",
+    "poster": "site/films/media/room-fire.jpg",
+    "bytes": 414775,
+    "poster_bytes": 33195,
+    "width": 746,
+    "height": 560,
+    "seconds": 9.68,
+    "start_s": 7.2,
+    "kbps": 380,
+    "source_sha256": "54b4eca077e1c24e09d839426fe6a178a9d6edeaf7e91f545abec482e3aa7a72",
+    "recipe_sha256": "c258ca8218e2e9e76b406754dc2ec90c3848cbe5f9c48a8b411a6685143e4a1b"
+   }
+  },
+  {
+   "id": "methane-fire",
+   "show": true,
+   "domain": "fire",
+   "title": "A methane fire and its plume",
+   "line": "100 kW on a 0.3 m burner, set against Heskestad's flame height and McCaffrey's plume.",
+   "alt": "A 100 kW methane fire on a square burner: the flame sways and breaks up, and the hot plume rises above it",
+   "solver": "Low-Mach LES after NIST's FDS",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "rooms: a square duct -0.60 %, the heated cube +1.24 %, the first law -0.41 %; fire: Heskestad's flame height -16.4 %, McCaffrey's plume still open"
+   },
+   "run": "examples/lab/methane_fire.json",
+   "source": "docs/media/lab/fire.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/methane-fire.mp4",
+    "poster": "site/films/media/methane-fire.jpg",
+    "bytes": 406794,
+    "poster_bytes": 50454,
+    "width": 934,
+    "height": 700,
+    "seconds": 7.7,
+    "start_s": 4.6,
+    "kbps": 594,
+    "source_sha256": "bbba482095bdcd1f0e5ab2cbb20edd49510b731b88382cbb79113551e4a9c68e",
+    "recipe_sha256": "c5e3d270739cde61ff89a44bb53d329bb9b21d3dbca7fc6edd5c149e4905958d"
+   }
+  },
+  {
+   "id": "data-hall",
+   "show": true,
+   "domain": "fire",
+   "title": "A data hall",
+   "line": "Cold air rises through the floor tiles; the racks draw it in and blow it out hot.",
+   "alt": "A data hall: cold air rising through floor tiles into the aisle between two rows of racks, hot exhaust at their backs",
+   "solver": "Low-Mach LES after NIST's FDS",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "rooms: a square duct -0.60 %, the heated cube +1.24 %, the first law -0.41 %; fire: Heskestad's flame height -16.4 %, McCaffrey's plume still open"
+   },
+   "run": "examples/lab/data_centre_3d.json",
+   "source": "docs/media/lab/data-centre.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "Demonstration loads",
+   "made": {
+    "film": "site/films/media/data-hall.mp4",
+    "poster": "site/films/media/data-hall.jpg",
+    "bytes": 459897,
+    "poster_bytes": 52704,
+    "width": 746,
+    "height": 560,
+    "seconds": 9.68,
+    "start_s": 5.76,
+    "kbps": 380,
+    "source_sha256": "f388683daa39d2285793c27fc083afa0053714a84fd0c84058ba671ec23748ad",
+    "recipe_sha256": "98f55e14f01d7afebbe0492fe3582a9218b869dca1b346ce4b2474fa317bac32"
+   }
+  },
+  {
+   "id": "office",
+   "show": true,
+   "domain": "fire",
+   "title": "An office cooled from the ceiling",
+   "line": "Air at 17 C falls and spreads; plumes of people and computers rise through it.",
+   "alt": "An office in 3D: cold air falls from a ceiling diffuser and spreads over the floor while warm plumes rise from people and computers",
+   "solver": "Low-Mach LES after NIST's FDS",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "rooms: a square duct -0.60 %, the heated cube +1.24 %, the first law -0.41 %; fire: Heskestad's flame height -16.4 %, McCaffrey's plume still open"
+   },
+   "run": "examples/lab/office_hvac_3d.json",
+   "source": "docs/media/lab/office-hvac.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "Demonstration loads",
+   "made": {
+    "film": "site/films/media/office.mp4",
+    "poster": "site/films/media/office.jpg",
+    "bytes": 411515,
+    "poster_bytes": 39177,
+    "width": 746,
+    "height": 560,
+    "seconds": 9.68,
+    "start_s": 5.76,
+    "kbps": 380,
+    "source_sha256": "25d3efe456dceec534dc9408e4000f5f3242fde5b87383fce3bd85cb849a50a0",
+    "recipe_sha256": "d446809320b5d8bca6270b4c6858da28b680f5d251f6e7c40eea546525459766"
+   }
+  },
+  {
+   "id": "breaking-wave",
+   "show": true,
+   "domain": "water",
+   "title": "A wave breaks around a pier",
+   "line": "A solitary wave runs up a beach, steepens and breaks. SPH on the GPU.",
+   "alt": "A solitary wave runs up a sloping beach around a pier, steepens and breaks",
+   "solver": "Weakly compressible SPH",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "hydrostatic pressure 1.65 %; the first sloshing mode 0.21 %; the GPU's stillness case W1 is a recorded failure"
+   },
+   "run": "examples/lab/breaking_wave.json",
+   "source": "docs/media/lab/breaking-wave.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6,
+    "kbps": 650
+   },
+   "made": {
+    "film": "site/films/media/breaking-wave.mp4",
+    "poster": "site/films/media/breaking-wave.jpg",
+    "bytes": 460284,
+    "poster_bytes": 114802,
+    "width": 934,
+    "height": 700,
+    "seconds": 5.6,
+    "start_s": 3.36,
+    "kbps": 650,
+    "source_sha256": "ba15cca2259b46e89f2c7581519752625d19f4ebaf19e1944742175511137916",
+    "recipe_sha256": "b0fe33ebde76a429bda4043819a02538126f873be5015c3193107eb43c48de41"
+   }
+  },
+  {
+   "id": "dam-break",
+   "show": true,
+   "domain": "water",
+   "title": "A dam breaks",
+   "line": "A 0.4 m column of water collapses and its surge runs over a block.",
+   "alt": "A column of water collapses; the surge runs along the floor over a block, climbs the far wall and falls back",
+   "solver": "Weakly compressible SPH",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#fluids",
+    "says": "hydrostatic pressure 1.65 %; the first sloshing mode 0.21 %; the GPU's stillness case W1 is a recorded failure"
+   },
+   "run": "examples/lab/dam_break.json",
+   "source": "docs/media/lab/dam-break.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "Demonstration geometry",
+   "made": {
+    "film": "site/films/media/dam-break.mp4",
+    "poster": "site/films/media/dam-break.jpg",
+    "bytes": 175887,
+    "poster_bytes": 54237,
+    "width": 640,
+    "height": 480,
+    "seconds": 4.1,
+    "start_s": 2.4,
+    "kbps": 350,
+    "source_sha256": "0e9568606e8af40996796cfe3b6cba30dcfc18476850472bef2b1ca7568ff484",
+    "recipe_sha256": "a72bb27ac1f0bfa2b8676899e2b2c1602dc07cb62814b780332b8545fb5d6d6a"
+   }
+  },
+  {
+   "id": "glass-bottle",
+   "show": true,
+   "domain": "solids",
+   "title": "A glass bottle shatters",
+   "line": "Dropped 1.3 m onto concrete: cracks start, run and branch.",
+   "alt": "A glass bottle falls onto concrete: cracks run up from the edge of its base, branch round the body and the shoulder",
+   "solver": "Peridynamics",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "the elastic energy against the continuum, the fracture energy, a crack below the Rayleigh wave speed"
+   },
+   "run": "examples/lab/glass_bottle.json",
+   "source": "docs/media/lab/glass-bottle-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6,
+    "kbps": 650
+   },
+   "made": {
+    "film": "site/films/media/glass-bottle.mp4",
+    "poster": "site/films/media/glass-bottle.jpg",
+    "bytes": 407087,
+    "poster_bytes": 85222,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.96,
+    "start_s": 2.96,
+    "kbps": 650,
+    "source_sha256": "0876098ab1e8651768580e2a765947ef448a2e9b2792167189ac6d47de251a40",
+    "recipe_sha256": "feec4c1feba3c656da3c47501ca09ba3d6034b065abbd408d00d358e020a6c09"
+   }
+  },
+  {
+   "id": "rubber-sheet",
+   "show": true,
+   "domain": "solids",
+   "title": "Rubber drapes over a ball",
+   "line": "A 0.5 mm sheet stretches over the crown and pleats into folds nothing placed.",
+   "alt": "A 0.5 mm natural-rubber sheet falls onto a ball, stretches over the crown and pleats into radial folds",
+   "solver": "Neo-Hookean membranes with bending and contact",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "a balloon; Kirchhoff's clamped plate -0.95 %; contact"
+   },
+   "run": "examples/lab/rubber_sheet.json",
+   "source": "docs/media/lab/rubber-sheet.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/rubber-sheet.mp4",
+    "poster": "site/films/media/rubber-sheet.jpg",
+    "bytes": 434703,
+    "poster_bytes": 68583,
+    "width": 934,
+    "height": 700,
+    "seconds": 5.92,
+    "start_s": 3.52,
+    "kbps": 594,
+    "source_sha256": "1f3e3f262483263d4ff45df525146f7941d25ea6f915111a3920d5d9390a4627",
+    "recipe_sha256": "82e3af05e983af569f3c314f7f40afec0b06433e16f7174cd74741e6581cbc78"
+   }
+  },
+  {
+   "id": "taylor-anvil",
+   "show": true,
+   "domain": "solids",
+   "title": "The Taylor anvil test",
+   "line": "Copper at 190 m/s: its foot spreads to 1.9 times its diameter.",
+   "alt": "A copper cylinder strikes a rigid anvil at 190 m/s and its foot mushrooms; the mesh deforms with the metal",
+   "solver": "Explicit hexahedra, Johnson-Cook plasticity",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "the shock Hugoniot of copper +0.04 %; the Taylor test's energy 0.00 %; momentum to 4e-15"
+   },
+   "run": "examples/lab/taylor_copper.json",
+   "source": "docs/media/lab/taylor-copper.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/taylor-anvil.mp4",
+    "poster": "site/films/media/taylor-anvil.jpg",
+    "bytes": 166433,
+    "poster_bytes": 67602,
+    "width": 800,
+    "height": 600,
+    "seconds": 3.28,
+    "start_s": 1.92,
+    "kbps": 436,
+    "source_sha256": "8b8cfc872cd0362abba3aeeeaa0ad76997d0c9e857185d821026fa869df94eab",
+    "recipe_sha256": "ef90ec1f45b8cde6f69818e0d6c398209ea652591b449635346c8baa71724a74"
+   }
+  },
+  {
+   "id": "whipple-shield",
+   "show": true,
+   "domain": "solids",
+   "title": "A spacecraft shield",
+   "line": "A 3.2 mm aluminium sphere at 6.5 km/s breaks up on a 1 mm bumper.",
+   "alt": "A 3.2 mm aluminium sphere at 6.5 km/s shatters on a thin bumper into a cloud of fragments that sprays across a rear wall",
+   "solver": "SPH for solids",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "the shock Hugoniot; the Taylor test against the mesh solver"
+   },
+   "run": "examples/lab/whipple_shield.json",
+   "source": "docs/media/lab/whipple-shield.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "Demonstration geometry",
+   "made": {
+    "film": "site/films/media/whipple-shield.mp4",
+    "poster": "site/films/media/whipple-shield.jpg",
+    "bytes": 159487,
+    "poster_bytes": 59057,
+    "width": 720,
+    "height": 540,
+    "seconds": 3.72,
+    "start_s": 2.16,
+    "kbps": 353,
+    "source_sha256": "fa10ecedb2c93749b590162f721bf0b1b17edd3f17cf2859726b4143e30a4db4",
+    "recipe_sha256": "e1b480837c9de105821975a905adc6b491b9158d5ccf317c5cfe9fb0c517ff76"
+   }
+  },
+  {
+   "id": "crater",
+   "show": true,
+   "domain": "solids",
+   "title": "A laboratory crater",
+   "line": "The same sphere at 5 km/s: a bowl opens and a crown of jets rises.",
+   "alt": "A 3.2 mm aluminium sphere at 5 km/s strikes a thick aluminium block: a bowl opens and a crown of jets rises from its rim",
+   "solver": "SPH for solids",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "the shock Hugoniot; the Taylor test against the mesh solver"
+   },
+   "run": "examples/lab/crater_aluminium.json",
+   "source": "docs/media/lab/crater.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "Demonstration geometry",
+   "made": {
+    "film": "site/films/media/crater.mp4",
+    "poster": "site/films/media/crater.jpg",
+    "bytes": 165973,
+    "poster_bytes": 60092,
+    "width": 640,
+    "height": 480,
+    "seconds": 3.72,
+    "start_s": 2.16,
+    "kbps": 350,
+    "source_sha256": "ddfe2333a2f3f2baf6a159e7ab00ffd5f367fb23e97fa44efbfda488f668eb70",
+    "recipe_sha256": "eb3599010747d7fc825165088d763f3b8fb7d46d2d1438b1bf3fc471025fcbaf"
+   }
+  },
+  {
+   "id": "sphere-plate",
+   "show": false,
+   "domain": "solids",
+   "title": "A sphere through a plate",
+   "line": "Copper at 800 m/s through a 4 mm copper plate, seen from below.",
+   "alt": "Seen from below, a copper sphere at 800 m/s dishes a copper plate outwards and breaks through it",
+   "solver": "Explicit hexahedra, Johnson-Cook plasticity",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "the shock Hugoniot of copper +0.04 %; the Taylor test's energy 0.00 %; momentum to 4e-15"
+   },
+   "run": "examples/lab/sphere_plate.json",
+   "source": "docs/media/lab/sphere-plate.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "The erosion limit is assumed",
+   "made": {
+    "film": "site/films/media/sphere-plate.mp4",
+    "poster": "site/films/media/sphere-plate.jpg",
+    "bytes": 55602,
+    "poster_bytes": 28601,
+    "width": 800,
+    "height": 600,
+    "seconds": 3.28,
+    "start_s": 1.92,
+    "kbps": 436,
+    "source_sha256": "6b072d83c57c4ff2237bd1790d79b3c7362a5804c455fc31d16362f2c7645669",
+    "recipe_sha256": "04f0b823705c2ef4e6624b9b754e496f05e1f2cd6e7cc60eaf4882ae49420ef1"
+   }
+  },
+  {
+   "id": "battery-module",
+   "show": true,
+   "domain": "heat",
+   "title": "A battery module under load",
+   "line": "Twelve cells at 2C, each its own Doyle-Fuller-Newman model; the poorly welded one ends hottest.",
+   "alt": "Twelve cylindrical lithium-ion cells on a cold plate warm from the top during a fast discharge; one warms most",
+   "solver": "Doyle-Fuller-Newman cells, 3D conduction",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#heat-melting-and-energy",
+    "says": "Crank's diffusion in a sphere; lithium and charge conserved to 1e-14; the heat identity; the cell's capacity +1.5 %"
+   },
+   "run": "examples/lab/battery_module.json",
+   "source": "docs/media/lab/battery-module.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/battery-module.mp4",
+    "poster": "site/films/media/battery-module.jpg",
+    "bytes": 316013,
+    "poster_bytes": 56701,
+    "width": 746,
+    "height": 560,
+    "seconds": 6.36,
+    "start_s": 3.72,
+    "kbps": 380,
+    "source_sha256": "74c39829976abc7916726288e0f85de9aa627ba213de4d6c36837446af3e4af3",
+    "recipe_sha256": "f1f2e245f83d2200cb896be3186110e7d84b2e0d95e97db3c090e2637e743935"
+   }
+  },
+  {
+   "id": "induction-hardening",
+   "show": true,
+   "domain": "heat",
+   "title": "Induction hardening",
+   "line": "Eddy currents at 30 kHz crowd into a gear's surface and heat its teeth first.",
+   "alt": "A steel gear inside a ring coil heats at its teeth first",
+   "solver": "Edge finite elements on MFEM",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "the torque within 3 % of the 2D solver; the skin effect, cases I1 to I3"
+   },
+   "run": "examples/lab/induction_gear.json",
+   "source": "docs/media/lab/induction-gear-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/induction-hardening.mp4",
+    "poster": "site/films/media/induction-hardening.jpg",
+    "bytes": 347237,
+    "poster_bytes": 92210,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 554,
+    "source_sha256": "6699b14f033f5709bce4f598f55ac218702d199575c1ffcd92bdd390967699cb",
+    "recipe_sha256": "d7bcdaa882c76fadd09eda9d88b02c3f35d74b2c6f2c1da287059b2cf6b588ec"
+   }
+  },
+  {
+   "id": "heat-sink",
+   "show": true,
+   "domain": "heat",
+   "title": "A heat sink warms up",
+   "line": "20 W into a printed steel sink for 300 s, then it cools in the air.",
+   "alt": "A finned heat sink seen from below: a heated pad glows, heat spreads into the fins, then fades",
+   "solver": "Thermal finite elements",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#heat-melting-and-energy",
+    "says": "tools/thermtest.c, tools/tsteptest.c, tools/advtest.c, tools/orchtest.c"
+   },
+   "run": "tools/showcase/heat_sink.py",
+   "source": "docs/media/showcase-heat.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/heat-sink.mp4",
+    "poster": "site/films/media/heat-sink.jpg",
+    "bytes": 119246,
+    "poster_bytes": 34040,
+    "width": 960,
+    "height": 720,
+    "seconds": 7.56,
+    "start_s": 4.4,
+    "kbps": 628,
+    "source_sha256": "95ad38e5421573a01b10757a188cc8ad08bed3478db1e65b93ce41bbda278249",
+    "recipe_sha256": "19fb28aa1116dd205e19afcd15ff58a221c50a0e36db7f1e48f67c5f5b2cb50b"
+   }
+  },
+  {
+   "id": "motor-heats",
+   "show": true,
+   "domain": "heat",
+   "title": "A motor spins up and heats",
+   "line": "The rotor settles at 3211 rpm; over 90 minutes the windings heat.",
+   "alt": "The cross-section of a permanent-magnet motor: flux lines turn with the rotor, then the windings glow with heat",
+   "solver": "Magnetostatics with the rotor's motion, a section",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "tools/mgtest.c, cases M1 to M7"
+   },
+   "run": "examples/lab/pm_motor_drive.json",
+   "source": "docs/media/lab/motor-heats.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/motor-heats.mp4",
+    "poster": "site/films/media/motor-heats.jpg",
+    "bytes": 440927,
+    "poster_bytes": 51212,
+    "width": 640,
+    "height": 480,
+    "seconds": 10,
+    "start_s": 5.9,
+    "kbps": 350,
+    "source_sha256": "038a0b1650a7d40af1c142ac9a3188069d373aa7b457515a5c9c648097eb87fd",
+    "recipe_sha256": "c37725ffb87b0254ab6b3cc09234a5deb7ca398b84726576faa7bfbc911adfce"
+   }
+  },
+  {
+   "id": "drone-print",
+   "show": true,
+   "domain": "printing",
+   "title": "A drone frame, 3D printed",
+   "line": "Layer by layer in PLA, with the stress it keeps as it cools, then released from the bed.",
+   "alt": "A drone frame is 3D printed in PLA layer by layer, coloured by the stress it keeps as it cools, then released from the bed",
+   "solver": "The FFF print process",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#solids",
+    "says": "tools/mechtest.c"
+   },
+   "run": "tools/showcase/print_film.py",
+   "source": "docs/media/showcase-polymer-print.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.92
+   },
+   "made": {
+    "film": "site/films/media/drone-print.mp4",
+    "poster": "site/films/media/drone-print.jpg",
+    "bytes": 210716,
+    "poster_bytes": 52708,
+    "width": 960,
+    "height": 720,
+    "seconds": 6.17,
+    "start_s": 5.62,
+    "kbps": 628,
+    "source_sha256": "546ebf0079c647d728559e1ed8deda06cc3b76038ca6c9f653246835d914208b",
+    "recipe_sha256": "6bd3679426fc1375ba4bc50f77fe469829a9397cd370fa61f557e6146988d5cc"
+   }
+  },
+  {
+   "id": "laser-tracks",
+   "show": true,
+   "domain": "printing",
+   "title": "Three laser tracks",
+   "line": "200 W at 0.8 m/s melts three tracks into 316L, each remelting the edge of the last.",
+   "alt": "A 200 W laser melts three tracks side by side into a 316L plate",
+   "solver": "Enthalpy method with melt-pool flow",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#heat-melting-and-energy",
+    "says": "Rosenthal's moving source +0.86 %; Neumann's solidification -0.001 %; the thermocapillary return flow 0.19 %"
+   },
+   "run": "examples/lab/laser_tracks.json",
+   "source": "docs/media/lab/laser-tracks.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/laser-tracks.mp4",
+    "poster": "site/films/media/laser-tracks.jpg",
+    "bytes": 337534,
+    "poster_bytes": 60812,
+    "width": 934,
+    "height": 700,
+    "seconds": 5.6,
+    "start_s": 3.36,
+    "kbps": 594,
+    "source_sha256": "2b83c329b7a7e8ef15aa4cd6afbb2d1e3409f068b9447bd6556f50cdb9e8099c",
+    "recipe_sha256": "3b02213789bd4b5bf90c0f22a741689d59d064c138b261612c9ba23b16696730"
+   }
+  },
+  {
+   "id": "melt-pool",
+   "show": true,
+   "domain": "printing",
+   "title": "Marangoni flow in a melt pool",
+   "line": "The molten surface is pulled outward at metres per second; the pool grows wide and shallow.",
+   "alt": "A laser crosses a steel plate; the melt pool, stirred by its surface, grows wide and shallow",
+   "solver": "Enthalpy method with melt-pool flow",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#heat-melting-and-energy",
+    "says": "Rosenthal's moving source +0.86 %; Neumann's solidification -0.001 %; the thermocapillary return flow 0.19 %"
+   },
+   "run": "examples/lab/melt_pool_flow.json",
+   "source": "docs/media/lab/melt-pool-flow.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/melt-pool.mp4",
+    "poster": "site/films/media/melt-pool.jpg",
+    "bytes": 127329,
+    "poster_bytes": 36352,
+    "width": 746,
+    "height": 560,
+    "seconds": 4.6,
+    "start_s": 2.7,
+    "kbps": 380,
+    "source_sha256": "80a2059c27675d4bd256dd81bf482699c991eaa59f230113d404acbc12bcb8bd",
+    "recipe_sha256": "bd58524fb152d9e8468e9e1e4e2baf27596a05635608b1bc3461b4d06191a492"
+   }
+  },
+  {
+   "id": "concert-hall",
+   "show": true,
+   "domain": "waves",
+   "title": "Sound in a concert hall",
+   "line": "A pulse from the stage spreads over 480 seats: the wave equation on 5.9 million nodes.",
+   "alt": "A sound pulse from the stage of a shoebox concert hall spreads over 480 seats and reflects from the ceiling and walls",
+   "solver": "Wave equation, finite differences in time",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "the modes of a rectangular room 0.01 %; reflection from an impedance wall; reverberation time 8.7 % from Eyring"
+   },
+   "run": "examples/lab/shoebox_hall.json",
+   "source": "docs/media/lab/shoebox-hall.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/concert-hall.mp4",
+    "poster": "site/films/media/concert-hall.jpg",
+    "bytes": 225340,
+    "poster_bytes": 85348,
+    "width": 800,
+    "height": 600,
+    "seconds": 3.68,
+    "start_s": 2.16,
+    "kbps": 436,
+    "source_sha256": "b5bf5af02a4f4bfbc9e09b12c936a165dbe2ac619ff582bc8deafa9d3cdb1cb8",
+    "recipe_sha256": "ed80eae10d6e18f14620177479652b16451f49b8e562a6821984f2df1590d31a"
+   }
+  },
+  {
+   "id": "radar-aircraft",
+   "show": true,
+   "domain": "waves",
+   "title": "Radar meets an aircraft",
+   "line": "A 300 MHz pulse sweeps over an aircraft 15 m long: Maxwell's equations in 3D.",
+   "alt": "A radar pulse at 300 MHz sweeps over an aircraft 15 m long and scatters from it",
+   "solver": "Maxwell's equations on Yee's grid",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "a resonant cavity -0.016 %; Mie scattering by a dielectric sphere -0.9 %"
+   },
+   "run": "examples/lab/radar_aircraft.json",
+   "source": "docs/media/lab/radar-aircraft-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/radar-aircraft.mp4",
+    "poster": "site/films/media/radar-aircraft.jpg",
+    "bytes": 356400,
+    "poster_bytes": 64093,
+    "width": 902,
+    "height": 676,
+    "seconds": 5.4,
+    "start_s": 3.15,
+    "kbps": 554,
+    "source_sha256": "8fdb715d7c9615b3c94c2227e325b4a1f5327494b83c42cb0a885ceaa61f55b0",
+    "recipe_sha256": "46de9f3c7ec68818ec6c5d47d6069b4038d15d0e189265bda637f47fd2288b64"
+   }
+  },
+  {
+   "id": "radar-lens",
+   "show": true,
+   "domain": "waves",
+   "title": "A radar pulse, a sphere and a lens",
+   "line": "A 3 GHz pulse is shadowed by a metal sphere and bent by a plastic-like cylinder.",
+   "alt": "A radar pulse casts a shadow behind a metal sphere, bends through a dielectric cylinder and scatters back",
+   "solver": "Maxwell's equations on Yee's grid",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "a resonant cavity -0.016 %; Mie scattering by a dielectric sphere -0.9 %"
+   },
+   "run": "examples/lab/radar_pulse.json",
+   "source": "docs/media/lab/radar-pulse.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/radar-lens.mp4",
+    "poster": "site/films/media/radar-lens.jpg",
+    "bytes": 249683,
+    "poster_bytes": 57918,
+    "width": 800,
+    "height": 600,
+    "seconds": 5.28,
+    "start_s": 3.12,
+    "kbps": 436,
+    "source_sha256": "b4e8ea78b84fcbda8c4d868e294e9e12b19e9029a58abe953acee2edf7bdc8e3",
+    "recipe_sha256": "576374c976a8c975d722f9b005c6588317d623a829f1b4bdae42bf02d5116aea"
+   }
+  },
+  {
+   "id": "motor-3d",
+   "show": true,
+   "domain": "waves",
+   "title": "An electric motor in 3D",
+   "line": "Its field by edge finite elements, the torque from the air gap, the rotor spinning up.",
+   "alt": "An electric motor cut open in 3D: stator iron coloured by flux density, copper end windings, north and south magnets, the rotor spinning up",
+   "solver": "Edge finite elements on MFEM",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#waves-and-fields",
+    "says": "the torque within 3 % of the 2D solver; the skin effect, cases I1 to I3"
+   },
+   "run": "examples/lab/pm_motor_3d_drive.json",
+   "source": "docs/media/lab/motor-3d-view.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/motor-3d.mp4",
+    "poster": "site/films/media/motor-3d.jpg",
+    "bytes": 343209,
+    "poster_bytes": 65111,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 554,
+    "source_sha256": "8caf096a2b912cdb7396055de0c2e06ff364b00c4993477b3cecd5b5be56ad1f",
+    "recipe_sha256": "8b258c550c2ea4af26ddd0002f8a68a818686387cf51097c42ed103572191c4d"
+   }
+  },
+  {
+   "id": "black-hole",
+   "show": true,
+   "domain": "space",
+   "title": "Light near a black hole",
+   "line": "Every pixel a ray traced through the curved spacetime of a non-rotating hole.",
+   "alt": "A black hole with a thin disk of glowing gas: the far side of the disk bent over the top of the shadow, the underside as a ring below",
+   "solver": "Null geodesics of the Schwarzschild metric",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#gravity-and-spacetime",
+    "says": "the photon sphere to 2e-13; an orbiting emitter's redshift to 1.5e-11"
+   },
+   "run": "examples/lab/black_hole.json",
+   "source": "docs/media/lab/black-hole.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/black-hole.mp4",
+    "poster": "site/films/media/black-hole.jpg",
+    "bytes": 217357,
+    "poster_bytes": 35805,
+    "width": 720,
+    "height": 540,
+    "seconds": 4.8,
+    "start_s": 2.88,
+    "kbps": 353,
+    "source_sha256": "36dd2591b50a89a9fac4e2a4682c7149ca2bd45b8b822538a6730cf33ec3b928",
+    "recipe_sha256": "9af8a234e1512e18f33eb4d77d3b5ae845e5b10b266c3bb850239ce125957def"
+   }
+  },
+  {
+   "id": "apophis",
+   "show": true,
+   "domain": "space",
+   "title": "Apophis passes the Earth",
+   "line": "13 April 2029, closest at 38 011.4 km from the Earth's centre; JPL's own solution says 38 011.5 km.",
+   "alt": "Seen from the Earth, the asteroid Apophis approaches, swings past at 38 000 km and leaves, bent by the Earth's gravity, while the Moon moves along its orbit",
+   "solver": "N-body, implicit Runge-Kutta",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#gravity-and-spacetime",
+    "says": "Kepler's closed form 5.6e-10; Mercury's perihelion, 42.98 arcseconds a century; 10 000 years of Jupiter and Saturn"
+   },
+   "run": "examples/lab/apophis_flyby.json",
+   "source": "docs/media/lab/apophis-flyby.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "note": "A comparison with another model, not a measurement",
+   "made": {
+    "film": "site/films/media/apophis.mp4",
+    "poster": "site/films/media/apophis.jpg",
+    "bytes": 111478,
+    "poster_bytes": 31704,
+    "width": 960,
+    "height": 720,
+    "seconds": 6.37,
+    "start_s": 3.78,
+    "kbps": 628,
+    "source_sha256": "da7288d30d6a6c99fb5f039d4145a186ab28704a84c62a967f42fa2d6e132df7",
+    "recipe_sha256": "c359c767f6c4b973aaf250925584353bafb1184acb1b456d2e0664d9395362a9"
+   }
+  },
+  {
+   "id": "planets",
+   "show": true,
+   "domain": "space",
+   "title": "Where the planets will be",
+   "line": "Mercury, Venus, the Earth and Mars circle the Sun, their orbits traced by the solver.",
+   "alt": "Mercury, Venus, the Earth and Mars circle the Sun, their orbits traced by the solver",
+   "solver": "N-body, implicit Runge-Kutta",
+   "checked": {
+    "href": "docs/map/PHYSICS.md#gravity-and-spacetime",
+    "says": "Kepler's closed form 5.6e-10; Mercury's perihelion, 42.98 arcseconds a century; 10 000 years of Jupiter and Saturn"
+   },
+   "run": "flags/orbit-planets-2020/FLAG.md",
+   "source": "docs/media/lab/planets.gif",
+   "encode": {
+    "aspect": "4:3",
+    "max_width": 960,
+    "poster_at": 0.6
+   },
+   "made": {
+    "film": "site/films/media/planets.mp4",
+    "poster": "site/films/media/planets.jpg",
+    "bytes": 277917,
+    "poster_bytes": 43687,
+    "width": 902,
+    "height": 676,
+    "seconds": 4.88,
+    "start_s": 2.88,
+    "kbps": 554,
+    "source_sha256": "628eb10c23c3ffef839f3d55c53a43017a53a8eda4737c58991bd3b4f05574fd",
+    "recipe_sha256": "5b4d81909fae4a71ecb2c9f72d3b5aa9c6fb26c9e66b74b7b892de7f5f92ee9d"
+   }
+  }
+ ]
+}

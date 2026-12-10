@@ -1,6 +1,8 @@
-/* jobs.c - job queue with a single worker thread */
+/* jobs.c - job queue with a single worker thread; each job whose run directory is named after it keeps a record there
+ * (job.json) and holds the directory's lock while it is queued or running (runindex.h) */
 #include "jobs.h"
 #include "../core/paths.h"
+#include "runindex.h"
 
 #include <errno.h>
 #include <math.h>
@@ -37,6 +39,9 @@ struct Job {
     JsonValue *warnings;
     JsonValue *error_details;
     JsonValue *checkpoint_info;
+    bool recorded;  /* the run directory is named after the job: job.json is kept up to date there */
+    int lock_fd;    /* the run directory's lock while queued or running, -1 otherwise */
+    bool from_disk; /* registered by jobs_attach: the job ran in an earlier session or another process */
 };
 
 struct JobManager {
@@ -80,6 +85,7 @@ JobManager *jobs_create(void) {
 }
 
 static void free_job(Job *j) {
+    runrec_unlock(j->lock_fd);
     if (j->data && j->free_data) j->free_data(j->data);
     json_free(j->error_details);
     json_free(j->checkpoint_info);
@@ -99,6 +105,47 @@ static Job *find_locked(JobManager *jm, const char *id) {
     for (int i = 0; id && i < jm->n; i++)
         if (!strcmp(jm->jobs[i]->id, id)) return jm->jobs[i];
     return NULL;
+}
+
+/* job.json: what another process (or a later session) learns about this job; written while the manager is locked, so
+ * the records of one job are written in the order of its states. The final record is written before the lock is
+ * released, which is what lets a reader tell a finished job from an interrupted one. */
+static void record_locked(Job *j) {
+    if (!j->recorded) return;
+    JsonValue *r = json_object();
+    json_set_string(r, "format", "openphysicsai-job-record");
+    json_set_int(r, "format_version", 1);
+    json_set_string(r, "job_id", j->id);
+    json_set_string(r, "kind", j->kind);
+    json_set_string(r, "label", j->label);
+    json_set_string(r, "state", job_state_name(j->state));
+    json_set_string(r, "created", j->created);
+    if (j->started[0]) json_set_string(r, "started", j->started);
+    if (j->finished[0]) json_set_string(r, "finished", j->finished);
+    if (j->spec_hash[0]) json_set_string(r, "spec_hash", j->spec_hash);
+    JsonValue *pr = json_set_object(r, "project");
+    json_set_string(pr, "id", j->project_id);
+    json_set_string(pr, "name", j->project_name);
+    json_set_int(pr, "revision", (long long)j->project_revision);
+    if (j->state == JOB_FAILED || j->state == JOB_CANCELLED || j->state == JOB_PAUSED) {
+        JsonValue *er = json_set_object(r, "error");
+        json_set_string(er, "code", j->error_code);
+        json_set_string(er, "message", j->error);
+    }
+    json_set_int(r, "pid", (long long)getpid());
+    char now[32];
+    utc_now(now, sizeof now);
+    json_set_string(r, "updated", now);
+    if (!runrec_write(j->run_dir, r) && j->warnings)
+        json_push(j->warnings, json_string("the job record (job.json) could not be written to the run directory: other sessions cannot see this job's state"));
+    json_free(r);
+}
+
+/* a final state: record it, then let other processes see that no process owns the run any more */
+static void finish_record_locked(Job *j) {
+    record_locked(j);
+    runrec_unlock(j->lock_fd);
+    j->lock_fd = -1;
 }
 
 /* result data stays in memory for the newest few succeeded jobs only */
@@ -149,6 +196,7 @@ static void *worker_main(void *arg) {
         utc_now(next->started, sizeof next->started);
         snprintf(next->stage, sizeof next->stage, "starting");
         next->pins++;
+        record_locked(next);
         pthread_cond_broadcast(&jm->changed);
         pthread_mutex_unlock(&jm->mtx);
 
@@ -171,7 +219,8 @@ static void *worker_main(void *arg) {
         } else if (atomic_load(&next->cancel)) {
             next->state = JOB_CANCELLED;
             snprintf(next->error_code, sizeof next->error_code, "CANCELLED");
-            snprintf(next->error, sizeof next->error, "cancelled on request%s%s", err[0] ? ": " : "", err);
+            snprintf(next->error, sizeof next->error, "%s%s%s", jm->stop ? "cancelled: the process shut down while the job ran" : "cancelled on request",
+                     err[0] ? ": " : "", err);
             snprintf(next->stage, sizeof next->stage, "cancelled");
         } else {
             next->state = JOB_FAILED;
@@ -179,6 +228,7 @@ static void *worker_main(void *arg) {
             snprintf(next->error, sizeof next->error, "%s", err[0] ? err : "the job failed without a message");
             snprintf(next->stage, sizeof next->stage, "failed");
         }
+        finish_record_locked(next);
         if (next->state != JOB_SUCCEEDED) release_data_locked(next);
         apply_data_policy_locked(jm);
         pthread_cond_broadcast(&jm->changed);
@@ -194,7 +244,13 @@ void jobs_destroy(JobManager *jm) {
     for (int i = 0; i < jm->n; i++) {
         Job *j = jm->jobs[i];
         atomic_store(&j->cancel, true);
-        if (j->state == JOB_QUEUED) j->state = JOB_CANCELLED;
+        if (j->state == JOB_QUEUED) {
+            j->state = JOB_CANCELLED;
+            snprintf(j->error_code, sizeof j->error_code, "CANCELLED");
+            snprintf(j->error, sizeof j->error, "cancelled before it started: the server shut down");
+            utc_now(j->finished, sizeof j->finished);
+            finish_record_locked(j);
+        }
     }
     pthread_cond_broadcast(&jm->work);
     pthread_cond_broadcast(&jm->changed);
@@ -231,6 +287,21 @@ bool jobs_submit(JobManager *jm, const JobSpec *s, char *err, size_t errlen) {
         return false;
     }
     j->jm = jm;
+    j->lock_fd = -1;
+    /* a run directory named after its job is owned by this process from here until the job ends; one that another live
+     * process owns is refused, one whose lock cannot be made at all runs without a record (and says so) */
+    char record_problem[600] = "";
+    if (runrec_is_job_dir(s->run_dir, s->id)) {
+        bool elsewhere = false;
+        j->lock_fd = runrec_lock(s->run_dir, &elsewhere, record_problem, sizeof record_problem);
+        if (elsewhere) {
+            snprintf(err, errlen, "%s", record_problem);
+            if (s->free_data && s->data) s->free_data(s->data);
+            free(j);
+            return false;
+        }
+        j->recorded = j->lock_fd >= 0;
+    }
     snprintf(j->id, sizeof j->id, "%s", s->id ? s->id : "");
     snprintf(j->kind, sizeof j->kind, "%s", s->kind ? s->kind : "");
     snprintf(j->label, sizeof j->label, "%s", s->label ? s->label : "");
@@ -249,6 +320,11 @@ bool jobs_submit(JobManager *jm, const JobSpec *s, char *err, size_t errlen) {
     utc_now(j->created, sizeof j->created);
     snprintf(j->stage, sizeof j->stage, "queued");
     j->warnings = json_array();
+    if (record_problem[0] && !j->recorded) {
+        char w[800];
+        snprintf(w, sizeof w, "no job record is kept in the run directory, so other sessions cannot follow this job: %s", record_problem);
+        json_push(j->warnings, json_string(w));
+    }
     pthread_mutex_lock(&jm->mtx);
     const char *why = NULL;
     if (!j->id[0] || find_locked(jm, j->id)) why = "duplicate or empty job id";
@@ -270,6 +346,7 @@ bool jobs_submit(JobManager *jm, const JobSpec *s, char *err, size_t errlen) {
     }
     j->seq = ++jm->seq;
     jm->jobs[jm->n++] = j;
+    record_locked(j);
     pthread_cond_signal(&jm->work);
     pthread_mutex_unlock(&jm->mtx);
     return true;
@@ -338,15 +415,16 @@ static JsonValue *job_json_locked(Job *j, bool full) {
     if (j->started[0]) json_set_string(o, "started", j->started);
     if (j->finished[0]) json_set_string(o, "finished", j->finished);
     if (j->t_started > 0) json_set_number(o, "elapsed_s", round(((j->t_finished > 0 ? j->t_finished : mono_now()) - j->t_started) * 1000) / 1000);
-    if (!full) return o;
-    if (j->run_dir[0]) json_set_string(o, "run_directory", j->run_dir);
     if (j->spec_hash[0]) json_set_string(o, "spec_hash", j->spec_hash);
+    if (j->run_dir[0]) json_set_string(o, "run_directory", j->run_dir);
+    json_set_string(o, "source", j->from_disk ? "run directory: results loaded in this session" : "this session");
     if (j->project_id[0]) {
         JsonValue *pr = json_set_object(o, "project");
         json_set_string(pr, "id", j->project_id);
         json_set_string(pr, "name", j->project_name);
         json_set_int(pr, "revision", (long long)j->project_revision);
     }
+    if (!full) return o;
     json_set_bool(o, "cancel_requested", atomic_load(&j->cancel));
     if (j->checkpoint_info) json_set(o, "checkpoint", json_clone(j->checkpoint_info));
     if (j->state == JOB_FAILED || j->state == JOB_CANCELLED || j->state == JOB_PAUSED) {
@@ -404,6 +482,7 @@ bool jobs_cancel(JobManager *jm, const char *id, JobState *state) {
         snprintf(j->error, sizeof j->error, "cancelled before it started");
         snprintf(j->stage, sizeof j->stage, "cancelled");
         utc_now(j->finished, sizeof j->finished);
+        finish_record_locked(j);
         release_data_locked(j);
         pthread_cond_broadcast(&jm->changed);
     } else if (j->state == JOB_RUNNING) {
@@ -453,6 +532,8 @@ void *jobs_attach(JobManager *jm, const char *id, const char *kind, const char *
         j->state = JOB_SUCCEEDED;
         j->progress = 1;
         snprintf(j->stage, sizeof j->stage, "loaded from the run directory");
+        j->lock_fd = -1;
+        j->from_disk = true;
         atomic_init(&j->cancel, false);
         utc_now(j->created, sizeof j->created);
         j->warnings = json_array();

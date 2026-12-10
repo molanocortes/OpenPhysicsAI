@@ -40,6 +40,14 @@ static void buf_name(Buf *b, const char *s) {
 }
 
 /* ---- writer ---- */
+static int g_frame_limit; /* tools/labrun.c --frames N: a writer stops accepting frames after N (0 = no limit) */
+static bool g_limit_hit;
+void lab_set_frame_limit(int n) {
+    g_frame_limit = n > 0 ? n : 0;
+    g_limit_hit = false;
+}
+bool lab_frame_limit_hit(void) { return g_limit_hit; }
+
 struct LabWriter {
     FILE *fp;
     Buf frame;
@@ -154,6 +162,11 @@ void lab_field_d(LabWriter *w, const char *name, int location, size_t count, con
 
 bool lab_frame_end(LabWriter *w) {
     if (!w->in_frame) return false;
+    if (g_frame_limit > 0 && w->frames >= g_frame_limit) { /* a checking run asked for N frames and has them: stop the solver */
+        w->in_frame = false;
+        g_limit_hit = true;
+        return false;
+    }
     close_part(w);
     w->in_frame = false;
     if (w->frame.bad) {
@@ -175,7 +188,7 @@ int lab_frames_written(const LabWriter *w) { return w->frames; }
 
 bool lab_close(LabWriter *w) {
     if (!w) return false;
-    bool ok = !w->failed;
+    bool ok = !w->failed; /* (a frame refused by the limit above is not a write error: lab_frame_limit_hit says so) */
     if (fclose(w->fp) != 0) ok = false;
     free(w->frame.p);
     free(w);

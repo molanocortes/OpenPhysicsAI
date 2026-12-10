@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- openphysics-queue as a LaunchAgent of one user (docs/queue.md). A template: tools/queue/install.sh replaces the
+     @...@ fields and installs it into ~/Library/LaunchAgents, on the owner's word only.
+     KeepAlive restarts the daemon when it dies (not after a clean stop); the jobs live on under their own supervisors
+     in sessions of their own, and AbandonProcessGroup keeps launchd from touching anything that was ever in the
+     daemon's group. ProcessType Standard: Background would throttle the jobs the daemon starts. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.openphysicsai.queue</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@OPENPHYSICS_QUEUE@</string>
+        <string>--state-dir</string>
+        <string>@STATE_DIR@</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>@PATH@</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>@STATE_DIR@/daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>@STATE_DIR@/daemon.log</string>
+</dict>
+</plist>

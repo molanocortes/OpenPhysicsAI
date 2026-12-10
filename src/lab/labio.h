@@ -78,6 +78,10 @@ void lab_field_d(LabWriter *w, const char *name, int location, size_t count, con
 bool lab_frame_end(LabWriter *w); /* false on a write error (disk full); the file keeps the frames before */
 bool lab_close(LabWriter *w);     /* false if any write failed */
 int lab_frames_written(const LabWriter *w);
+/* a checking run (tools/labrun.c --frames N): after N frames a writer refuses the next one, so that a solver which stops
+ * on a failed write returns early; lab_frame_limit_hit() tells that apart from a disk error. Off (0) by default. */
+void lab_set_frame_limit(int n);
+bool lab_frame_limit_hit(void);
 
 /* ---- reading ---- */
 typedef struct LabFile LabFile;

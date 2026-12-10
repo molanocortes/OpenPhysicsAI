@@ -59,6 +59,14 @@ over the interface nodes, is written to the result: the largest nodal force and 
 load the part releases when they go. Its resultant is zero whenever the part stands on its supports only (the
 eigenstrain loads the part by itself), which is the check, not the quantity.
 
+**Amendment, 2026-10-09: the tear-off on an adaptive mesh.** There the supports also act on the part through the
+hanging-node constraints: those of the part's coarse elements standing on fine supports, and those of coarse supports
+under fine part elements, which leave with the supports. The tear-off now includes the forces of the constraints that
+leave with them, and the part's nodes include the hanging nodes on its coarse elements' faces; before, its resultant on
+an adaptive mesh was not zero even when the part stood on its supports alone (804 to 5 120 N on a private design study's nozzle spike).
+S9 now holds on an adaptive mesh too ([lpbf-build.md section 14](lpbf-build.md#14-the-release-on-an-adaptive-mesh-2026-10-09),
+V12d). The largest nodal force and the sum of magnitudes are nodal quantities: they depend on the mesh, as on any mesh.
+
 ## 4. Verification cases and criteria (registered before the code)
 
 | id | case | criterion |
@@ -183,3 +191,182 @@ supported face), measured here against a real measurement instead of another mod
 millionth of the solid's isotropic matrix beside it. Parallel walls carry nothing across their gaps and nothing in two
 of the three shear modes, and an element whose matrix is singular has no stiffness to condense; the build refused to
 assemble before it.
+
+## 6. Will the supports fail: a wall-stress index (2026-11-07)
+
+Written before the code (the improvement wave's `lpbf-followups` package, survey candidate
+`metal-printing-support-failure-check`, with the skeptic's corrections).
+
+**Why.** A support that cracks during the build, or tears off the part at removal, is a common reason an LPBF build
+fails, and commercial tools warn about it. The supports here are homogenised: their stress is a macroscopic stress,
+reported only as a peak (`peak_von_mises_gauss_point_supports`), and the yield check was moved to the part when a
+2150 MPa support peak made it meaningless (fleet report). The macroscopic stress is not the stress in the walls, and
+nothing told an agent whether the walls hold.
+
+**Which supports, and which mode.** Typed supports (`block`, `thin_wall`, `cone`, `tree`, `lattice`) and `explicit`
+ones: every one of them is built with its own orthotropic matrix and is elastic (section 2: no yield, the stiffness
+scale ignored), so its stress is not capped and an index can be read from it. The `homogeneous` type has no geometry,
+so no load-bearing area: the index is not computed and the result says why (with plasticity its yield is already scaled
+by the fraction, section 2, and an index on top would count the same thing twice). A `relative_density` below 1 is not
+computed either: no source gives the strength of a porous support material.
+
+**The index.** For a support band, `a_z` is its unit cell's load-bearing horizontal area fraction: over the cell's
+voxel layers, the smallest sum of the solid fractions of the voxels that carry load (the pieces the stiffness solve
+keeps), over the cell's area. For block walls of thickness t on pitch s it is 1 - (1 - t/s)^2; for an explicit support
+it is 1. The wall stress estimate of a support element is sigma_zz / a_z, sigma_zz the mean of its eight Gauss-point
+values, tension and compression apart. The index is |sigma_zz| / a_z over the strength S. S is the yield strength of the
+material assigned to the body across the layers (Z, `yield_strength_across_layers_pa`, lpbf-build.md section 22) when
+the material states it, because a support wall carries its load along the build direction; else the material's
+`yield_strength_pa`; else the plasticity's yield strength given with its source; else the index is not computed and
+the result says so. Yield, not tensile strength: the index says where the support stops being elastic, and an elastic
+support stress above it is not a number to trust beyond that point.
+
+**When.** After every layer, the stress relief and the cut while the supports stand (during the build), and at removal:
+over the interface elements (support elements directly below a part element) just before the support removal, the
+tear-off index (the forces the supports exert on the part there are the interface elements' internal forces).
+
+**The result**, `supports.failure`: `computed` (or `why` not); the strength with its source and what it is; the
+largest index, its tension and compression parts with their wall stresses, the element, its centre, its band and when
+(layer, stage); the first state at which the index passed 1, or that it never did; the tear-off index at removal and its
+element; per listed band its `a_z` (also as `area_fraction_z` in the band listing) and its largest index; a label from
+F3 and F5 below; what is not covered (stress concentrations below the voxel size, at tooth tips and wall crossings;
+thermal cracking; fatigue under the recoater; buckling of thin walls in compression; a homogenised support's pitch,
+S5b and S10). A `SUPPORT_MAY_FAIL` warning when the largest index is above 1.
+
+**Verification, criteria fixed before the first run** (`mechtest --support-failure`, also part of
+`mechtest --printing`; F4 over MCP in `tools/lpbfflow.py --supports`):
+
+| id | case | criterion |
+|---|---|---|
+| F1 | the unit cells, voxels that resolve the walls | `a_z` of block walls 0.5 mm on a 2 mm pitch at 8 and 16 voxels per pitch equals 1 - (1 - t/s)^2 = 0.4375 to 1e-9; thin walls t / s = 0.25 to 1e-9; the tooth band of those thin walls with contact fraction 0.5 (teeth resolved), 0.5 t / s to 1e-9; an all-solid cell 1 to 1e-12; the homogeneous type 0 (not computed) |
+| F2 | each type's cell solved explicitly under a macroscopic uniaxial sigma_zz (the macroscopic strain C^-1 sigma, applied as the homogenisation applies it) | the mean sigma_zz over the load-bearing voxels of the narrowest horizontal section equals sigma_zz / a_z within 2 %, for block, thin_wall, cone (a slab), tree (a slab), lattice and the block's tooth band |
+| F3 | independent solution: the slab of S5b (12 x 4 x 2 mm, 4 mm above the plate, 0.25 mm voxels and layers, block walls 0.5 mm on 2 mm), the walls meshed explicitly against the homogenised block, built with the eigenstrain (-1e-3, -2e-3, -1e-2), E 70 GPa, nu 0.33 | at the end of the build, over the unit-cell columns of the support and its voxel layers, the largest tensile and the largest compressive section-mean wall stress: the homogenised (the section's mean sigma_zz over a_z) within 15 % of the explicit (the walls' force over their area). If either fails, the label says that the homogenised index is not a usable number at this pitch, as S5 and S6 rule, and the tolerance is not widened |
+| F4 | through the operation: a slab on block supports, 1 mm voxels, two user materials alike except their yield (200 and 400 MPa) | every index of the 400 MPa build is half the 200 MPa build's within 1e-12 relative and every other number of `results` is identical; the largest index equals its recomputation from the element stresses of `results.nvt` at the stored times before the removal, the listed band's `a_z` and the strength, within 1e-12 relative; `SUPPORT_MAY_FAIL` present exactly when the largest index is above 1; not computed, with the reason named, for the homogeneous type, for `relative_density` 0.8 and for a material with no yield and no plasticity |
+| F5 | plausibility (the skeptic's correction 3): the slab of F3 homogenised, in the library's IN718 (`in718_lpbf`, its elastic constants at 20 degC and its yield across the layers) with the library's calibrated tensor `in718_ammt_amb2022_bridge` | the largest index during the build is below 1. If it is not, the index is labelled an elastic upper bound in every result and this section says so |
+
+### Results, 2026-11-07
+
+Run on the development Mac (Apple M2, 8 GB, clang -O2 without fast-math, through the improvement wave's limiter at
+background priority; the Surface node was offline and nothing here waits for it). The first run of
+`./build/mechtest --support-failure` passed 9 and failed 1: F5's check, as first written, tested only its first clause
+(the index below 1). It was then made to test the criterion as registered, below 1 or else the label, and the label
+was set from the outcome; in `./build/mechtest --printing`, which runs the same ten checks, all 149 pass.
+`python3 tools/lpbfflow.py --supports` passed 47, 0 failed.
+
+| ID | Measured | Result |
+|---|---|---|
+| F1 | block walls 0.5 mm on 2 mm: `a_z` 0.437500000000 at 8 and at 16 voxels per pitch, against 1 - (1 - t/s)^2 = 0.4375; thin walls 0.250000000000; their tooth band (contact 0.5) 0.125000000000; an all-solid cell 1.000000000000; the homogeneous type 0 | pass |
+| F2 | the narrowest section's mean wall stress against sigma_zz / a_z: block -9.4e-13, thin wall +2.4e-14, cone slab (a_z 0.205) +6.6e-13, tree slab (0.0989) +2.7e-12, lattice (0.1332) +4.5e-12, the block's tooth band (0.2344) -1.3e-12. These agree to rounding because a periodic cell's force through any horizontal section is its macroscopic sigma_zz times the cell's area: F2 checks the cell's equilibrium and the definition of a_z against the stresses the cell's own solve finds, not how the stress spreads over a wall (F3 does) | pass |
+| F3 | the slab of S5b at the end of the build, the largest section-mean wall stress over the unit-cell columns and voxel layers of the support: tension 77.38 MPa homogenised against 74.28 MPa in the explicit walls (+4.2 %), compression 41.86 against 40.53 MPa (+3.3 %). Not a criterion: at the element level the largest \|sigma_zz\| / a_z during the build is 675.09 MPa homogenised and 500.24 MPa in the explicit walls, at the corners where the walls meet the plate. 70 s homogenised, 219 s explicit | pass |
+| F4 | `lpbf_build_run` on a 12 x 4 x 2 mm slab 4 mm above the plate on block supports (0.5 mm walls, 2 mm pitch), 1 mm voxels: at 200 MPa the largest index 0.83970044 (167.94 MPa in tension, 90.56 MPa in compression), at 400 MPa 0.41985022, every index (largest, tension, compression, tear-off, the band's) half within 1e-12; every other number of `results` identical apart from `results.checks`, the build's own yield check, which reports each material's yield; the largest index recomputed from `mech_stress_element` of `results.nvt` over the 6 stored times before the removal, `a_z` 0.4375 and the strength: 0.8397004438733385 against 0.8397004438733385; no `SUPPORT_MAY_FAIL` in either build, both indices being below 1; tear-off index 0.3686 over the 48 interface elements. Not computed, with the reason named: the homogeneous type ("has no geometry"), `relative_density` 0.8 ("no source gives the strength of a porous support material"), a material with no yield and no plasticity ("no strength is known"). Every build labels the index `elastic_upper_bound` (F5) | pass |
+| F5 | the slab of F3 homogenised in `in718_lpbf` (E 185.5 GPa, nu 0.294, yield across the layers 632 MPa) with `in718_ammt_amb2022_bridge` (-0.005327 in each direction): the largest wall stress during the build 7031.5 MPa, index 11.13; 262 s | **first clause not met**: the index is above 1 on a plausible case, so by F5's own clause every result labels it an elastic upper bound |
+
+**Added after F4's first run (2026-11-07), not a criterion changed.** Both F4 builds came out below 1, so the first run
+never raised `SUPPORT_MAY_FAIL`. A third build of the same slab at 100 MPa was added to `tools/lpbfflow.py --supports`:
+its largest index 1.6794008877 is twice the 200 MPa build's within 1e-12, it raises `SUPPORT_MAY_FAIL` once ("reaches
+167.9 MPa in tension ... 1.68 times the strength 100 MPa"), and `first_exceeded` names layer 4 of 6 at an index of
+1.153. It passed on its first run.
+
+**What the label means.** F3 was met: on the S5b slab, the homogenised section-mean wall stress agrees with explicit
+walls within 4.2 %, so at this pitch the index is a usable estimate of the mean stress in a wall section. F5 was not:
+with a calibrated IN718 strain the elastic supports carry 7 GPa, eleven times the Z yield, because nothing caps their
+stress. `results.supports.failure.label` is therefore `elastic_upper_bound`, with the reason in `label_reason`, and
+`SUPPORT_MAY_FAIL` says so too. Below 1 the supports stay elastic by this estimate. Above 1 they would yield or crack
+there, and the number does not say by how much: a real support yields and sheds load, which this model does not do.
+Stress concentrations below the voxel size, thermal cracking, fatigue under the recoater and buckling of thin walls
+are not covered (`not_covered`).
+
+A picture can be drawn from `MECHTEST_SUPPORT_FAILURE_OUT=FILE ./build/mechtest --support-failure` (or
+`--printing`), which appends every section-mean wall stress of F3 and F5 as CSV (case, unit-cell column, voxel layer,
+height, MPa); it is not a check.
+
+### After the review (2026-11-07), written before the code it changes
+
+A review of this section found that the index was not what its label said, and five smaller gaps. What changes and
+the checks it adds are fixed here before any of it is built or run. Nothing above is rewritten; each change says why.
+
+**1. The label, amended.** F5's else-branch labelled the index an elastic upper bound. It is not a bound on the wall
+stress: the index takes sigma_zz alone, and a support wall also carries the transverse shear (tau_yz, tau_zx) that the
+part's in-plane shrinkage puts into the supports. The review rebuilt F4's 200 MPa slab and read `mech_stress_element`
+of its `results.nvt`: in the element of the largest index (macroscopic sigma_zz 73.47 MPa, 167.94 MPa over a_z),
+tau_yz is 15.2 MPa and tau_zx -16.3 MPa. Carried by the walls parallel to each shear (t / s = 0.25 of the cell, the
+reviewer's estimate), that is about 65 MPa of wall shear, and a wall von Mises near sqrt(167.9^2 + 3 x 65^2) = 202 MPa
+against the 200 MPa strength, where the index says 0.84. Leaving out a stress component can only lower the estimate,
+so an index below 1 does not show that the walls stay elastic. Amended 2026-11-07: the label is
+`elastic_sigma_zz_estimate` (it was `elastic_upper_bound`). `label_reason` says that the supports are elastic (no
+yield caps their stress), that the index takes sigma_zz alone and leaves out the transverse shear and the multiaxial
+state of a wall, so it is not a bound and below 1 does not show the walls stay elastic, and that above 1 the normal
+stress alone exceeds the strength there. `not_covered` lists the transverse shear and the multiaxial state, and
+`SUPPORT_MAY_FAIL` no longer calls the index an upper bound. F5's first clause and its outcome (11.13, not met) are
+unchanged; only the name its else-branch gives the index changes. A wall estimate that includes the shears (von Mises
+of sigma_zz / a_z and of each shear over the area of the walls that carry it, from the unit cell) would need its own
+verification against the explicit walls of F3, and is open work.
+
+**2. An element maximum, not a section mean.** The reported index (largest, tension, compression, the first state past
+1, tear-off, per band) is a maximum over single support elements. F3's criterion compares section means over unit-cell
+columns (+4.2 %); at the element level the same run found 675.09 MPa homogenised against 500.24 MPa in the explicit
+walls (+35 %), at the corners where the walls meet the plate. `label_reason` and `definition` say so, and no longer
+cite the 4.2 % for the reported number. Those corners are a stress singularity, so the element maximum may grow as the
+voxels shrink: `tools/lpbfflow.py --supports-voxels` builds F4's 200 MPa slab at 1, 0.5 and 0.25 mm voxels and
+layers and prints the largest index, the tension part and the tear-off index of each. It is an observation, with no
+criterion, and is not part of `--supports` or of the full flow.
+
+**3. Each element's band, and the shear left out.** The result description above registered, for the tension and
+compression parts, "the element, its centre, its band and when"; the band was not written. From this review the
+tension and compression parts, `first_exceeded` and `at_removal` carry their element's band: `band` (its place in
+`bands`, or a text saying it is not among the listed bands), its depth below the part (`band_depth_below_part_mm`, or
+`band_depth` for the bulk column) and `area_fraction_z` (the a_z its wall stress was divided by). The tension and
+compression parts also carry `transverse_shear_mpa`: sqrt(tau_yz^2 + tau_zx^2) of the element's macroscopic stress
+(the mean of its eight Gauss points) at the same state, the part the index leaves out (item 1). It is a readout of the
+macroscopic stress, not a wall stress.
+
+**4. Checks added or tightened** (`tools/lpbfflow.py --supports`, except F5):
+
+| id | case | criterion |
+|---|---|---|
+| F4, tightened | as F4 | "every other number of `results` identical" is compared with only `results.checks.yield.yield_strength_mpa` (each material's own yield, an input) left out, and in `results.supports.failure` only the indices (compared as halves) and `strength.value_mpa`: every other number of `results.checks` and of `results.supports.failure` (wall stresses, elements, centres, bands, a_z, transverse shears, interface elements, states) is identical. The first run left out the whole of `results.checks` and every key of `failure` beyond the indices; the result row says so, and this is its dated amendment (2026-11-07) |
+| F4, the label as amended | every computed build of F4 | `label` is `elastic_sigma_zz_estimate`; `label_reason` names F5 and the transverse shear and says the index is not a bound; `not_covered` names the transverse shear |
+| F4f | the 200 MPa build of F4 | for the side (tension or compression) with the larger index: at its `element`, the stored time of `results.nvt` before the removal at which \|sigma_zz\| / a_z over the strength, from `mech_stress_element`, equals its index within 1e-12 relative exists, and there sqrt(tau_yz^2 + tau_zx^2) equals its `transverse_shear_mpa` within 1e-12 relative (plus 1e-9 MPa); its `area_fraction_z` equals `bands[0].area_fraction_z` (0.4375), its `band` is 0 and its `band_depth` names the bulk column; the other side and `at_removal` carry `band` and `area_fraction_z` too |
+| F4g | explicit supports through the operation: the slab of F4 on three posts 1 mm wide across its 4 mm depth (x 0 to 1, 5 to 6 and 11 to 12 mm, z 0 to 4 mm), one body standing on the plate, the posts an `explicit` support region (centroids below z 4 mm), the 200 MPa material, removed | `failure.computed` true; every listed band's `area_fraction_z` exactly 1; the largest index equals its recomputation from `mech_stress_element` of `results.nvt` at the stored times before the removal, a_z 1 and 200 MPa, within 1e-12 relative; `at_removal` over 12 interface elements (the posts' top elements) |
+| F5, a guard | `mechtest --support-failure` | F5's line checked "below 1, or else the label", and the label is a constant, so it passed whatever the index was, NaN included. From this review it reports F5's first clause as an observation and checks a regression guard, not a criterion: the index finite and within 1e-3 relative of the recorded 11.126 (7031.5 MPa over 632 MPa). The label in every result is checked through the operation (F4). F5's criterion and its outcome are unchanged |
+
+**5. Where it runs.** `mechtest` without a flag runs `--support-failure` too, so `make test-fast`, and the nightly
+Linux run of it, carry F1 to F3 and F5 (about nine minutes on this Mac); docs/release/GATES.md records it.
+
+### Results of the review, 2026-11-07
+
+Run on the development Mac through the improvement wave's limiter at background priority, with the code of the commit
+that follows the criteria above (the criteria were committed first). `python3 tools/lpbfflow.py --supports` passed
+57, 0 failed; `./build/mechtest --support-failure` passed 10, 0 failed (331 s).
+
+| ID | Measured | Result |
+|---|---|---|
+| F4, tightened | the 200 and 400 MPa builds: every number of `results`, `results.checks` and `results.supports.failure` included, identical but `checks.yield.yield_strength_mpa` and the indices, which are half within 1e-12 as before (largest 0.8397004438733385 and 0.41985022193666927) | pass |
+| F4, the label as amended | the 100, 200 and 400 MPa builds label the index `elastic_sigma_zz_estimate`; `label_reason` names F5 and the transverse shear and says the index is not a bound; `not_covered` names the transverse shear | pass |
+| F4f | the 200 MPa build: the tension part (index 0.8397, above compression's 0.4528) names element 107; at stored time 5 of `results.nvt` its \|sigma_zz\| / a_z over 200 MPa equals the index, and there sqrt(tau_yz^2 + tau_zx^2) is 22.23414876896145 MPa, equal to `transverse_shear_mpa`; its `band` 0, `band_depth` "the whole column below the tooth band", `area_fraction_z` 0.4375 equal to the band's; the compression part and `at_removal` carry `band` and `area_fraction_z`. The 100 MPa build's `first_exceeded` names them too | pass |
+| F4g | the slab of F4 on three explicit posts: computed, one listed band with `area_fraction_z` 1, the largest index 0.4317813709192011 against 0.4317813709192011 recomputed from `results.nvt` over its 6 stored times before the removal, a tear-off index 0.3003 over 12 interface elements, strength 200 MPa | pass |
+| F5, a guard | the index 11.1257355 (7031.5 MPa over 632 MPa), within 2.4e-5 of the recorded 11.126; F5's first clause, reported as an observation, not met, as before | pass |
+
+**The voxel size (an observation, no criterion).** `python3 tools/lpbfflow.py --supports-voxels`, F4's 200 MPa slab:
+
+| voxels and layers | largest index | tension wall stress, element centre | transverse shear there | compression | tear-off index, interface elements | time |
+|---|---|---|---|---|---|---|
+| 1 mm | 0.8397 | 167.94 MPa at (5.5, -1.5, 0.5) mm | 22.23 MPa | 90.56 MPa | 0.3686, 48 | 8 s |
+| 0.5 mm | 1.8936 | 378.72 MPa at (-5.75, 1.75, 0.25) mm | 37.37 MPa | 123.54 MPa | 1.1027, 192 | 9 s |
+| 0.25 mm | 3.3755 | 675.09 MPa at (-5.875, -1.875, 0.125) mm | 59.39 MPa | 144.63 MPa | 2.2742, 768 | 152 s |
+
+The element maximum sits in the lowest voxel layer at the slab's outer edge, where the walls meet the plate, and grows
+about as 1 / h (2.3 and 1.8 times per halving); the tear-off index grows likewise at the part's edge. At 0.25 mm it is
+675.09 MPa, the element-level number F3 printed for the same slab. So the reported index is not a converged number:
+it says where the normal wall stress concentrates and how it compares with the strength at that voxel size, not a
+value a finer mesh would keep. `label_reason`, `definition`, `not_covered` and `SUPPORT_MAY_FAIL` say so since this
+review. An index from section means over unit-cell columns, the quantity F3 verified, is open work, as is a wall
+estimate with the shears (item 1).
+
+**Rerun of 2026-11-08 on the committed code** (the run above was cut off before its record was committed; the
+lpbf-build.md section 22.5 record lists every command). `python3 tools/lpbfflow.py --supports` passed 57, 0 failed,
+every number of the table above reproduced, F4g's included. `./build/mechtest --printing`, which runs the ten checks of
+`--support-failure`, passed 149, 0 failed: F1 and F2 as recorded, F3 77.38 against 74.28 MPa in tension (+4.2 %) and
+41.86 against 40.53 MPa in compression (+3.3 %) with the element maxima 675.09 and 500.24 MPa, F5's index 11.1257355
+(the guard, within 2.4e-5 of 11.126) with its first clause not met as before. F3's explicit walls took 212 s and F5
+177 s. The full flow's F4 builds are identical to the review's run of 2026-11-07 apart from timings.

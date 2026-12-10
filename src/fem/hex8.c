@@ -322,6 +322,32 @@ void hex8_face_load(const double X[8][3], int face, const double t[3], double fe
     }
 }
 
+void hex8_face_load_fn(const double X[8][3], int face, Hex8TractionFn fn, void *ctx, double fe[24]) {
+    memset(fe, 0, 24 * sizeof(double));
+    const int *fn4 = HEX8_FACE_NODES[face];
+    static const double S[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (int gs = 0; gs < 2; gs++)
+        for (int gt = 0; gt < 2; gt++) {
+            double s = (gs ? 1 : -1) * GP, tt = (gt ? 1 : -1) * GP;
+            double Nq[4], ds[3] = {0, 0, 0}, dt[3] = {0, 0, 0}, x[3] = {0, 0, 0};
+            for (int q = 0; q < 4; q++) {
+                Nq[q] = 0.25 * (1 + S[q][0] * s) * (1 + S[q][1] * tt);
+                double dNs = 0.25 * S[q][0] * (1 + S[q][1] * tt), dNt = 0.25 * S[q][1] * (1 + S[q][0] * s);
+                for (int k = 0; k < 3; k++) {
+                    x[k] += Nq[q] * X[fn4[q]][k];
+                    ds[k] += dNs * X[fn4[q]][k];
+                    dt[k] += dNt * X[fn4[q]][k];
+                }
+            }
+            double n[3] = {ds[1] * dt[2] - ds[2] * dt[1], ds[2] * dt[0] - ds[0] * dt[2], ds[0] * dt[1] - ds[1] * dt[0]};
+            double jac = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), nu[3], t[3];
+            for (int k = 0; k < 3; k++) nu[k] = jac > 0 ? n[k] / jac : 0;
+            fn(ctx, x, nu, t);
+            for (int q = 0; q < 4; q++)
+                for (int c = 0; c < 3; c++) fe[3 * fn4[q] + c] += Nq[q] * t[c] * jac;
+        }
+}
+
 double hex8_volume(const double X[8][3]) {
     double V = 0;
     for (int g = 0; g < 8; g++) {

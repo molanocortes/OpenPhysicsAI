@@ -1,0 +1,2301 @@
+{
+ "version": 1,
+ "about": "The five verification states of AGENTS.md rule 4 per capability family, derived from docs/map/PHYSICS.md (one family per row of its tables, plus families that are not physics). Checked against the repository by tools/states_check.py; read by tools/campaign/report.py and check.py to label a campaign's numbers (a number of a campaign_note that names its source_tool or source_seq is held against that tool's families, docs/campaign.md). Since 2026-11-08 (S9) every tool a family lists under mcp is called by a test under tools/: its name as a quoted string in a .c, .py or .sh file there, which shows it is sent, not that its answer is asserted.",
+ "states": [
+  "implemented",
+  "verified",
+  "integrated",
+  "mcp",
+  "validated"
+ ],
+ "state_meaning": {
+  "implemented": "the code exists",
+  "verified": "a test against a closed form or an independent solution passes",
+  "integrated": "reachable from the lab, the engine's operations or the app",
+  "mcp": "reachable through the MCP server's tools",
+  "validated": "a blind comparison with measurements met a criterion written before it"
+ },
+ "families": [
+  {
+   "id": "flow.lbm3d",
+   "name": "Incompressible flow past bodies in 3D (lattice Boltzmann D3Q19)",
+   "physics_row": "Incompressible flow past bodies in 3D: wakes, wings, vortex shedding",
+   "code": [
+    "src/lab/flow/lbm3d.h",
+    "src/lab/flow/lbm3d_metal.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/lbm3dtest.c"
+     ],
+     "against": "L1 to L5 on both engines"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "cylinder_mounted_3d",
+      "sphere_wake_3d",
+      "wing_3d_10"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "turbulence closure for walls at high Re, local refinement"
+  },
+  {
+   "id": "flow.flow3d",
+   "name": "Periodic 3D flow in a box",
+   "physics_row": "Periodic 3D flow in a box",
+   "code": [
+    "src/lab/flow/flow3d.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/flow3dtest.c"
+     ],
+     "against": "the decaying ABC Beltrami flow"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "flow_volume"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "inlets, outlets"
+  },
+  {
+   "id": "flow.tunnel2d",
+   "name": "Flow past a section, the app's real-time tunnel",
+   "physics_row": "Flow past a section (2D), the app's real-time tunnel",
+   "code": [
+    "src/lbm.c",
+    "src/lbm.h",
+    "src/lab/flow/flow.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/flowtest.c"
+     ],
+     "against": "Schaefer-Turek: drag +2.0 %, Strouhal +0.2 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "cylinder_re105",
+      "naca0012_re5300_aoa10"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "the third dimension (a span of four periodic cells)"
+  },
+  {
+   "id": "flow.fsi",
+   "name": "A flexible sheet in a flow (immersed boundary)",
+   "physics_row": "A flexible sheet in a flow: flags, valves, leaflets",
+   "code": [
+    "src/lab/fsi/fsi.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/fsitest.c"
+     ],
+     "against": "Couette through an immersed plane; Hasimoto's periodic spheres -3.79 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "flag_3d",
+      "heart_valve"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "blood's shear thinning, active tissue"
+  },
+  {
+   "id": "flow.water",
+   "name": "Water with a free surface (SPH)",
+   "physics_row": "Water with a free surface: dam breaks, sloshing, breaking waves",
+   "code": [
+    "src/lab/water/water.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/wtest.c"
+     ],
+     "against": "hydrostatics 1.65 %, sloshing period 0.21 %; the GPU stillness case W1 is a recorded failure"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "dam_break",
+      "breaking_wave",
+      "sloshing_tank"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "air, surface tension"
+  },
+  {
+   "id": "flow.fire",
+   "name": "Buoyant air, fire and rooms (low-Mach LES)",
+   "physics_row": "Buoyant air, fire and rooms: plumes, ventilation, data halls, fires in rooms",
+   "code": [
+    "src/lab/fire/fire.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/roomtest.c",
+      "tools/firetest.c"
+     ],
+     "against": "square duct -0.60 %, heated cube, the first law, the age of the air; Heskestad's flame height, McCaffrey's plume (one check open)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "room_fire_3d",
+      "office_hvac_3d",
+      "data_centre_3d",
+      "methane_fire"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "detailed chemistry, radiation as transport, wall functions"
+  },
+  {
+   "id": "numerics.poisson",
+   "name": "Poisson's equation on a box (multigrid conjugate gradients)",
+   "physics_row": "Poisson's equation on a box, with face coefficients (projections, potentials)",
+   "code": [
+    "src/lab/mg/mg3d.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/poissontest.c"
+     ],
+     "against": "second order, 8 to 10 iterations to 1e-10"
+    },
+    "integrated": {
+     "value": true,
+     "how": "used inside the fire, room and melting solvers, not a scenario of its own",
+     "scenarios": [],
+     "evidence": [
+      "src/lab/fire/fire.h"
+     ]
+    },
+    "mcp": {
+     "value": false,
+     "tools": []
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "anything but a uniform grid"
+  },
+  {
+   "id": "heat.cht2d",
+   "name": "Conjugate heat transfer in 2D",
+   "physics_row": "Heat carried by flow through channels and solids, in 2D (conjugate heat transfer)",
+   "code": [
+    "src/lab/heat/heat.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/hftest.c"
+     ],
+     "against": "de Vahl Davis cavity +0.24 %, Poiseuille, Shah and London"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "chip_cold_plate",
+      "heat_exchanger"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "the third dimension"
+  },
+  {
+   "id": "gas.amr2d",
+   "name": "Supersonic and hypersonic flow in 2D or axisymmetric (AMR Euler, cut cells)",
+   "physics_row": "Supersonic and hypersonic flow in 2D or axisymmetric, shocks, two gases, adaptive mesh, bodies",
+   "code": [
+    "src/lab/gas/gas.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/gastest.c"
+     ],
+     "against": "the exact shock tube, oblique shocks, the Taylor-Maccoll cone; the plane flux below a height against exact open areas (G14, 2026-11-04, after the clip of a wall row was corrected)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "capsule_mach6",
+      "double_mach_reflection",
+      "shock_helium_cylinder"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "viscosity, heat at walls, real-gas chemistry"
+  },
+  {
+   "id": "gas.euler3d",
+   "name": "Compressible flow around bodies in 3D",
+   "physics_row": "The same around bodies in 3D",
+   "code": [
+    "src/lab/gas/euler3d.h",
+    "src/lab/gas/gas3d.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/euler3dtest.c",
+      "tools/gas3dtest.c"
+     ],
+     "against": "Sod along x, E1 to E3; a 3D sound wave, second order"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "capsule_3d"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "as above"
+  },
+  {
+   "id": "heat.melt",
+   "name": "Metal melted by a moving laser (enthalpy method, Marangoni flow)",
+   "physics_row": "Metal melted by a moving laser, with Marangoni flow in the pool",
+   "code": [
+    "src/lab/melt/melt.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/melttest.c"
+     ],
+     "against": "Rosenthal +0.86 %, Neumann -0.001 %, the thermocapillary return flow 0.19 %, energy 6e-15"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "laser_tracks",
+      "melt_pool_flow"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": true,
+     "record": "GOALS.md G20 step 2",
+     "data": "NIST AM-Bench single tracks (AMB2018-02, AMB2022-03), blind",
+     "criterion": "median absolute error at most 15 % for the width and 20 % for the depth over the tracks in conduction mode",
+     "result": "the two conduction-mode tracks within a median 11.1 % (width) and 10.7 % (depth); the absorptivity fixed on one calibration track",
+     "criteria_met": true,
+     "scope": "conduction mode only: on 9 keyhole tracks the depth is 42 to 76 % short",
+     "script": "tools/g20_melt.py"
+    }
+   },
+   "limits": "the keyhole (on 9 AM-Bench keyhole tracks the width within a median 11.9 %, the depth 42 to 76 % short) and the coupling that comes with it (NIST measured 0.55 to 0.73 of the power absorbed on IN718 tracks, twice the calibrated 0.31), the powder"
+  },
+  {
+   "id": "energy.battery",
+   "name": "A lithium-ion cell and a module (Doyle-Fuller-Newman)",
+   "physics_row": "A lithium-ion cell and a module of cells",
+   "code": [
+    "src/lab/battery/dfn.h",
+    "src/lab/battery/pack.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/battest.c"
+     ],
+     "against": "Crank's sphere, lithium and charge to 1e-14, the heat identity, capacity +1.5 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "battery_module"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "degradation, temperature-dependent transport"
+  },
+  {
+   "id": "heat.block3d",
+   "name": "Conduction in a 3D block",
+   "physics_row": "Conduction in a 3D block",
+   "code": [
+    "src/lab/heat/heat3d.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/heat3dtest.c"
+     ],
+     "against": "an exact decaying mode, second order"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "heat_volume"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "flow"
+  },
+  {
+   "id": "fem.thermal",
+   "name": "Transient conduction in a part (engine finite elements)",
+   "physics_row": "Transient conduction in a part (hex meshes, phase change, time adaptivity)",
+   "code": [
+    "src/fem/thermal.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/thermtest.c",
+      "tools/tsteptest.c",
+      "tools/advtest.c",
+      "tools/orchtest.c",
+      "tools/ringloads.py"
+     ],
+     "against": "closed forms of conduction, time stepping and adaptivity; a curved voxel wall against radial conduction within 0.12 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the engine's operation analysis_run (transient_thermal, thermomechanical, conjugate_heat_transfer), the app",
+     "evidence": [
+      "tools/thermflow.py",
+      "tools/transientflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run",
+      "job_status",
+      "results_query",
+      "results_quantities",
+      "results_probe",
+      "results_render",
+      "results_export",
+      "setup_validate"
+     ],
+     "note": "since 2026-11-07 tools/list serves the keys setup_validate shares with analysis_run as \"as in analysis_run\" (docs/mcp-clients.md, Compact schemas); every call is still validated against the full schema, and openphysics-mcp --full-schemas serves it in full"
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": ""
+  },
+  {
+   "id": "solid.impact",
+   "name": "Metals hit at high speed (explicit Lagrangian hexahedra)",
+   "physics_row": "Metals hit at high speed: large plastic strain, shocks, erosion",
+   "code": [
+    "src/lab/impact/impact.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/imptest.c"
+     ],
+     "against": "the copper Hugoniot +0.04 %, the Taylor test's energy"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "taylor_copper",
+      "sphere_plate"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "fracture as a damage law"
+  },
+  {
+   "id": "solid.sph",
+   "name": "Hypervelocity impact (SPH for solids)",
+   "physics_row": "Hypervelocity impact that shatters metal into clouds",
+   "code": [
+    "src/lab/impact/sph.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/sphtest.c"
+     ],
+     "against": "the Hugoniot, the Taylor test against the mesh solver"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "whipple_shield",
+      "crater_aluminium"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": ""
+  },
+  {
+   "id": "solid.fracture",
+   "name": "Brittle solids that crack (bond-based peridynamics)",
+   "physics_row": "Brittle solids that crack: glass, ceramics",
+   "code": [
+    "src/lab/fracture/peri.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/peritest.c"
+     ],
+     "against": "the elastic energy against the continuum, the fracture energy, crack speed below the Rayleigh wave speed"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "glass_bottle"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "plasticity, ductile tearing"
+  },
+  {
+   "id": "solid.sheet",
+   "name": "Thin sheets that stretch, bend and touch",
+   "physics_row": "Thin sheets that stretch, bend and touch: rubber, cloth, balloons, leaflets",
+   "code": [
+    "src/lab/sheet/sheet.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/sheettest.c"
+     ],
+     "against": "a balloon, Kirchhoff's clamped plate -0.95 %, contact"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "rubber_sheet"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "woven anisotropy"
+  },
+  {
+   "id": "fem.solid",
+   "name": "Stress in a part (engine finite elements: statics, dynamics, contact, topology)",
+   "physics_row": "Stress in a part: linear and large-deformation statics, explicit dynamics, contact, topology optimisation",
+   "code": [
+    "src/fem/solid.h",
+    "src/fem/nlsolid.h",
+    "src/fem/explicit.h",
+    "src/fem/topopt.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/femtest.c",
+      "tools/tettest.c",
+      "tools/directsolvetest.c",
+      "tools/dyntest.c",
+      "tools/topotest.c",
+      "tools/ringloads.py",
+      "tools/ccxtettest.py"
+     ],
+     "against": "patch tests, Kirsch -1.33 %, pressure on a curved voxel wall against Lame +0.87 %; observed orders on a manufactured solution (L2 2 and energy 1 for hex8 and TET4, 3 and 2 for TET10, femtest --order and tettest --order, 2026-11-04); CalculiX 2.23 on the identical discrete problem for TET4, TET10 and hex8 runs within 4e-7 on energy, displacement and every integration-point stress (tools/ccxtettest.py, 2026-11-04); the direct solver against chol_factor to 1e-10"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the engine's operation analysis_run (static_structural), comparison studies, the app",
+     "evidence": [
+      "tools/amflow.py",
+      "tools/studyflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run",
+      "job_status",
+      "results_query",
+      "results_quantities",
+      "results_probe",
+      "results_render",
+      "results_export",
+      "topology_optimize",
+      "topology_result",
+      "study_check",
+      "study_run",
+      "study_evidence",
+      "study_replay"
+     ],
+     "note": "since 2026-11-07 tools/list serves the keys study_run shares with study_check as \"as in study_check\" (docs/mcp-clients.md, Compact schemas); every call is still validated against the full schema, and openphysics-mcp --full-schemas serves it in full"
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "note": "private LPBF cantilever measurements were the calibration, so their agreement does not count as validation"
+    }
+   },
+   "limits": ""
+  },
+  {
+   "id": "fem.shape_sensitivity",
+   "name": "Shape sensitivity of a static answer by the discrete adjoint (TET4, TET10)",
+   "physics_row": "Where adding or removing material changes a static answer most: the shape sensitivity dJ/dX at every node of the compliance or a selection's mean displacement, on TET4 and TET10",
+   "code": [
+    "src/fem/shapesens.h",
+    "src/ctl/static_shape.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/shapesenstest.c"
+     ],
+     "against": "docs/analysis.md S0 to S6 (2026-11-07): analytic element derivatives against central differences; the adjoint against central differences of complete solves; a cantilever's height against Euler-Bernoulli with Timoshenko's shear term; the bore of an open-ended Lame tube; translation and dilation identities; a uniform surface density returned exactly; through analysis_run on a flat box and on a faceted quarter tube (S6 (h), after the review): the loads it differentiates equal the applied ones, the compliance the external work, the stored gradient the stored model's central differences; after the second review (2026-11-08): a traction on the tube's faceted outside through analysis_run (S6 (j)), the edge flag exact on a block with a 45-degree chamfer (S5 (c)), a results file with a corrupt shape block refused by name (S6 (k))"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the engine's operation analysis_run (static_structural with sensitivity), results_query, results_render and results_quantities",
+     "evidence": [
+      "tools/shapesenstest.c"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run",
+      "results_query",
+      "results_render",
+      "results_quantities"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "voxel meshes, tabulated pressures, nonzero prescribed displacements, rotated-frame, coupled and cyclic supports, thermal strains, printed materials and contact are refused; a pressure is differentiated as the solve applied it (along the STL triangle behind each face) turning with the face, not with the STL held fixed, so on a faceted part the gradient is a shape derivative and not the derivative of the solve with the STL frozen; on an edge that is not a right angle a face's surface density takes in a share of the neighbouring face's (edge nodes are flagged, S5 (c)); no CAD-parameter derivative or gradient sampler yet"
+  },
+  {
+   "id": "print.strength",
+   "name": "Will a printed plastic part break (orthotropic stress, strength criteria, break estimate)",
+   "physics_row": "Will a printed plastic part break: stress and a strength criterion with layers weaker than the plastic (G17)",
+   "code": [
+    "src/mech/ortho.h",
+    "src/mech/infill.c",
+    "src/mech/breakest.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/printstrengthtest.c",
+      "tools/printstrength_app.py",
+      "tools/printmesh_study.py",
+      "tools/printhole.py"
+     ],
+     "against": "isotropic limit 5e-10, Tsai-Hill closed form 2e-12, printed cantilever -0.55 %, CalculiX cross-check",
+     "run": {
+      "tools/printmesh_study.py": "manual: a mesh refinement study through openphysics-mcp, several meshes per part (GOALS.md G17 step 4), not timed for a tier; make openphysics-mcp && python3 tools/printmesh_study.py, detached",
+      "tools/printhole.py": "manual: the mesh study of a plate with a hole through openphysics-mcp (G17 steps 8 and 9), not timed for a tier; make openphysics-mcp && python3 tools/printhole.py, detached"
+     }
+    },
+    "integrated": {
+     "value": true,
+     "how": "analysis_run with material_model orthotropic, the app's FAILURE INDEX field",
+     "evidence": [
+      "docs/analysis.md"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run",
+      "mech_material_define",
+      "results_query",
+      "results_render"
+     ]
+    },
+    "validated": {
+     "value": true,
+     "record": "GOALS.md G20 step 5",
+     "data": "26 published groups of G17 step 5 and 6 sealed test studies, blind",
+     "criterion": "median absolute error at most 25 % on each held-out set, with the first-failure estimate stated beside it",
+     "result": "the break estimate within a median 16.7 % on the 26 groups and 12.9 % on 21 groups of six other studies",
+     "criteria_met": true,
+     "scope": "the break estimate (src/mech/breakest.c); the first-failure estimate alone is 42 % low",
+     "script": "tools/g20_strength.py"
+    }
+   },
+   "limits": "infill patterns other than gyroid, slanted walls, yielding, fatigue, creep; the core's strength rule rests on one measured law (PA6-CF, compression, 10 to 30 %); curved surfaces read low by up to a quarter on voxels (TET10 keeps sharp edges since 2026-10-08: a ring and a hole within 1 % of their closed forms); compared blind with 26 groups of published breaks (`tools/publishedbreaks.py`): median absolute error 42 %, under the measured strength in 25, since a first-failure estimate does not see a plastic yield before it breaks; the break estimate beside it (`src/mech/breakest.c`, GOALS.md G20 step 5, `tools/g20_strength.py`), calibrated on nine studies, met the same 26 groups blind within a median 16.7 % and 21 groups of six other studies within 12.9 % (bending 8.6 %, notched bars' toughness 18.9 %; an open hole pulling the layers apart +70 %); the owner's own breaks (GOALS.md G17 step 5) not yet made: the kit to make them is [validation/breaks](../../validation/breaks/README.md), scored by `tools/breaks.py`"
+  },
+  {
+   "id": "kernel.mfem",
+   "name": "The physics kernel: compose physics or write equations as fields (MFEM)",
+   "physics_row": "Anything not listed here: compose it from the kernel's library (steady heat conduction, linear elasticity, thermal strain) or write its equations yourself as fields (mass, diffusion, convection, reaction and source, each a formula of the position, the time, the fields and the materials; in time or steady; fields that depend on each other), on blocks, blocks mapped by formulas or parts read from STL files; a part pressed against rigid obstacles (frictionless contact); a solid strained by a field in time (thermal stress during a transient: quench, thermal shock), the most tension and compression found",
+   "code": [
+    "src/lab/kernel/kernel.cpp"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/kerneltest.c",
+      "tools/spdirecttest.c"
+     ],
+     "against": "manufactured solutions at order p + 1, Timoshenko -0.46 %, Lame 0.16 %, CalculiX 0.2 %, Hertz +0.25 %; the built-in sparse backend (off macOS, or OPENPHYSICS_SPARSE=builtin) against Accelerate on macOS: solutions within 5.3e-15, every kerneltest verdict the same, the nine kernel examples' records within 1e-8 (1e-6 with contact, tools/kernel_backends.py) as amended on 2026-11-07, after S4 and S6 failed as written (round-off reactions judged against area times peak stress, frames within one float32 step) and narrowed at the review (2026-11-07; not yet run on Linux)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "kernel_heated_ring",
+      "kernel_cantilever",
+      "kernel_c_ring",
+      "kernel_bracket_a_plain",
+      "kernel_bracket_b_chamfer",
+      "kernel_busbar_joule",
+      "kernel_fuel_rod",
+      "kernel_ball_on_block",
+      "kernel_glass_quench"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "only in a build with MFEM (make mfem, tools/build_mfem.py; on Linux also make PHYSICS_KERNEL=1). Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "contact between two elastic parts and friction, fluids, plasticity, waves (no second time derivative), temperature-dependent stiffness, loads on the solid varying in time; off macOS the kernel links only with make PHYSICS_KERNEL=1 until its first Linux run, which waits for the node or CI, and there a convecting field or a full diffusion tensor is refused (its LU is Accelerate's)"
+  },
+  {
+   "id": "mech.gears",
+   "name": "Gears in mesh and gear trains",
+   "physics_row": "Gears in mesh and other elastic parts in contact: transmission error, mesh stiffness, root stress, strain gauges, planetary stages (load sharing, torsional stiffness), gear trains of any layout (multi-stage planetary, Wolfrom stages with compound planets, parallel-shaft gearboxes; ratios, reactions, axial thrusts, wind-up)",
+   "code": [
+    "src/lab/mechanism/mtrain.h",
+    "src/lab/mechanism/mgearpair.h",
+    "src/lab/mechanism/mtooth.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/geartest.c"
+     ],
+     "against": "ISO 6336-3 sections 0.01 %, a slender cantilever -0.47 %, mesh stiffness +1.0 % of ISO 6336-1, Lisle et al. +0.2 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "nasa_gear_single_tooth",
+      "nasa_gear_pair_film",
+      "lisle_tooth_root",
+      "munro_gear_stiffness",
+      "planetary_robot_stage",
+      "robot_gearbox_two_stage_helical",
+      "robot_wolfrom_stage",
+      "helical_gearbox_three_shaft",
+      "planet_load_sharing_ligata"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "friction, dynamics, the compliance of shafts, bearings, pins and carriers"
+  },
+  {
+   "id": "mech.layer",
+   "name": "Mechanisms and the FFF print process (the mechanics layer)",
+   "physics_row": "Mechanisms: joints, actuators, sensors, contact, flexible bodies, the FFF print process",
+   "code": [
+    "src/mech/mechsim.h",
+    "src/mech/fffprint.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c",
+      "tools/g20_fff_thermal.py"
+     ],
+     "against": "the mechanics suite's closed forms; the print's heat conduction after a layer is laid against a slab's series solution (8 cells through the layer within 1.68 % of the temperature difference, criterion 2.5 %), the one-way coupling of heat and stress, the path's column fill and its fill across a road, and the time step: the same slab cooled for one chunk of the plate in the engine's schedule within 3.91, 2.02 and 0.94 % at 16, 64 and 256 substeps (criterion: falling, and 1.5 % at 256) (tools/g20_fff_thermal.py selftest, GOALS.md G20 step 12)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the mech_* operations and the fff_print job, the app",
+     "evidence": [
+      "tools/mechflow.py",
+      "tools/printflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "mech_assembly_import",
+      "mech_body_define",
+      "mech_joint_define",
+      "mech_environment_define",
+      "mech_component_define",
+      "mech_study_settings",
+      "mech_study_validate",
+      "mech_dynamics_run",
+      "mech_results_query",
+      "mech_modal_run",
+      "mech_vibration_query",
+      "mech_print_run"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "attempts": [
+      {
+       "record": "GOALS.md G20 step 4",
+       "criteria_met": false,
+       "criterion": "median error at most 25 %, at least 80 % of process pairs in the measured order",
+       "result": "21 published warp and residual-strain cases, blind: 38 % median error, 11 of 18 pairs in order"
+      },
+      {
+       "record": "GOALS.md G20 step 12",
+       "criteria_met": false,
+       "criterion": "the print's thermal history on round one's stated inputs against Trofimov et al.'s infrared temperatures (calibration data): each of 27 surface points within 10 K at 60 % of its samples below 150 C, the time to fall below 65 C within 25 % at the 3 points whose record crosses it, the heat balances within their limits",
+       "result": "run 1 (round one's inputs): 1 of 27 points, 83 of 538 samples, 0 of 3 times, balances met, the model 27 to 43 K warmer on average by layer; run 2 (the authors' boundary values, calibration): 3 of 27 points, 199 of 538 samples, 1 of 3 times, the end-of-layer fields within 10 K at 41 to 46 of 49 points"
+      }
+     ]
+    }
+   },
+   "limits": "the mechanism of printed parts' warp: with a constant modulus the thermo-elastic core warps published bars by microns where they measured 0.5 mm, and its larger warps come from integrating stress with a temperature-dependent modulus (GOALS.md G20 step 8); also the polymer's own relaxation and the raster's anisotropy (a peeling bed, an Arrhenius creep and a consistent stress update exist, verified, off by default; with the consistent update and the peel, calibrated on round one's ABS bars, 33 published ABS plates came out at 91 % median error, the peel holding thin plates and letting thick ones go where the measured warp grows with length: GOALS.md G20 step 8); the temperature in the seconds after a road is laid, not yet matched to a measurement, and round one's bed and film coefficient, which leave a printed plate's top too warm by up to 17 K at the end of a layer; on that plate one cell across a road starts a road laid beside an earlier one about 30 K cold at its first step (2 cells across remove it, and change the first layer's agreement by 5 to 12 of 268 samples), and each road is laid at once, so the points along a road share one history (GOALS.md G20 step 12); and the time step: the scored runs' 16 thermal substeps per road leave the first layer's points 1.7 to 3.5 K warm and their times to 65 C about 0.1 s late against 256 substeps, the step its rule chose (GOALS.md G20 step 12, S7)"
+  },
+  {
+   "id": "print.lpbf",
+   "name": "How a laser-printed metal part distorts (inherent-strain build)",
+   "physics_row": "How a laser-printed metal part distorts",
+   "code": [
+    "src/ctl/lpbf_build.h",
+    "src/mech/lpbf.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c",
+      "tools/lpbfflow.py",
+      "tools/lpbfresultstest.c"
+     ],
+     "against": "V1 to V12 of docs/contracts/lpbf-build.md (closed forms of eigenstrain, release and balance); section 15's strain library, element tensors, principal stresses and distortion metrics (tools/lpbfresultstest.c); section 20's form deviation after a best-fit alignment (BF1 to BF5: a rigid motion recovered, a bent beam against the exact plane fit, the conditioning threshold, the compensation's update and its refusal); section 19's service stage (V19a to V19h: the as-built part loaded on the same model against solid_solve on the same mesh with gravity off and on, elastic superposition, the plastic onset and strain of a pre-tensioned bar in closed form, the release from the plate against the bimetal curvature in tools/mechtest.c; V19a, V19d, the record V19f (its plastic balance against the dated amendment) and V19h (a service step that does not converge keeps the build) over MCP in tools/lpbfflow.py --service; V19g, every summary without service unchanged, over the full tools/lpbfflow.py); section 21's scan strategy (V18a to V18g: a free block held 3-2-1 under a rotated tensor with shear against its closed-form displacement, the old path bit for bit, every lump against the geometric sum of item 5 and the build's own lump of printed layers, a cantilever in even 0/90 lumps against the isotropic mean in tools/mechtest.c; the same through the operation, the fit of e_parallel and e_perpendicular, the refusals and the record over MCP in tools/lpbfflow.py --scan; every summary without the new keys unchanged over the full tools/lpbfflow.py); section 22 (V22a a fit whose inherent_strain reads back, its provenance in a structured fitted object, over MCP in tools/lpbfflow.py --scan; V22b the service check against the lower of the material's directional yields, a column pulled along Z against sigma = F / A, in tools/lpbfflow.py --service; V22c a release that does not converge keeps the build, in tools/mechtest.c --lpbf-process); the supports' wall-stress index of docs/contracts/supports.md section 6 (F1 the load-bearing area fraction of resolved cells in closed form, F2 each cell's explicit solve against sigma_zz / a_z, F3 the explicit walls of S5b as the independent solution, F5 a plausible IN718 case, in tools/mechtest.c --support-failure; F4 the index against the strength and its recomputation from results.nvt, F4f the band and transverse shear of the governing element against results.nvt, F4g explicit supports, over MCP in tools/lpbfflow.py --supports)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the lpbf_build job kind (with its service stage, lpbf_build_run service), the app",
+     "evidence": [
+      "docs/contracts/lpbf-build.md"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lpbf_build_run",
+      "lpbf_supports_generate",
+      "lpbf_calibrate",
+      "analysis_run",
+      "job_status",
+      "results_query",
+      "results_quantities",
+      "results_probe",
+      "results_render",
+      "results_export"
+     ],
+     "note": "since 2026-11-07 tools/list serves the keys lpbf_supports_generate and lpbf_calibrate share with lpbf_build_run as \"as in lpbf_build_run\" (docs/mcp-clients.md, Compact schemas); every call is still validated against the full schema, and openphysics-mcp --full-schemas serves it in full"
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "attempts": [
+      {
+       "record": "GOALS.md G20 step 3",
+       "criteria_met": false,
+       "criterion": "15 %",
+       "result": "NIST AM-Bench 2022 IN718 bridge, blind, with one isotropic strain fitted on the 2018 IN625 bridge: the shape right, the deflection 29 % low"
+      }
+     ]
+    }
+   },
+   "limits": "an inherent strain that transfers between alloys, machines and layer thicknesses (it is a calibrated input); the thermal history; plasticity unless it is asked for; the service stage's residual stress and margin are model-only (the strain is fitted on distortion), on held components without contact, adaptive meshes not taken; the scan strategy's e_parallel and e_perpendicular are calibrated inputs, and scan-vector length is not modelled; the supports' index is a homogenised estimate of the normal wall stress of elastic supports, an element maximum, and not a bound: it leaves out the transverse shear and the multiaxial state of a wall (label elastic_sigma_zz_estimate since the review of 2026-11-07; 11.1 on a plausible IN718 case, supports.md F5; stress concentrations below the voxel size, thermal cracking and fatigue not covered)"
+  },
+  {
+   "id": "waves.acoustic",
+   "name": "Sound in rooms and around objects",
+   "physics_row": "Sound in rooms and around objects; a loudspeaker driving it",
+   "code": [
+    "src/lab/acoustic/acoustic.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/actest.c"
+     ],
+     "against": "room modes 0.01 %, reflection, Eyring's reverberation"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "shoebox_hall",
+      "loudspeaker"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "air absorption, wind"
+  },
+  {
+   "id": "waves.em",
+   "name": "Electromagnetic waves (FDTD, perfectly matched layers)",
+   "physics_row": "Electromagnetic waves: radar, antennas, cavities, scattering",
+   "code": [
+    "src/lab/em/em.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/emtest.c",
+      "tools/labvoltest.c"
+     ],
+     "against": "a resonant cavity -0.016 %, Mie scattering -0.9 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "radar_pulse",
+      "radar_aircraft"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "curved surfaces without staircases, the far field"
+  },
+  {
+   "id": "fields.magnet2d",
+   "name": "Magnetic fields of motors in 2D",
+   "physics_row": "Magnetic fields of motors and actuators in 2D, with the rotor's motion and the heat",
+   "code": [
+    "src/lab/magnet/magnet.h",
+    "src/lab/magnet/mg_drive.c",
+    "src/lab/magnet/mthermal.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mgtest.c"
+     ],
+     "against": "M1 to M7"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "pm_motor",
+      "pm_motor_drive"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "saturation, iron losses"
+  },
+  {
+   "id": "fields.magnet3d",
+   "name": "Magnetic fields in 3D, eddy currents and induction heating (MFEM)",
+   "physics_row": "Magnetic fields in 3D; eddy currents and induction heating",
+   "code": [
+    "src/lab/magnet/mag3d.h",
+    "src/lab/magnet/eddy3d.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mag3dtest.cpp",
+      "tools/magnet3dtest.cpp",
+      "tools/motor3dtest.c",
+      "tools/eddy3dtest.cpp"
+     ],
+     "against": "the torque within 3 % of the 2D solver, the skin effect I1 to I3"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "pm_motor_3d_drive",
+      "induction_gear"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "only in a build with MFEM (make mfem, tools/build_mfem.py). Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "the steel's magnetism changing with temperature"
+  },
+  {
+   "id": "gravity.orbit",
+   "name": "Planets, moons, asteroids, spacecraft (N-body, first relativistic correction)",
+   "physics_row": "Planets, moons, asteroids, spacecraft",
+   "code": [
+    "src/lab/orbit/orbit.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/orbtest.c"
+     ],
+     "against": "Kepler 5.6e-10, Mercury's 42.98 arcseconds a century"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "apophis_flyby",
+      "apophis_2029"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "extended bodies, tides on them"
+  },
+  {
+   "id": "gravity.blackhole",
+   "name": "Light near a black hole (Schwarzschild geodesics)",
+   "physics_row": "Light near a black hole",
+   "code": [
+    "src/lab/relativity/blackhole.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/rttest.c"
+     ],
+     "against": "the photon sphere to 2e-13, redshift to 1.5e-11"
+    },
+    "integrated": {
+     "value": true,
+     "how": "a lab scenario: build/labrun, the app (lab open), and the MCP server's lab_run",
+     "scenarios": [
+      "black_hole"
+     ],
+     "evidence": []
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_run",
+      "lab_run_status",
+      "lab_change",
+      "lab_scenario_get",
+      "lab_scenarios"
+     ],
+     "note": "Since 2026-11-08 tools/mcplabtest.py calls lab_scenarios, lab_scenario_get (every example) and lab_run (L1 to L4): heat_volume run through lab_run equals build/labrun's result, labdiff 0; the scenarios of the other families are listed and read through MCP there, not run."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "rotation (Kerr)"
+  },
+  {
+   "id": "setup.geometry",
+   "name": "Projects, geometry, selections, materials, meshes, boundary conditions, views and jobs (not physics)",
+   "physics_row": null,
+   "code": [
+    "src/geom",
+    "src/ctl/ops_view.c",
+    "src/render/swrender.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/geomtest.c",
+      "tools/meshtest.c",
+      "tools/rendertest.c",
+      "tools/pngcheck.py"
+     ],
+     "against": "STL import, patches and voxel meshing checks; the renderer against an independent PNG decoder",
+     "run": {
+      "tools/geomtest.c": "manual: a developer check that links Cocoa, so macOS only, while test-quick also runs on Linux; make tools && ./build/geomtest"
+     }
+    },
+    "integrated": {
+     "value": true,
+     "how": "the engine's operations, the app",
+     "evidence": [
+      "tools/mcptest.py",
+      "docs/analysis.md"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "project_create",
+      "project_open",
+      "project_save",
+      "project_inspect",
+      "capabilities_get",
+      "geometry_import",
+      "geometry_place",
+      "geometry_diagnostics",
+      "geometry_repair",
+      "surfaces_list",
+      "geometry_pick",
+      "selection_create",
+      "selection_list",
+      "selection_delete",
+      "selection_preview",
+      "view_render",
+      "view_pick",
+      "materials_list",
+      "material_list",
+      "material_define",
+      "material_assign",
+      "mesh_generate",
+      "mesh_inspect",
+      "boundary_apply",
+      "boundary_list",
+      "boundary_remove",
+      "interface_define",
+      "interface_list",
+      "interface_remove",
+      "interface_preview",
+      "setup_validate",
+      "job_status",
+      "job_list",
+      "job_cancel",
+      "job_checkpoint",
+      "job_pause",
+      "job_resume"
+     ],
+     "note": "since 2026-11-07 tools/list serves the keys setup_validate shares with analysis_run as \"as in analysis_run\" (docs/mcp-clients.md, Compact schemas); every call is still validated against the full schema, and openphysics-mcp --full-schemas serves it in full"
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "note": "not a physical prediction"
+    }
+   },
+   "limits": "voxel meshes are staircases on curved and inclined faces"
+  },
+  {
+   "id": "client.python",
+   "name": "The Python client: a typed MCP client of openphysics-mcp and readers of the result files (not physics)",
+   "physics_row": null,
+   "code": [
+    "python/openphysicsai"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/pyclienttest.py"
+     ],
+     "against": "a scripted MCP server whose every answer is written in the test (tools/pyclient_fake.py); numpy.load for the npz reader without NumPy; the engine's own results_query and Timoshenko's beam for a cantilever end to end (docs/python.md P1 to P5)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "tools/mcptest.py's Client (53 importers), tools/agent_standin.py and the Server of tools/pipeline/coldgas_nozzle.py are built on it; tools/labread.py re-exports its LabFile",
+     "evidence": [
+      "docs/python.md",
+      "tools/mcptest.py"
+     ]
+    },
+    "mcp": {
+     "value": false,
+     "note": "a client of the MCP server, not one of its tools"
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "note": "software, not a physical prediction"
+    }
+   },
+   "limits": "in the repository only, not on PyPI (the owner's decision); the standard library, NumPy optional for the readers (LabFile needs it)"
+  },
+  {
+   "id": "cad.exact",
+   "name": "Exact parts from a feature list, skins and lattice cores (Open CASCADE)",
+   "physics_row": null,
+   "code": [
+    "src/cad"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/cadparttest.py",
+      "tools/cadlatticetest.py",
+      "tools/cadcelltest.py",
+      "tools/cadprinttest.py",
+      "tools/cadagenttest.py"
+     ],
+     "against": "closed volumes and measured properties of the parts it makes; a STEP file read as a feature (op step) against the volume its writer reports, Open CASCADE's and FreeCAD's, in millimetres and in inches"
+    },
+    "integrated": {
+     "value": true,
+     "how": "build/openphysics-cad, called by the MCP server",
+     "evidence": [
+      "docs/cad.md"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "cad_part",
+      "cad_lattice",
+      "cad_cell",
+      "cad_check"
+     ],
+     "note": "only where the CAD libraries are built (macOS development machine). Since 2026-11-08 cad_part's and cad_check's answers carry the preview picture they name by path (docs/mcp-clients.md, I1 to I4 in tools/campaigntest.py), and a revolve_profile_shell feature takes contour_from {nozzle_design: NAME} (docs/lab/nozzle-flow.md, R4)."
+    },
+    "validated": {
+     "value": false,
+     "record": null,
+     "note": "geometry, not a physical prediction"
+    }
+   },
+   "limits": "needs the Open CASCADE build; not on the Linux compute nodes"
+  },
+  {
+   "id": "propulsion.thermo",
+   "name": "Rocket propellant equilibrium and the rocket problem (NASA RP-1311)",
+   "physics_row": "Combustion products, flame temperature, c*, Isp and the exhaust's gamma and transport properties for any C-H-O-N propellant pair",
+   "code": [
+    "src/lab/propulsion/thermo.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/thermotest.c"
+     ],
+     "against": "150 rocket problems against NASA CEA 3.3.4, every quantity within 1e-5"
+    },
+    "integrated": {
+     "value": false
+    },
+    "mcp": {
+     "value": false
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "a C library and its test (make test-propulsion); not yet reachable from a lab scenario or an operation; condensed products, ions, finite-area combustors"
+  },
+  {
+   "id": "propulsion.moc",
+   "name": "Nozzle contours by the method of characteristics",
+   "physics_row": "Nozzle contours: ideal and truncated ideal bells, minimum-length nozzles, annular and planar plug (spike) nozzles; the inviscid supersonic flow through a given bell",
+   "code": [
+    "src/lab/propulsion/moc.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/moctest.c"
+     ],
+     "against": "an exact spherical source flow to 3e-6, isentropic area ratios, an ideal bell designed then analysed"
+    },
+    "integrated": {
+     "value": false
+    },
+    "mcp": {
+     "value": false
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "a C library and its test; shocks, viscosity"
+  },
+  {
+   "id": "propulsion.nozzle_design",
+   "name": "A first design of a supersonic nozzle for a gas from a reservoir",
+   "physics_row": "A first nozzle design for a gas from a reservoir (cold-gas thrusters): throat and exit size, ideal mdot, thrust, Isp and exit state, loss estimates each with model and source, separation and condensation checks, the contour as points for `cad_part`",
+   "code": [
+    "src/lab/propulsion/nozzle_design.h",
+    "src/lab/propulsion/nozzle_design.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/nozzledesigntest.c"
+     ],
+     "against": "NACA Report 1135 and exact isentropic values, the Cf and choked mass flow closed forms, the ideal bell's exit, the separation thresholds, nitrogen's boiling point; D8a (Kliegel-Levine against Sauer's line) and D12b (exit Mach spread at 60 characteristics) failed as written and are on record"
+    },
+    "integrated": {
+     "value": true,
+     "how": "build/propulsion design, run by the MCP server's nozzle_design; its contour is a revolve_profile_shell feature for cad_part",
+     "evidence": [
+      "tools/campaigntest.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "nozzle_design"
+     ],
+     "note": "Since 2026-11-08 the answer through MCP is compared with build/propulsion design's record on the same request, and the design.json it keeps with that record (tools/mcplabtest.py L7)."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "a calorically perfect gas; no flow solution (nozzle_flow gives it); Rao parabolas refused; a bell needs a throat curvature ratio whose ideal contour exists at the exit Mach number"
+  },
+  {
+   "id": "propulsion.nozzle_flow",
+   "name": "A nozzle contour's thrust and wall pressures, and the wall loads for its structure",
+   "physics_row": "A nozzle's mass flow, Cd, thrust (two routes), Cf and exit state from its inner contour, and its wall pressure as a boundary table for the structure (with a Bartz convection)",
+   "code": [
+    "tools/nozzle_flow.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/nozzleflowtest.py"
+     ],
+     "against": "Hall's Cd, the two thrust routes, Cf with the divergence factor, Lame and p a / t on TET10 through tabulated pressures, the hand-off round trip; the mass flow spread across the planes and Cd against the earlier level-1 record failed as measured (docs/lab/nozzle-flow.md); the level-0 exit plane was measured before the plane-flux clip was corrected on 2026-11-04; rerun after it on this Mac, level 0 passes F1 to F5 (spread 0.481 %, F3 0.292 %), while level 1's F2 and F1 second half are unchanged and still fail (docs/lab/nozzle-flow.md)",
+     "run": {
+      "tools/nozzleflowtest.py": "detached: make test-nozzle-flow (M1, F1 to F5 at level 0, S1 to S3; about five minutes on a loaded node, called by no session tier)"
+     }
+    },
+    "integrated": {
+     "value": true,
+     "how": "tools/nozzle_flow.py writes a gas scenario that build/labrun runs; the MCP server's nozzle_flow and nozzle_wall_loads; the loads go to boundary_apply",
+     "evidence": [
+      "tools/nozzleflowtest.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "nozzle_flow",
+      "nozzle_wall_loads"
+     ],
+     "note": "Since 2026-11-08 nozzle_flow takes design: NAME in place of contour_mm, keeps a run's answer as record.json, and nozzle_wall_loads takes flow: NAME in place of wall_pressure_table and apply: true (boundary_apply for each condition); each answer names the file it read and its SHA-256 (docs/lab/nozzle-flow.md, R1 to R5 in tools/mcplabtest.py, on a stub flow: no flow solve)."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "inviscid (no boundary layer, no separation), perfect gas, axisymmetric"
+  },
+  {
+   "id": "propulsion.basep",
+   "name": "Base pressure behind a truncated plug nozzle (Chapman-Korst)",
+   "physics_row": "The base pressure behind a truncated plug nozzle in the closed-wake regime, with and without base bleed, and the pressure ratio at which the wake closes",
+   "code": [
+    "src/lab/propulsion/basep.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/basetest.c"
+     ],
+     "against": "closed forms; wake closure within 4 % of Sieder-Katzmann 2024 (base pressure across truncations only when calibrated on both: calibrated, not validated)"
+    },
+    "integrated": {
+     "value": false
+    },
+    "mcp": {
+     "value": false
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "a C library and its test; the open-wake regime, annular bases, three-dimensional side walls"
+  },
+  {
+   "id": "fem.steady",
+   "name": "Steady conduction in a part, and the structure on it",
+   "physics_row": "Steady conduction in a part (the long-time limit; k(T) and radiation iterated), and the structure on it",
+   "code": [
+    "src/ctl/steady_run.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/steadytest.c"
+     ],
+     "against": "a transient at steady state to 4.7e-12 K; heat in equals out to 1e-13"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the engine's operation analysis_run (steady_thermal, steady_thermomechanical)",
+     "evidence": [
+      "tools/steadytest.c"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run",
+      "job_status",
+      "results_query",
+      "results_probe",
+      "results_render"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "how long the part takes to get there; the voxel staircase at curved walls (+57 K at the bore of the hollow cylinder)"
+  },
+  {
+   "id": "numerics.amg",
+   "name": "Smoothed-aggregation algebraic multigrid for the engine's symmetric systems",
+   "physics_row": "Large symmetric systems of the engine's solvers (stiffness, conduction) faster than block-Jacobi",
+   "code": [
+    "src/fem/amg.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/amgtest.c"
+     ],
+     "against": "iterations 15 to 16 (heat) and 16 to 17 (elasticity) over three refinements; the direct solver's answer to 1e-12"
+    },
+    "integrated": {
+     "value": true,
+     "how": "analysis_run's linear_solver pcg_amg, and solver auto above the direct solver's size, in the static, TET10 and thermal solvers",
+     "evidence": [
+      "src/ctl/ops_schema.json",
+      "tools/steadytest.c"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "analysis_run"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "nonsymmetric (advected) systems"
+  },
+  {
+   "id": "print.lpbf_process",
+   "name": "LPBF process checks: per-layer report, recoater risk, overheating, stress relief",
+   "physics_row": "The process checks of a metal (LPBF) build: per-layer report, recoater interference risk, overheating, stress-relief heat treatment before the cut",
+   "code": [
+    "src/ctl/lpbf_layers.h",
+    "src/mech/lpbf_heat.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c",
+      "tools/lpbfflow.py"
+     ],
+     "against": "V13 to V17 of docs/contracts/lpbf-build.md section 16 against closed forms; 47 checks over MCP"
+    },
+    "integrated": {
+     "value": true,
+     "how": "inputs of the lpbf_build job kind (layer_report, recoater, overheating, heat_treatment)",
+     "evidence": [
+      "tools/lpbfflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lpbf_build_run",
+      "job_status",
+      "results_query"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "the thermal history (the overheating check is a steady conduction indicator, not a temperature); creep during the hold; older uncovered surfaces against the blade"
+  },
+  {
+   "id": "print.lpbf_thermal",
+   "name": "A layer-lumped thermal history of an LPBF build (thermal_history), model only and not coupled to the strain",
+   "physics_row": "A layer-lumped thermal history of a metal (LPBF) build: the temperature the next layer meets, layer by layer",
+   "code": [
+    "src/ctl/lpbf_thermal.h",
+    "src/ctl/lpbf_thermal.c",
+    "src/mech/fffprint.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c",
+      "tools/lpbfflow.py"
+     ],
+     "against": "V23a to V23e of docs/contracts/lpbf-build.md section 23: lumped cooling (film, support band) and a slab's Fourier series in closed form, the growing column against an independent finite-difference solution, the layer-by-layer heat ledger, the bridge's hot spot; V23h, the review of section 23.8: a cancel during the history, the plan's layers against the build's, temperatures without a unit refused, a failed history warned in the summary; V23f over MCP"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the thermal_history input of the lpbf_build job kind; results.thermal_history, thermal_history.csv and thermal_history.json",
+     "evidence": [
+      "tools/lpbfflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lpbf_build_run",
+      "job_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "no measured temperature compared; flash deposition at a stated temperature lumps the laser path and the melt pool; no latent heat, radiation or powder; not coupled to the inherent strain (GOALS.md G20 step 9, the owner's decision)"
+  },
+  {
+   "id": "print.lpbf_compensate",
+   "name": "Distortion compensation of an LPBF part (lpbf_compensate)",
+   "physics_row": "How to pre-deform a metal part so that it prints to shape (distortion compensation)",
+   "code": [
+    "src/ctl/lpbf_compensate.h",
+    "src/geom/stlmorph.h"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c",
+      "tools/lpbfflow.py",
+      "tools/lpbfresultstest.c"
+     ],
+     "against": "the morph against closed forms (M1 to M8); one update cancels a near-linear distortion to 0.09 %; the best-fit alignment against closed forms (BF1 to BF5, the loop's refusal and stop on an ill-conditioned fit included) and alignment best_fit over MCP (F1 to F8 of lpbf-build.md section 20); the checks of section 17 over MCP (their total varies with the job_status polls)"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the lpbf_compensate job kind",
+     "evidence": [
+      "tools/lpbfflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lpbf_compensate",
+      "job_status",
+      "results_render"
+     ],
+     "note": "since 2026-11-07 tools/list serves the keys lpbf_compensate shares with lpbf_build_run as \"as in lpbf_build_run\" (docs/mcp-clients.md, Compact schemas); every call is still validated against the full schema, and openphysics-mcp --full-schemas serves it in full. Since 2026-11-08 results_render answers the picture the job drew of one build (iteration, default the best) with that build's numbers, and job_status and results_query carry the first two pictures their answer names by path (docs/mcp-clients.md, \"Pictures a result names by path\"; I5 of tools/mcplabtest.py)."
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "no printed, compensated part compared with its design yet; supports are moved, not regenerated, for the pre-deformed shape; best_fit aligns by least squares with correspondences, not by datums"
+  },
+  {
+   "id": "engine.aster",
+   "name": "Code_Aster: plasticity, buckling, modal analysis, beams and shells",
+   "physics_row": "Plasticity, buckling, modal analysis, beams and shells",
+   "code": [
+    "tools/engines/aster.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/astertest.py"
+     ],
+     "against": "A1 to A7: Timoshenko -0.79 %, Kirsch -0.20 %, the C-ring against CalculiX 2.8e-7, a thick cylinder's collapse -0.021 %, Euler's column, modal, a DKT plate -0.007 %"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the MCP server's local tool struct_aster, running Code_Aster on the Surface node",
+     "evidence": [
+      "tools/enginesflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "struct_aster",
+      "engines_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "contact, large strain, the project's own meshes"
+  },
+  {
+   "id": "engine.moose",
+   "name": "MOOSE: a second code for a kernel scenario",
+   "physics_row": "A second code for a kernel scenario: heat with elasticity, in time",
+   "code": [
+    "tools/engines/moose.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/moosetest.py",
+      "tools/enginesflow.py"
+     ],
+     "against": "the heated ring on one mesh: temperature 2.3e-4 K and displacement 1.6e-6 of the kernel's; E7 a slab's closed form",
+     "run": {
+      "tools/moosetest.py": "node: python3 tools/moosetest.py --node surface (MOOSE runs on the compute node)"
+     }
+    },
+    "integrated": {
+     "value": true,
+     "how": "the MCP server's local tool lab_moose, running MOOSE on the Surface node",
+     "evidence": [
+      "tools/enginesflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "lab_moose",
+      "engines_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "fields other than T, formulas of the fields, contact"
+  },
+  {
+   "id": "engine.foam",
+   "name": "OpenFOAM: incompressible flow with a mesher",
+   "physics_row": "Incompressible flow with a mesher: laminar and k-omega SST, steady or in time, a body in a tunnel",
+   "code": [
+    "tools/engines/foam.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/foamtest.py"
+     ],
+     "against": "F1 to F4: Schaefer and Turek, Driver and Seegmiller, Ahmed (GOALS.md G26 step 3)",
+     "run": {
+      "tools/foamtest.py": "node: python3 tools/foamtest.py launch --node surface, then python3 tools/foamtest.py check (OpenFOAM runs on the compute node)"
+     }
+    },
+    "integrated": {
+     "value": true,
+     "how": "the MCP server's local tool flow_foam; not installed on any node since the desktop node was retired on 2026-10-28 (engines_status says how to reinstall)",
+     "evidence": [
+      "tools/enginesflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "flow_foam",
+      "engines_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "not installed anywhere today; compressible, multiphase and heat in the adapter"
+  },
+  {
+   "id": "engine.additive",
+   "name": "AdditiveFOAM and ExaCA: melt pools and grains",
+   "physics_row": "Melt pools of a laser track; the grains they leave",
+   "code": [
+    "tools/engines/additivefoam.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/additivetest.py"
+     ],
+     "against": "G1 against Rosenthal's solution",
+     "run": {
+      "tools/additivetest.py": "node: python3 tools/additivetest.py launch --node surface, then python3 tools/additivetest.py check (AdditiveFOAM runs on the compute node)"
+     }
+    },
+    "integrated": {
+     "value": false
+    },
+    "mcp": {
+     "value": false
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "not installed anywhere since 2026-10-28; driven by its adapter script, not by an operation or an MCP tool; keyholes, powder"
+  },
+  {
+   "id": "engine.freecad",
+   "name": "FreeCAD: parametric parts and assemblies from constrained sketches",
+   "physics_row": "Parametric parts and assemblies from constrained sketches",
+   "code": [
+    "tools/engines/freecad_build.py"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/enginesflow.py"
+     ],
+     "against": "C1 to C3 and a two-part assembly to 1e-16 (GOALS.md G26 step 2); E3 a fully constrained wall over MCP"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the MCP server's local tool cad_freecad, FreeCAD on the Mac",
+     "evidence": [
+      "tools/enginesflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "cad_freecad",
+      "engines_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "sheet metal, surfaces"
+  },
+  {
+   "id": "engine.slicer",
+   "name": "PrusaSlicer: a slicer's toolpath, and the FFF print along it",
+   "physics_row": "A slicer's toolpath, and the print along it",
+   "code": [
+    "tools/engines/slicing.py",
+    "src/mech/gcodepath.c"
+   ],
+   "states": {
+    "implemented": {
+     "value": true
+    },
+    "verified": {
+     "value": true,
+     "tests": [
+      "tools/mechtest.c"
+     ],
+     "against": "the toolpath volume against the slicer's within 0.01 %; P-1 to P-4"
+    },
+    "integrated": {
+     "value": true,
+     "how": "the MCP server's local tool print_slice, then mech_print_run with toolpath",
+     "evidence": [
+      "tools/enginesflow.py"
+     ]
+    },
+    "mcp": {
+     "value": true,
+     "tools": [
+      "print_slice",
+      "mech_print_run",
+      "engines_status"
+     ]
+    },
+    "validated": {
+     "value": false,
+     "record": null
+    }
+   },
+   "limits": "roads within a chunk"
+  }
+ ]
+}

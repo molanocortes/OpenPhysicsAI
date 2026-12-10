@@ -174,21 +174,17 @@ JsonValue *ctl_handle_message(Engine *e, CtlSession *st, const JsonValue *msg) {
                                   "call auth with the server token before any other method");
     if (!strcmp(method, "ping")) return result_response(id, json_object());
     if (!strcmp(method, "ops.list")) {
+        /* full input schemas, as always; {"schemas": "served"} gives the ones a tool list serves (openphysics-mcp's bridge;
+         * docs/mcp-clients.md, "Compact schemas"); any other value, a string or not (a number, true, null, an object),
+         * is refused */
+        const JsonValue *sv = json_get(params, "schemas");
+        const char *which = sv ? json_str(sv) : "full";
+        if (!which || (strcmp(which, "full") && strcmp(which, "served")))
+            return ctl_error_response(id, -32602, "ops.list: schemas is full or served", "INVALID_PARAMS", NULL);
         JsonValue *r = json_object();
         json_set_string(r, "contract_version", ops_contract_version());
         JsonValue *arr = json_set_array(r, "operations");
-        for (int i = 0; i < ops_count(); i++) {
-            const OpInfo *op = ops_at(i);
-            JsonValue *o = json_object();
-            json_set_string(o, "name", op->name);
-            json_set_string(o, "title", op->title);
-            json_set_string(o, "description", op->description);
-            json_set_string(o, "kind", op->mutating ? "mutation" : "query");
-            json_set_bool(o, "idempotent", op->idempotent);
-            json_set_bool(o, "destructive", op->destructive);
-            json_set(o, "input_schema", ops_input_schema(op));
-            json_push(arr, o);
-        }
+        for (int i = 0; i < ops_count(); i++) json_push(arr, ops_list_entry(ops_at(i), !strcmp(which, "served")));
         return result_response(id, r);
     }
     const char *opname = NULL;

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Films of the lab · %BRAND%</title>
+<meta name="description" content="%FILMS_COUNT% films of what %BRAND% simulates: shocks, wakes, fire, water, fracture, heat, printing, sound, radar and spacetime. Each is a solver's own output, with how that solver was checked.">
+<meta property="og:title" content="Films of the lab · %BRAND%">
+<meta property="og:description" content="What a free, open-source physics lab simulates, in %FILMS_COUNT% films. Each is a solver's own output, with how that solver was checked.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="%URL%/films/">
+<meta property="og:image" content="%URL%/media/card.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="%URL%/media/card.jpg">
+<link rel="canonical" href="%URL%/films/">
+<meta name="theme-color" content="#F2F1EE">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/films/films.css">
+</head>
+<body>
+<a class="skip" href="#domains">Skip to the films</a>
+
+<header class="top" id="top">
+  <div class="wrap top-row">
+    <a class="wordmark" href="/" aria-label="%BRAND%, the home page"><img src="/favicon.svg" alt="" width="26" height="26"><span>%BRAND%</span></a>
+    <nav class="nav" aria-label="Pages">
+      <a href="/">Home</a>
+      <a href="/films/" aria-current="page">Films</a>
+      <a href="/lab/">Run it in your browser</a>
+      <a href="/#flags">Flags</a>
+      <a href="%REPO%">GitHub</a>
+    </nav>
+    <details class="menu">
+      <summary>Menu</summary>
+      <nav class="menu-panel" aria-label="Pages">
+        <a href="/">Home</a>
+        <a href="/#download">Download</a>
+        <a href="/lab/">Run it in your browser</a>
+        <a href="/#flags">Flags</a>
+        <a href="%REPO%">GitHub</a>
+      </nav>
+    </details>
+    <a class="btn btn-primary btn-small" href="/#download">Download</a>
+  </div>
+</header>
+
+<main>
+
+<section class="films-hero" aria-labelledby="films-title">
+  <div class="wrap">
+    <p class="label">Films</p>
+    <h1 id="films-title">What the lab simulates.</h1>
+    <p class="lead">Every film is a solver's own output. Each names the solver and how it was checked.</p>
+  </div>
+  <div class="wrap">
+  %FILMS_REEL%
+  </div>
+</section>
+
+<nav class="wrap domains" id="domains" aria-label="Films by domain">
+    %FILMS_NAV%
+</nav>
+
+  %FILMS_GRID%
+
+<section class="wrap films-end" aria-labelledby="end-title">
+  <div class="card end-card">
+    <div>
+      <p class="label">Make your own</p>
+      <h2 id="end-title">Run any of them on your own computer.</h2>
+    </div>
+    <div class="actions">
+      <a class="btn btn-primary" href="/#download">Download</a>
+      <a class="btn btn-secondary" href="/lab/">Run it in your browser</a>
+    </div>
+  </div>
+  <p class="links">
+    <a href="%REPO%/blob/main/docs/LAB.md">Everything the lab computes</a>
+    <a href="%REPO%/blob/main/docs/map/PHYSICS.md">The physics map</a>
+    <a href="%REPO%/blob/main/docs/LAB.md#is-it-right">What each solver was checked against</a>
+  </p>
+</section>
+
+</main>
+
+<dialog class="viewer" id="viewer" aria-labelledby="viewer-title">
+  <div class="viewer-box">
+    <button class="viewer-close" type="button" aria-label="Close the film"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <div class="viewer-media"><video class="viewer-film" controls muted loop playsinline preload="none"></video></div>
+    <div class="viewer-text"></div>
+  </div>
+</dialog>
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <a class="wordmark" href="/"><img src="/favicon.svg" alt="" width="22" height="22"><span>%BRAND%</span></a>
+    <p class="dim small">Code <a href="%REPO%/blob/main/LICENSE">Apache 2.0</a> · data
+      <a href="%REPO%/blob/main/LICENSE-DATA">CC BY 4.0</a> · <a href="%REPO%">source on GitHub</a></p>
+    <p class="dim small">This site sets no cookies, loads nothing from other sites and collects nothing. It is served by
+      Cloudflare Pages, which processes visitors' IP addresses to deliver it.</p>
+  </div>
+</footer>
+
+<script src="/site.js" defer></script>
+<script src="/films/films.js" defer></script>
+</body>
+</html>

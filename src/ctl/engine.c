@@ -99,9 +99,11 @@ Engine *engine_create(const EngineConfig *cfg, char *err, size_t errlen) {
     pthread_mutex_init(&e->stat_mtx, NULL);
     char rerr[512];
     e->jobs = jobs_create();
-    if (!e->jobs || !ops_registry_init(rerr, sizeof rerr)) {
-        if (err) snprintf(err, errlen, "%s", e->jobs ? rerr : "out of memory");
+    e->runs = runindex_create();
+    if (!e->jobs || !e->runs || !ops_registry_init(rerr, sizeof rerr)) {
+        if (err) snprintf(err, errlen, "%s", e->jobs && e->runs ? rerr : "out of memory");
         jobs_destroy(e->jobs);
+        runindex_free(e->runs);
         pthread_mutex_destroy(&e->mtx);
         pthread_mutex_destroy(&e->stat_mtx);
         free(e);
@@ -113,6 +115,7 @@ Engine *engine_create(const EngineConfig *cfg, char *err, size_t errlen) {
 void engine_destroy(Engine *e) {
     if (!e) return;
     jobs_destroy(e->jobs); /* cancels and joins running jobs first */
+    runindex_free(e->runs);
     project_free(e->proj);
     for (int i = 0; i < IDEM_SLOTS; i++) {
         json_free(e->idem[i].value);

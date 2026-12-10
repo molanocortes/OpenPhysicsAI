@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--ambient", type=float, default=25.0, help="air temperature, degC (assumed: not in a gcode file)")
     ap.add_argument("--material", default="pla_fff")
     ap.add_argument("--no-supports", action="store_true")
+    ap.add_argument("--chunks", type=int, default=0, help="follow the gcode's path inside each simulation layer in this many chunks "
+                                                          "(mech_print_run toolpath, GOALS.md G26 step 1); 0: each layer at once")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
@@ -65,15 +67,30 @@ def main():
     if regions > 1:
         raise SystemExit(f"at {a.mesh:g} mm the part falls into {regions} pieces: thin members are lost and a loose piece cannot be "
                          "released from the bed. Use a smaller --mesh (the run stops here instead of failing at the release).")
+    prusa = "temperature" in st and "nozzle_temperature" not in st  # PrusaSlicer's names, else OrcaSlicer's and Bambu Studio's
+    first = lambda v: float(str(v).split(",")[0])
+    nozzle = first(st["temperature"] if prusa else st["nozzle_temperature"])
+    bedt = first(st["bed_temperature"]) if prusa else first(st.get("hot_plate_temp", st.get("textured_plate_temp", 60)))
     process = {
         "layer_height": f"{a.layer:g} mm", "printed_layer_height": f"{float(st['layer_height']):g} mm",
-        "nozzle_temperature": f"{float(st['nozzle_temperature']):g} degC",
-        "bed_temperature": f"{float(st.get('hot_plate_temp', st.get('textured_plate_temp', 60))):g} degC",
+        "nozzle_temperature": f"{nozzle:g} degC",
+        "bed_temperature": f"{bedt:g} degC",
         "ambient_temperature": f"{a.ambient:g} degC",
         "deposition_rate": f"{g['mean_deposition_rate_mm3_s']:g} mm^3/s", "provenance": "user",
     }
     args = {"body": "part", "process": process, "label": f"from {Path(a.gcode).name}"}
-    if not a.no_supports and st.get("enable_support", "1") not in ("0", "false"):
+    if a.chunks > 1:
+        args["toolpath"] = {"gcode": str(Path(a.gcode).resolve()), "chunks_per_layer": a.chunks}
+    if not a.no_supports and prusa and st.get("support_material", "0") not in ("0", "false"):
+        ang = float(st.get("support_material_threshold", 0))
+        args["supports"] = {
+            "type": "block", "rule": "overhang", "critical_angle_deg": ang if ang > 0 else 45.0,
+            "critical_angle_source": f"support_material_threshold of {Path(a.gcode).name}" if ang > 0 else
+                                     "assumed: PrusaSlicer's threshold 0 means its own automatic rule, which this simulator does not have",
+            "remove": True, "source": f"slicer settings embedded in {Path(a.gcode).name}; the block support's walls are the engine's defaults",
+            "provenance": "user",
+        }
+    elif not a.no_supports and not prusa and st.get("enable_support", "1") not in ("0", "false"):
         r = float(st.get("tree_support_branch_diameter", 2)) / 2
         args["supports"] = {
             "type": "tree", "rule": "overhang", "critical_angle_deg": float(st.get("support_threshold_angle", 30)),

@@ -2,7 +2,8 @@
  *
  * CsrMatrix stores the full symmetric pattern (both triangles) in compressed sparse row form with sorted columns.
  * Solvers:
- *   - preconditioned conjugate gradients (Jacobi or nodal block-Jacobi), threaded matrix-vector products
+ *   - preconditioned conjugate gradients (Jacobi, nodal block-Jacobi or smoothed-aggregation algebraic multigrid,
+ *     amg.h), threaded matrix-vector products
  *   - sparse Cholesky (up-looking, elimination tree) with a nested-dissection ordering built from node
  *     coordinates; exact to round-off, used for small and medium systems and as the reference solver
  * All routines use double precision and report convergence diagnostics. */
@@ -36,7 +37,10 @@ double csr_memory_mb(const CsrMatrix *A);
 
 typedef bool (*SolveProgressFn)(void *ctx, int iteration, double relative_residual); /* return false to cancel */
 
-typedef enum { PRECOND_JACOBI = 0, PRECOND_BLOCK_JACOBI = 1 } PrecondType;
+typedef enum { PRECOND_JACOBI = 0, PRECOND_BLOCK_JACOBI = 1, PRECOND_AMG = 2 } PrecondType;
+
+struct Amg;        /* amg.h */
+struct AmgOptions; /* amg.h */
 
 typedef struct PcgOptions {
     PrecondType precond;
@@ -46,6 +50,11 @@ typedef struct PcgOptions {
     ThreadPool *pool;
     SolveProgressFn progress;
     void *ctx;
+    /* PRECOND_AMG (trailing, so positional initialisers elsewhere stay valid): a hierarchy built by amg_setup for this
+     * matrix and kept by the caller, to be reused by several solves; or NULL, and the solve builds one from amg_opt
+     * (NULL: scalar defaults, the pool above) and frees it at the end */
+    struct Amg *amg;
+    const struct AmgOptions *amg_opt;
 } PcgOptions;
 
 typedef struct SolveStats {
@@ -59,6 +68,12 @@ typedef struct SolveStats {
     int64_t factor_nnz;    /* direct solver: nonzeros in L */
     double factor_mb;
     double min_pivot, max_pivot; /* direct solver: range of the diagonal of L (squared = pivots) */
+    /* algebraic multigrid (zero for the other methods): the hierarchy's levels, its operator and grid complexities,
+     * the setup time (included in seconds when the solve built the hierarchy itself), and the memory it holds */
+    int amg_levels;
+    bool amg_reused; /* the hierarchy came from the caller (amg_setup_seconds is when it was built) */
+    double amg_operator_complexity, amg_grid_complexity;
+    double amg_setup_seconds, amg_mb;
 } SolveStats;
 
 bool pcg_solve(const CsrMatrix *A, const double *b, double *x, const PcgOptions *opt, SolveStats *st, char *err, size_t errlen);

@@ -14,31 +14,49 @@
 bool mg_run_drive(const JsonValue *root, const MgSpec *s, Magnet *m, const int *phase, const double *sign, int pole_pairs, double Jpk,
                   double e0, const char *out, bool quiet, LabRunInfo *info, char *err, size_t errlen);
 
-/* the 3D motor (motor3d.c) links only on macOS where MFEM is built (src/lab/lab.mk): it solves with Accelerate */
+/* the 3D motor (motor3d.c) links only on macOS where MFEM is built (src/lab/lab.mk): its curl-curl systems are nearly
+ * semidefinite and its induction system indefinite, and both rely on Accelerate's pivoted LDL^T, which the built-in
+ * sparse solver of other systems does not have (docs/lab/kernel.md, "Without Accelerate", 2026-11-07) */
 #ifdef __APPLE__
 #define NO_MAG3D "this build has no 3D magnetics: build MFEM first (make mfem), then rebuild"
 #else
-#define NO_MAG3D "3D magnetics needs macOS for now: it solves with MFEM and the sparse direct solvers of Apple's Accelerate " \
-                 "framework, which this system does not have (docs/lab/magnet.md)"
+#define NO_MAG3D "3D magnetics needs macOS for now: its nearly semidefinite and indefinite systems need the pivoted LDL^T of " \
+                 "Apple's Accelerate framework, which this system does not have (docs/lab/magnet.md)"
 #endif
-#if OPENPHYSICS_HAS_MFEM
+#if OPENPHYSICS_HAS_MFEM && defined(__APPLE__)
+#define HAS_MAG3D 1
+#else
+#define HAS_MAG3D 0
+#endif
+#if HAS_MAG3D
+#include "spdirect.h"
 bool lab_run_magnet3d(const JsonValue *root, const char *out, bool quiet, LabRunInfo *info, char *err, size_t errlen);
 bool lab_run_induction(const JsonValue *root, const char *out, bool quiet, LabRunInfo *info, char *err, size_t errlen);
+/* OPENPHYSICS_SPARSE=builtin on macOS runs as other systems do (docs/lab/kernel.md, "Without Accelerate"): 3D magnetics
+ * is refused before its mesh, by the reason other systems give, instead of failing partway on the built-in solver
+ * (the review of 2026-11-07) */
+#define NO_MAG3D_BUILTIN "3D magnetics does not run on the built-in sparse solver (OPENPHYSICS_SPARSE=builtin): its nearly " \
+                         "semidefinite and indefinite systems need the pivoted LDL^T of Apple's Accelerate framework, which the " \
+                         "built-in solver does not have; unset OPENPHYSICS_SPARSE to run it (docs/lab/magnet.md)"
 #endif
 
 bool lab_run_magnet(const JsonValue *root, const char *out, bool quiet, LabRunInfo *info, char *err, size_t errlen) {
     if (json_get(root, "induction")) {
-#if OPENPHYSICS_HAS_MFEM
-        return lab_run_induction(root, out, quiet, info, err, errlen);
-#endif
+#if HAS_MAG3D
+        if (spd_backend() == SPD_ACCELERATE) return lab_run_induction(root, out, quiet, info, err, errlen);
+        snprintf(err, errlen, "%s", NO_MAG3D_BUILTIN);
+#else
         snprintf(err, errlen, "%s", NO_MAG3D);
+#endif
         return false;
     }
     if (json_get(root, "three_d")) {
-#if OPENPHYSICS_HAS_MFEM
-        return lab_run_magnet3d(root, out, quiet, info, err, errlen);
-#endif
+#if HAS_MAG3D
+        if (spd_backend() == SPD_ACCELERATE) return lab_run_magnet3d(root, out, quiet, info, err, errlen);
+        snprintf(err, errlen, "%s", NO_MAG3D_BUILTIN);
+#else
         snprintf(err, errlen, "%s", NO_MAG3D);
+#endif
         return false;
     }
     static MgSpec s;

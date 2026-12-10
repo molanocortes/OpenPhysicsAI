@@ -4,11 +4,13 @@
 #include "../core/jschema.h"
 #include "../core/sha256.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* mech-integration: the mechanics operation fragment (src/mech/mech_ops_schema.json) */
 extern const char OPENPHYSICS_MECH_OPS_SCHEMA[];
@@ -97,6 +99,14 @@ static void registry_init_once(void) {
         info->idempotent = json_get_bool(o, "idempotent", !info->mutating);
         info->destructive = json_get_bool(o, "destructive", false);
         info->engine_lock = json_get_bool(o, "engine_lock", true);
+        const JsonValue *served = json_get(o, "served");
+        if (served) {
+            info->served_as = json_get_str(served, "same_as", NULL);
+            if (served->type != JSON_OBJECT || json_len(served) != 1 || !info->served_as) {
+                snprintf(g_err, sizeof g_err, "operation %s: served must be {\"same_as\": OPERATION}", info->name);
+                return;
+            }
+        }
         const JsonValue *props = json_get(info->input, "properties");
         if (!info->engine_lock && (json_get(props, "idempotency_key") || json_get(props, "expected_revision"))) {
             snprintf(g_err, sizeof g_err, "operation %s runs without the engine lock and cannot take idempotency_key or expected_revision", info->name);
@@ -133,6 +143,16 @@ static void registry_init_once(void) {
                 return;
             }
         }
+    for (int i = 0; i < n; i++) { /* "as in X" names an operation served in full, so a reader finds every key there */
+        if (!g_ops[i].served_as) continue;
+        int j = 0;
+        while (j < n && strcmp(g_ops[j].name, g_ops[i].served_as)) j++;
+        if (j == n || j == i || g_ops[j].served_as) {
+            snprintf(g_err, sizeof g_err, "operation %s: served.same_as %s must name another operation, one served in full", g_ops[i].name,
+                     g_ops[i].served_as);
+            return;
+        }
+    }
     g_nops = n;
     g_ready = true;
 }
@@ -199,13 +219,90 @@ JsonValue *ops_input_schema(const OpInfo *op) {
     return inline_refs(op->input, stack, 0);
 }
 
+/* ---- served schemas: a key shared with a sibling is served once, there (docs/mcp-clients.md, "Compact schemas") -------- */
+
+static char *dump_text(const JsonValue *v, size_t *n) {
+    *n = 0;
+    return json_dump(v, 0, n, NULL);
+}
+
+JsonValue *ops_served_schema(const OpInfo *op, int *ncompact) {
+    if (ncompact) *ncompact = 0;
+    JsonValue *s = ops_input_schema(op);
+    const OpInfo *sib = op->served_as ? ops_find(op->served_as) : NULL;
+    JsonValue *props = json_get(s, "properties");
+    if (!sib || !props || props->type != JSON_OBJECT) return s;
+    JsonValue *ss = ops_input_schema(sib);
+    const JsonValue *sprops = json_get(ss, "properties");
+    for (size_t i = 0; i < json_len(props); i++) {
+        const char *k = json_key_at(props, i);
+        const JsonValue *v = json_value_at(props, i), *sv = json_get(sprops, k);
+        if (!sv) continue;
+        size_t na, nb, nc;
+        char *a = dump_text(v, &na), *b = dump_text(sv, &nb);
+        if (a && b && na == nb && !memcmp(a, b, na)) {
+            JsonValue *stub = json_object();
+            const JsonValue *type = json_get(v, "type");
+            if (type) json_set(stub, "type", json_clone(type));
+            json_set(stub, "description", json_stringf("as in %s", sib->name));
+            char *c = dump_text(stub, &nc);
+            if (c && nc < na) {
+                json_set(props, k, stub); /* in place: the key keeps its position */
+                if (ncompact) (*ncompact)++;
+            } else {
+                json_free(stub);
+            }
+            free(c);
+        }
+        free(a);
+        free(b);
+    }
+    json_free(ss);
+    return s;
+}
+
+JsonValue *ops_list_entry(const OpInfo *op, bool served) {
+    int n = 0;
+    JsonValue *schema = served ? ops_served_schema(op, &n) : ops_input_schema(op);
+    JsonValue *o = json_object();
+    json_set_string(o, "name", op->name);
+    json_set_string(o, "title", op->title);
+    if (n)
+        json_set(o, "description", json_stringf("%s Keys described \"as in %s\" take the schema %s gives them, and every call is checked "
+                                                "against it in full.", op->description, op->served_as, op->served_as));
+    else
+        json_set_string(o, "description", op->description);
+    json_set_string(o, "kind", op->mutating ? "mutation" : "query");
+    json_set_bool(o, "idempotent", op->idempotent);
+    json_set_bool(o, "destructive", op->destructive);
+    json_set(o, "input_schema", schema);
+    return o;
+}
+
 /* ---- results ----------------------------------------------------------------------------------- */
 
-void op_fail(OpResult *r, NvErr code, const char *hint, const char *fmt, ...) {
-    char msg[1024];
+/* Every refusal's message is formatted here and cut at OP_MSG_CAP - 1 characters: op_fail's, and ops_validate's, which
+ * must be the message ops_invoke would answer, however long. cap may be smaller than OP_MSG_CAP. */
+enum { OP_MSG_CAP = 1024 };
+
+static void op_vformat(char *msg, size_t cap, const char *fmt, va_list ap) {
+    char full[OP_MSG_CAP];
+    vsnprintf(full, sizeof full, fmt, ap);
+    if (cap) snprintf(msg, cap, "%s", full);
+}
+
+static void op_format(char *msg, size_t cap, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(msg, sizeof msg, fmt, ap);
+    op_vformat(msg, cap, fmt, ap);
+    va_end(ap);
+}
+
+void op_fail(OpResult *r, NvErr code, const char *hint, const char *fmt, ...) {
+    char msg[OP_MSG_CAP];
+    va_list ap;
+    va_start(ap, fmt);
+    op_vformat(msg, sizeof msg, fmt, ap);
     va_end(ap);
     json_free(r->error);
     json_free(r->value);
@@ -313,7 +410,85 @@ JsonValue *op_result_json(const OpResult *r, bool include_image_data) {
 
 /* ---- dispatch ---------------------------------------------------------------------------------- */
 
-static int edit_distance(const char *a, const char *b) {
+/* the one validation of a request: the operation's input grammar against the registry, defaults applied to p */
+static bool validate_params(const OpInfo *op, JsonValue *p, JsonSchemaReport *rep) { return jschema_validate(op->input, g_root, p, true, rep); }
+
+/* The checks ops_invoke makes before an operation runs, shared with ops_validate so that their messages cannot drift
+ * apart. NV_OK with *opp and *pp set (the parameters with their defaults applied; the caller frees them); otherwise the
+ * refusal's code with its message in msg (cut as op_fail cuts it), *opp set once the operation is known, and for a
+ * refusal by the grammar its issues in *rep. */
+static NvErr check_request(const char *name, const JsonValue *params, const OpInfo **opp, JsonValue **pp, JsonSchemaReport *rep,
+                           char *msg, size_t cap) {
+    *opp = NULL;
+    *pp = NULL;
+    char err[512];
+    if (!ops_registry_init(err, sizeof err)) {
+        op_format(msg, cap, "operation registry unavailable: %s", err);
+        return NV_ERR_INTERNAL;
+    }
+    const OpInfo *op = ops_find(name);
+    if (!op) {
+        op_format(msg, cap, "unknown operation '%s'", name ? name : "(none)");
+        return NV_ERR_UNKNOWN_OPERATION;
+    }
+    *opp = op;
+    if (params && params->type != JSON_OBJECT) {
+        op_format(msg, cap, "parameters for %s must be an object, not %s", op->name, json_type_name(params->type));
+        return NV_ERR_INVALID_PARAMS;
+    }
+    JsonValue *p = params ? json_clone(params) : json_object();
+    if (!p) {
+        op_format(msg, cap, "out of memory copying parameters");
+        return NV_ERR_RESOURCE_LIMIT;
+    }
+    if (!validate_params(op, p, rep)) {
+        char text[2048];
+        jschema_report_text(rep, text, sizeof text);
+        op_format(msg, cap, "invalid parameters for %s: %s", op->name, text);
+        json_free(p);
+        return NV_ERR_INVALID_PARAMS;
+    }
+    *pp = p;
+    return NV_OK;
+}
+
+bool ops_validate(const char *name, const JsonValue *params, char *msg, size_t cap) {
+    const OpInfo *op;
+    JsonValue *p;
+    JsonSchemaReport rep;
+    if (check_request(name, params, &op, &p, &rep, msg, cap) != NV_OK) return false;
+    json_free(p);
+    if (cap) msg[0] = 0;
+    return true;
+}
+
+/* OPENPHYSICS_REQUEST_LOG=FILE: each request ops_invoke receives is appended to FILE as one line {"op", "params"?} before
+ * it is validated, so that what the test suites send can be validated again against another schema
+ * (tools/schemaverdicts.py). One write per line, so that processes sharing the file do not interleave. Off unless set. */
+static void request_log(const char *name, const JsonValue *params) {
+    const char *path = getenv("OPENPHYSICS_REQUEST_LOG");
+    if (!path || !path[0]) return;
+    JsonValue *o = json_object();
+    json_set_string(o, "op", name ? name : "");
+    if (params) json_set(o, "params", json_clone(params)); /* none given: no key (ops_invoke reads it as {}) */
+    size_t n = 0;
+    char *text = json_dump(o, 0, &n, NULL), *line = text ? realloc(text, n + 1) : NULL;
+    json_free(o);
+    if (!line) {
+        free(text);
+        return;
+    }
+    line[n] = '\n';
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, line, n + 1); /* a short write leaves a broken line, which the reader counts and reports */
+        (void)w;
+        close(fd);
+    }
+    free(line);
+}
+
+int ops_edit_distance(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
     if (la > 63 || lb > 63) return 99;
     int prev[64], cur[64];
@@ -345,44 +520,31 @@ static void copy_images(OpImage *dst, int *ndst, const OpImage *src, int nsrc) {
 
 void ops_invoke(Engine *e, const char *name, const JsonValue *params, const OpCaller *caller, OpResult *out) {
     memset(out, 0, sizeof *out);
-    char err[512];
-    if (!ops_registry_init(err, sizeof err)) {
-        op_fail(out, NV_ERR_INTERNAL, NULL, "operation registry unavailable: %s", err);
-        return;
-    }
-    int idx = -1;
-    for (int i = 0; name && i < g_nops && idx < 0; i++)
-        if (!strcmp(g_ops[i].name, name)) idx = i;
-    if (idx < 0) {
+    request_log(name, params);
+    const OpInfo *op;
+    JsonValue *p;
+    JsonSchemaReport rep;
+    char msg[OP_MSG_CAP];
+    NvErr code = check_request(name, params, &op, &p, &rep, msg, sizeof msg);
+    if (code == NV_ERR_UNKNOWN_OPERATION) {
         const char *best = NULL;
         int bd = 99;
         for (int i = 0; name && i < g_nops; i++) {
-            int d = edit_distance(name, g_ops[i].name);
+            int d = ops_edit_distance(name, g_ops[i].name);
             if (d < bd) bd = d, best = g_ops[i].name;
         }
         char hint[160];
         if (best && bd <= 4) snprintf(hint, sizeof hint, "did you mean '%s'?", best);
         else snprintf(hint, sizeof hint, "list operations with capabilities_get (MCP: tools/list)");
-        op_fail(out, NV_ERR_UNKNOWN_OPERATION, hint, "unknown operation '%s'", name ? name : "(none)");
+        op_fail(out, code, hint, "%s", msg);
         return;
     }
-    const OpInfo *op = &g_ops[idx];
-    if (params && params->type != JSON_OBJECT) {
-        op_fail(out, NV_ERR_INVALID_PARAMS, "pass the parameters as a JSON object", "parameters for %s must be an object, not %s", op->name,
-                json_type_name(params->type));
+    if (code == NV_ERR_INVALID_PARAMS && params && params->type != JSON_OBJECT) {
+        op_fail(out, code, "pass the parameters as a JSON object", "%s", msg);
         return;
     }
-    JsonValue *p = params ? json_clone(params) : json_object();
-    if (!p) {
-        op_fail(out, NV_ERR_RESOURCE_LIMIT, NULL, "out of memory copying parameters");
-        return;
-    }
-    JsonSchemaReport rep;
-    if (!jschema_validate(op->input, g_root, p, true, &rep)) {
-        char text[2048];
-        jschema_report_text(&rep, text, sizeof text);
-        op_fail(out, NV_ERR_INVALID_PARAMS, "correct the listed fields and retry; the input schema documents units, ranges and defaults",
-                "invalid parameters for %s: %s", op->name, text);
+    if (code == NV_ERR_INVALID_PARAMS) { /* refused by the input grammar */
+        op_fail(out, code, "correct the listed fields and retry; the input schema documents units, ranges and defaults", "%s", msg);
         JsonValue *issues = json_array();
         for (int i = 0; i < rep.count; i++) {
             JsonValue *is = json_object();
@@ -391,9 +553,13 @@ void ops_invoke(Engine *e, const char *name, const JsonValue *params, const OpCa
             json_push(issues, is);
         }
         op_fail_detail(out, "issues", issues);
-        json_free(p);
         return;
     }
+    if (code != NV_OK) { /* the registry unavailable, or no memory to copy the parameters */
+        op_fail(out, code, NULL, "%s", msg);
+        return;
+    }
+    const int idx = (int)(op - g_ops);
 
     if (!op->engine_lock) {
         /* job and result operations lock what they touch, so they neither wait for nor block a long operation */

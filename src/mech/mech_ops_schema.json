@@ -1,7 +1,7 @@
 {
   "$comment": "Mechanics operations of OpenPhysicsAI (robotics and mechanical testing). Merged into the navier-am contract at registry start; every name starts with mech_. 0.6.0 adds mech_print_run (job kind fff_print), whose results are the time-indexed thermal result file with elem_birth (docs/contracts/print-results.md). 0.7.0 adds lpbf_build_run (job kind lpbf_build), the inherent-strain powder-bed build (docs/contracts/lpbf-build.md).",
   "contract": "navier-mech",
-  "contract_version": "0.13.0",
+  "contract_version": "0.14.0",
   "$defs": {
     "mech_quantity": {
       "type": [
@@ -1610,6 +1610,13 @@
               }
             }
           },
+          "toolpath": {
+            "type": "object",
+            "description": "Follow the slicer's path inside each simulation layer (GOALS.md G26 step 1): the layer is laid down in chunks_per_layer chunks in the order the path reaches its elements, each at its own time, instead of all at once. gcode: a G-code file a slicer wrote for this part (PrusaSlicer, OrcaSlicer or Bambu Studio dialects; print_slice makes one). The path is centred over the part in x and y; times are the moves' lengths over their feed rates, scaled to the slicer's own estimate. More chunks follow the path more closely and cost a thermal phase each.",
+            "properties": {"gcode": {"type": "string"}, "chunks_per_layer": {"type": "integer", "minimum": 2, "maximum": 256, "default": 8}},
+            "required": ["gcode"],
+            "additionalProperties": false
+          },
           "supports": {
             "type": "object",
             "description": "Supports (docs/contracts/supports.md), the same object as lpbf_build_run's: generated under the overhangs, homogenised from the type's unit cell, deposited and heated like the part, conducting and storing heat as their band (orthotropic conductivity, capacity by solid fraction), stiff by their vertical fraction, and removed after the bed release. With supports the part may stand above the plate.",
@@ -1772,7 +1779,7 @@
       "title": "Build a laser powder-bed part layer by layer with an inherent strain",
       "kind": "mutation",
       "idempotent": true,
-      "description": "Builds the meshed part the way a powder-bed part actually distorts, as a background job of kind lpbf_build: the part sits on the plate (every node at z = 0 held), simulation layers are activated bottom to top, each layer is activated STRESS-FREE on the already deformed part below it and only then receives the orthotropic inherent strain as an eigenstrain, and the whole active part re-equilibrates. After the last layer the cut removes the elements the wire crosses and the part springs back. Reported: the tip deflection before and after the cut and the springback (largest u_z over the free end, +z up). Results go into the ordinary time-indexed result file with one stored time per layer and one after the cut, with elem_birth, elem_death and elem_group, so results_query and the application's slider show the build growing and the cut; there is no temperature field. SCOPE: the inherent strain is a CALIBRATED INPUT, not a material property; there is no plasticity, no thermal history and no support model, and no measurement it has been compared with is part of this repository. mode whole_part strains everything at once and exists only as a cross-check. Refuses a stale mesh, a strain, cut or material without provenance, a part that does not rest on the plate, more than one body, and a cut that crosses no element.",
+      "description": "Builds the meshed part the way a powder-bed part actually distorts, as a background job of kind lpbf_build: the part sits on the plate (every node of its lowest plane held, or z = 0 under supports), simulation layers are activated bottom to top, each layer is activated STRESS-FREE on the already deformed part below it and only then receives the orthotropic inherent strain as an eigenstrain, and the whole active part re-equilibrates. Then, where asked, the cut and the support removal, and with service {} the as-built part under the project's own supports, loads and gravity (results.service: the peak von Mises with its residual and load parts, the yield margin, the plastic strain the load added, the nominal static peak; lpbf-build.md section 19). Inputs it already has are used: the material assigned to the body gives E and nu (and, for plasticity without a yield strength, the yield strength and hardening); an inline material must agree with it or the build is refused. The inherent strain is three typed numbers with a provenance and a source, or an entry of the engine's sourced library (inherent_strain {\"library\": id}, src/ctl/lpbf_strains.json); with neither the build is refused. It may also be given in the scan frame (frame scan: e_parallel along the scan vectors, e_perpendicular across them, e_zz) with a scan_strategy, the machine angle of every printed layer's hatch, each layer's tensor turned by its angle minus the plate angle and averaged over the printed layers a simulation layer lumps; a machine-frame tensor may carry shears, and build_orientation takes an angle (lpbf-build.md section 21). Reported for any part: the distortion after the build, after the cut and after the support removal (largest |u| and where, the extremes of each component, nominal against deformed bounding box, and best_fit: the form deviation after a least-squares rigid alignment of the part's nodes, with the rotation and translation it removed, lpbf-build.md section 20), the Gauss-point peak von Mises (over every element, and apart for the part and for the supports) with a YIELD_EXCEEDED warning when the part's peak is above the yield strength (yield_check.scope all_elements: any element's), and, only for a cantilever cut (cut.from_x > 0), the tip deflection and springback. The result file holds per stored time the nodal displacement and von Mises, per element the stress tensor and, with plasticity, the equivalent plastic strain, with elem_birth, elem_death and elem_group; results_query, results_probe and results_render read stress, principal_stress and equivalent_plastic_strain. There is no temperature field in results.nvt; thermal_history adds a layer-lumped thermal history in results.thermal_history, model only and not coupled to the strain (lpbf-build.md section 23). SCOPE: the inherent strain is a CALIBRATED INPUT, not a material property; no thermal history acting on the strain, no temperature-dependent properties, heat treatment or plate deformation. mode whole_part strains everything at once and exists only as a cross-check. Refuses a stale mesh, a strain or cut without provenance, an inline material that conflicts with the assigned one, a part that does not rest on the plate, more than one body, and a cut that crosses no element. docs/contracts/lpbf-build.md",
       "input": {
         "type": "object",
         "properties": {
@@ -1782,13 +1789,12 @@
             "description": "the built body; the only meshed body by default"
           },
           "build_orientation": {
-            "type": "string",
-            "enum": [
-              "X",
-              "Y"
+            "type": [
+              "string",
+              "number"
             ],
             "default": "X",
-            "description": "the machine axis the part's long axis lay along. Y swaps exx and eyy, because the strain is given in the machine frame and the mesh has the part's long axis along model x"
+            "description": "the machine axis the part's long axis lay along. Y swaps exx and eyy, because the strain is given in the machine frame and the mesh has the part's long axis along model x. Or that axis's machine angle in degrees from X toward Y (45 or \"45 deg\"): it turns the strain tensor relative to the mesh and moves nothing else, not the part, the plate, the cut or the recoater (lpbf-build.md section 21)"
           },
           "layer_thickness_sim": {
             "oneOf": [
@@ -1824,10 +1830,67 @@
               "max_element_size"
             ]
           },
+          "scan_strategy": {
+            "type": "object",
+            "description": "With inherent_strain.frame scan: the machine angle of the scan vectors of every printed layer, from X toward Y, layer 0 the first on the plate (start_angle_deg and rotation_per_layer_deg, or angles_deg taken in turn), the printed layer with its source, and the schedule's provenance and source. Each printed layer's tensor is turned by its angle minus the plate angle and averaged over the printed layers each simulation layer lumps. Refused without printed_layer, its source or provenance (lpbf-build.md section 21)",
+            "properties": {
+              "start_angle_deg": {
+                "type": "number"
+              },
+              "rotation_per_layer_deg": {
+                "type": "number"
+              },
+              "angles_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 1,
+                "maxItems": 64
+              },
+              "printed_layer": {
+                "type": "object",
+                "properties": {
+                  "thickness": {
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "maxLength": 159
+                  }
+                },
+                "additionalProperties": false
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "published",
+                  "measured",
+                  "calibrated",
+                  "inferred",
+                  "assumed"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 159
+              }
+            },
+            "additionalProperties": false
+          },
           "inherent_strain": {
             "type": "object",
-            "description": "the calibrated eigenstrain, in the machine frame: three numbers with a provenance and a source",
+            "description": "the calibrated eigenstrain, in the machine frame: three numbers with a provenance and a source, or {\"library\": id} for an entry of the engine's sourced library (each entry records what it was fitted on and how far it carried; using it outside that is warned); or frame scan with a scan_strategy. Required: there is no default",
             "properties": {
+              "library": {
+                "type": "string",
+                "maxLength": 63,
+                "description": "an id of src/ctl/lpbf_strains.json: in625_eos_m270_amb2018_bridge (IN625, EOS M270, 20 um, fitted on NIST AM-Bench 2018, 29 % low blind on IN718) or in718_ammt_amb2022_bridge (IN718, NIST AMMT, 40 um, fitted on NIST AM-Bench 2022 after its blind test); not together with exx, eyy, ezz"
+              },
               "exx": {
                 "type": "number"
               },
@@ -1835,6 +1898,29 @@
                 "type": "number"
               },
               "ezz": {
+                "type": "number"
+              },
+              "exy": {
+                "type": "number",
+                "description": "optional tensor shears exy, eyz, ezx (eps_xy, not gamma_xy), machine frame"
+              },
+              "eyz": {
+                "type": "number"
+              },
+              "ezx": {
+                "type": "number"
+              },
+              "frame": {
+                "type": "string",
+                "description": "machine (the default) or scan, read by the first word (so a summary's own frame text reads back): scan takes e_parallel along the scan vectors, e_perpendicular across them, e_zz vertical, turned per printed layer by scan_strategy"
+              },
+              "e_parallel": {
+                "type": "number"
+              },
+              "e_perpendicular": {
+                "type": "number"
+              },
+              "e_zz": {
                 "type": "number"
               },
               "provenance": {
@@ -1851,12 +1937,59 @@
                 "type": "string",
                 "maxLength": 159,
                 "description": "free text naming the fit or the document"
+              },
+              "fitted": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "what an lpbf_calibrate fit was made on, as its summary writes it (docs/contracts/lpbf-build.md section 22.1): given back with the fitted tensor, the build records it in model.inherent_strain.fitted. Optional; it does not change the strain",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "maxLength": 31
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "target_source": {
+                    "type": "string",
+                    "maxLength": 191
+                  },
+                  "target_provenance": {
+                    "type": "string",
+                    "maxLength": 23
+                  },
+                  "tip_uz_after_cut_x_mm": {
+                    "type": "number"
+                  },
+                  "tip_uz_after_cut_y_mm": {
+                    "type": "number"
+                  },
+                  "element_size_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "layer_thickness_mm": {
+                    "type": "number"
+                  },
+                  "frame": {
+                    "type": "string",
+                    "enum": [
+                      "machine",
+                      "scan"
+                    ]
+                  }
+                }
               }
             }
           },
           "material": {
             "type": "object",
-            "description": "elastic constants. A body loaded only by an eigenstrain has a displacement field independent of the modulus; it sets the stresses",
+            "description": "elastic constants, optional: without them the material assigned to the body gives E and nu at 20 degC; given, they must agree with it (E within 1e-6 relative, nu within 1e-6) or the build is refused. A body loaded only by an eigenstrain has a displacement field independent of the modulus; it sets the stresses",
             "properties": {
               "youngs_modulus": {
                 "oneOf": [
@@ -1891,7 +2024,29 @@
           },
           "plasticity": {
             "type": "object",
-            "description": "Plasticity. Absent means the build is elastic, which is the same single solve it has always been. Given, the build uses J2 (von Mises) yield with isotropic linear hardening and a radial return at the Gauss points, and each layer is solved with a modified Newton loop on the elastic operator. A yield strength is a material property, not a knob: source and provenance are required. See docs/contracts/lpbf-build.md section 9.",
+            "description": "Plasticity. Absent means the build is elastic, which is the same single solve it has always been. Given, the build uses J2 (von Mises) yield with isotropic linear hardening and a radial return at the Gauss points, and each layer is solved with a modified Newton loop on the elastic operator. A yield strength is a material property, not a knob: given here it needs a source and a provenance; left out, the assigned material's yield_strength_pa (and hardening_modulus_pa unless given) is used with its own source, and a material that states none is refused. plasticity {} is enough. See docs/contracts/lpbf-build.md sections 9 and 15.",
+            "anyOf": [
+              {
+                "properties": {
+                  "yield_strength": {},
+                  "source": {},
+                  "provenance": {}
+                },
+                "required": [
+                  "yield_strength",
+                  "source",
+                  "provenance"
+                ]
+              },
+              {
+                "properties": {
+                  "yield_strength": {
+                    "type": "null",
+                    "description": "absent: the assigned material gives the yield strength"
+                  }
+                }
+              }
+            ],
             "properties": {
               "yield_strength": {
                 "type": [
@@ -1905,8 +2060,7 @@
                   "number",
                   "string"
                 ],
-                "default": 0,
-                "description": "Linear isotropic hardening modulus H, e.g. \"1.95 GPa\". 0 is elastic-perfectly-plastic."
+                "description": "Linear isotropic hardening modulus H, e.g. \"1.95 GPa\". 0 is elastic-perfectly-plastic. Absent: 0 with a yield strength given here; the material's hardening_modulus_pa (0 when it states none) when the yield strength comes from the material."
               },
               "source": {
                 "type": "string",
@@ -1922,7 +2076,7 @@
                 "minimum": 1,
                 "maximum": 200,
                 "default": 80,
-                "description": "Newton iterations allowed per layer. A step that does not converge fails the job."
+                "description": "Newton iterations allowed per layer. A step that does not converge fails the job, except a step of the service stage, which keeps the build and reports results.service.converged false."
               },
               "tolerance": {
                 "type": "number",
@@ -1931,12 +2085,7 @@
                 "default": 1e-06,
                 "description": "Relative residual over the free equations at which a step is accepted. The default was measured, not chosen: on the cantilever 1e-6 moves the tip deflection by 0.009 per cent against 1e-8 and costs 38 per cent less, and 1e-5 moves it by 0.05 per cent."
               }
-            },
-            "required": [
-              "yield_strength",
-              "source",
-              "provenance"
-            ]
+            }
           },
           "cut": {
             "type": "object",
@@ -2152,6 +2301,29 @@
             "default": "layer_by_layer",
             "description": "whole_part activates and strains everything at once: the cross-check against an independent model, never a production answer"
           },
+          "yield_check": {
+            "type": "object",
+            "description": "Which elements the YIELD_EXCEEDED warning and checks.yield look at. The default scope is the part: the Gauss-point peak over the part's own elements (supports and islands left out), because a support is a homogenised stand-in whose stress can far exceed anything in the part. all_elements takes the peak over every element, supports included, as the check did before 2026-10-29. The result always carries both peaks (peak_von_mises_gauss_point_part, peak_von_mises_gauss_point_supports, and peak_von_mises_gauss_point over every element)",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "part",
+                  "all_elements"
+                ],
+                "default": "part"
+              }
+            }
+          },
+          "floating": {
+            "type": "string",
+            "enum": [
+              "with_layer",
+              "defer"
+            ],
+            "default": "with_layer",
+            "description": "Pieces of the voxel mesh that share no face with the grounded part while they are built (a wall thinner than two elements over a channel can leave them). with_layer activates every element with its layer, as always; such a piece then floats and the stiffness matrix can be singular. defer activates an element with its layer only if its piece, joined across faces through the active elements and its layer's own, reaches a node the plate holds; otherwise it waits and is activated, and given its inherent strain, with the first layer that joins it to the grounded part, and a piece never joined is never activated (never born in the result file; its part elements are counted with the islands the support removal takes away). The summary's results.floating lists the elements activated late, the most layers one waited, and the elements never activated with their indices. The waiting is an artefact of cells larger than half the wall: compare two element sizes. GOALS.md G19 step 9."
+          },
           "numerics": {
             "type": "object",
             "properties": {
@@ -2179,12 +2351,236 @@
           "allow_duplicate": {
             "type": "boolean",
             "default": false
+          },
+          "layer_report": {
+            "type": "boolean",
+            "default": true,
+            "description": "The per-layer report (docs/contracts/lpbf-build.md section 16): for each simulation layer its z range, the active part volume, the new cross-section, the overhang over powder and over supports, the largest displacement, the largest rise of the new top surface above its nominal height and the largest von Mises. In the summary under results.layer_report (every row up to 60 layers) and in layers.csv and layers.json beside results.nvt. It also drives the recoater check."
+          },
+          "recoater": {
+            "type": "object",
+            "description": "Recoater interference risk: a layer is flagged when any point of its new top surface rose above its nominal height by more than the clearance, with the five highest points (x, y) per flagged layer, in results.recoater. Default clearance: the simulation layer thickness, because the recoater spreads the next layer of powder at that depth; with lumped simulation layers that is lenient, so give the machine's powder layer to check against the real blade gap.",
+            "properties": {
+              "clearance": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "A length, e.g. \"0.03 mm\"."
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 159,
+                "description": "Where the clearance comes from (the machine's layer thickness, a blade gap)."
+              }
+            },
+            "additionalProperties": false
+          },
+          "overheating": {
+            "type": [
+              "boolean",
+              "object"
+            ],
+            "description": "The overheating indicator: per layer one steady heat-conduction solve on the active part and supports, a uniform flux into the new layer's top faces, the plate at a fixed temperature, other faces adiabatic. Reported in results.overheating as the conduction length k (T - T_plate) / q (mm) and the hot-spot index (largest over the layer's mean), with the five worst layers; no material value is needed. An indicator of where heat accumulates, not a temperature. Off by default (one solve per layer); refused with adaptive_mesh. true, or {\"flag_above\": 2} to list the layers above that index.",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "flag_above": {
+                "type": "number",
+                "minimum": 1,
+                "description": "List the layers whose hot-spot index exceeds this ratio."
+              }
+            },
+            "additionalProperties": false
+          },
+          "heat_treatment": {
+            "type": "object",
+            "description": "Stress relief between the build and the cut: every Gauss-point stress capped at the von Mises yield stress at the treatment temperature (perfectly plastic radial return, the hydrostatic part kept), then the part re-equilibrated on the plate with the build's modified Newton loop; the cut and the support removal follow, so the springback changes accordingly. With youngs_modulus_at_temperature the cap is yield_strength_at_temperature times E / E(T). The yield stress at temperature is a material property: refused without provenance and source; none ships with the engine. Reported in results.heat_treatment; the treated state is one more stored time. Creep during the hold, recovery of hardening and a plate of another material are not modelled.",
+            "properties": {
+              "temperature": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "The treatment temperature, e.g. \"300 degC\"."
+              },
+              "yield_strength_at_temperature": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "The yield stress at the treatment temperature, e.g. \"120 MPa\"."
+              },
+              "youngs_modulus_at_temperature": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Optional: the Young's modulus at the treatment temperature; the cap becomes yield_strength_at_temperature x E / E(T)."
+              },
+              "hold_time": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Optional, recorded: e.g. \"2 h\". The cap does not depend on it."
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "measured",
+                  "published",
+                  "user",
+                  "assumed",
+                  "inferred",
+                  "calibrated"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 199,
+                "description": "The document or test the yield stress at temperature comes from."
+              },
+              "max_iterations": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5000,
+                "default": 1000,
+                "description": "Modified Newton iterations allowed for the relaxation; a cap far below the stress needs many (V17: 179 at half the stress, 629 at a tenth)."
+              },
+              "tolerance": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 0.001,
+                "default": 1e-08
+              }
+            },
+            "required": [
+              "temperature",
+              "yield_strength_at_temperature",
+              "provenance",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "service": {
+            "type": "object",
+            "description": "The service stage (docs/contracts/lpbf-build.md section 19): after the build's last stage (the cut, the support removal) the part, on the same model, is taken off the plate if the plate still holds it (held 3-2-1 on its lowest plane, the plate's forces released onto it), mounted stress-free in the project's own fixed selections (as analysis_run maps them) and loaded by the project's loads and its gravity condition in one step, J2 continuing from the residual state when plasticity is on. One more stored time in results.nvt (stage 3, service), which results operations show by default (results.service.as_built_time_index is the as-built state), and results.service: the peak Gauss-point von Mises of the part with its service-only and residual-only parts at that point and where, the margin and reserve factor against the assigned material's yield strength with its source, the plastic strain the load added, the largest displacement, the fixture's reactions against the applied loads, and the nominal static peak (solid_solve on the same part without residual stress) for comparison; labelled model_only, because the inherent strain was fitted on distortion. {} takes every mechanical condition of the project. Refused before any job: adaptive_mesh; no supports or supports that leave a rigid-body motion (INSUFFICIENT_CONSTRAINTS); no load; prescribed non-zero displacements, rotated frictionless, coupled or cyclic conditions; supports.remove false; a condition whose selection lies wholly or partly on the kerf, an explicit support region or a piece the cut or the support removal leaves apart from the part. Not modelled: contact with the fixture, preload, a load history beyond one step, temperature in service, fatigue",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "thermal_history": {
+            "type": "object",
+            "description": "A layer-lumped thermal history of the build (docs/contracts/lpbf-build.md section 23), model only and NOT coupled to the inherent strain: the FFF print engine's thermal half with its mechanics off on the build's own voxels and supports, each simulation layer deposited at once at deposition_temperature where it rests on the plate or on deposited material, conducting with the assigned material's k(T), rho(T), cp(T), the plate held at plate_temperature, every other face adiabatic unless a film_coefficient to a gas_temperature is given, each layer cooling for n x layer_time (n = simulation layer / printed layer), or n x recoat_time plus its scanned volume over hatch_spacing x speed x printed_layer_thickness. Reported in results.thermal_history: per layer the new top's mean and hottest temperature when the next layer arrives and where, the hottest point, the volume mean, the heat ledger (deposited, plate, gas, stored), the elements deposited late or never; thermal_history.csv and .json beside results.nvt. An indicator in kelvin, not a measured temperature: no laser path, latent heat, radiation or powder. Refused: a material without conductivity, specific heat or density, adaptive_mesh, mode whole_part, missing provenance or source, a temperature without its unit, plate nodes that are not the mesh's lowest node plane. A cancel stops it at its next layer; a failed history leaves the build standing and warns THERMAL_HISTORY_FAILED. Every mechanical number of the build is the same with it as without it.",
+            "properties": {
+              "deposition_temperature": {
+                "type": "string",
+                "description": "The temperature a lumped layer is deposited at, with its unit, e.g. \"1260 degC\", or \"solidus\" or \"liquidus\": the assigned material's, with its source. A bare number is refused (lpbf-build.md section 23.8)."
+              },
+              "plate_temperature": {
+                "type": "string",
+                "description": "The build plate's temperature (the preheat), with its unit, e.g. \"80 degC\" or \"353.15 K\". A bare number is refused."
+              },
+              "layer_time": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "The time of one printed layer, recoat and exposure, e.g. \"20 s\"; or recoat_time with scan."
+              },
+              "recoat_time": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "The recoat time of one printed layer, e.g. \"8 s\", with scan."
+              },
+              "scan": {
+                "type": "object",
+                "description": "The exposure time from the scanned volume: speed and hatch_spacing.",
+                "properties": {
+                  "speed": {
+                    "type": [
+                      "number",
+                      "string"
+                    ],
+                    "description": "e.g. \"960 mm/s\"."
+                  },
+                  "hatch_spacing": {
+                    "type": [
+                      "number",
+                      "string"
+                    ],
+                    "description": "e.g. \"0.11 mm\"."
+                  }
+                },
+                "required": [
+                  "speed",
+                  "hatch_spacing"
+                ],
+                "additionalProperties": false
+              },
+              "printed_layer_thickness": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "The machine's layer, e.g. \"0.04 mm\"; it must agree with scan_strategy's when both are given."
+              },
+              "film_coefficient": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Optional, W/(m^2 K) on every exposed face; 0 or absent: adiabatic outside the plate."
+              },
+              "gas_temperature": {
+                "type": "string",
+                "description": "Required with a film coefficient above 0, with its unit, e.g. \"40 degC\". A bare number is refused."
+              },
+              "report_above": {
+                "type": "string",
+                "description": "Optional temperature with its unit, e.g. \"300 degC\": list the layers whose new top is hotter than this when the next layer arrives. A bare number is refused."
+              },
+              "substeps": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 400,
+                "default": 16,
+                "description": "Thermal substeps per simulation layer (lpbf-build.md section 23.6 gives their accuracy)."
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "measured",
+                  "published",
+                  "user",
+                  "assumed",
+                  "inferred",
+                  "calibrated"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 199,
+                "description": "Where the process values come from (the machine's process sheet)."
+              }
+            },
+            "required": [
+              "deposition_temperature",
+              "plate_temperature",
+              "printed_layer_thickness",
+              "provenance",
+              "source"
+            ],
+            "additionalProperties": false
           }
         },
-        "required": [
-          "inherent_strain",
-          "material"
-        ]
+        "required": []
       }
     },
     {
@@ -2193,6 +2589,7 @@
       "kind": "query",
       "idempotent": true,
       "description": "The supports lpbf_build_run would get, without building: the type and every parameter with its source (defaults listed as assumed), the overhang faces served and those left (steeper than the angle, or standing on the part), the support volume, the contact area on the part, and the homogenised properties derived by solving the type's unit cell (stiffness and conduction, vertical and lateral, by depth band). Takes the same input as lpbf_build_run; the inherent strain may be left out. docs/contracts/supports.md.",
+      "served": {"same_as": "lpbf_build_run"},
       "input": {
         "type": "object",
         "properties": {
@@ -2202,13 +2599,12 @@
             "description": "the built body; the only meshed body by default"
           },
           "build_orientation": {
-            "type": "string",
-            "enum": [
-              "X",
-              "Y"
+            "type": [
+              "string",
+              "number"
             ],
             "default": "X",
-            "description": "the machine axis the part's long axis lay along. Y swaps exx and eyy, because the strain is given in the machine frame and the mesh has the part's long axis along model x"
+            "description": "the machine axis the part's long axis lay along. Y swaps exx and eyy, because the strain is given in the machine frame and the mesh has the part's long axis along model x. Or that axis's machine angle in degrees from X toward Y (45 or \"45 deg\"): it turns the strain tensor relative to the mesh and moves nothing else, not the part, the plate, the cut or the recoater (lpbf-build.md section 21)"
           },
           "layer_thickness_sim": {
             "oneOf": [
@@ -2271,6 +2667,53 @@
                 "type": "string",
                 "maxLength": 159,
                 "description": "free text naming the fit or the document"
+              },
+              "fitted": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "what an lpbf_calibrate fit was made on, as its summary writes it (docs/contracts/lpbf-build.md section 22.1): given back with the fitted tensor, the build records it in model.inherent_strain.fitted. Optional; it does not change the strain",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "maxLength": 31
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "target_source": {
+                    "type": "string",
+                    "maxLength": 191
+                  },
+                  "target_provenance": {
+                    "type": "string",
+                    "maxLength": 23
+                  },
+                  "tip_uz_after_cut_x_mm": {
+                    "type": "number"
+                  },
+                  "tip_uz_after_cut_y_mm": {
+                    "type": "number"
+                  },
+                  "element_size_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "layer_thickness_mm": {
+                    "type": "number"
+                  },
+                  "frame": {
+                    "type": "string",
+                    "enum": [
+                      "machine",
+                      "scan"
+                    ]
+                  }
+                }
               }
             }
           },
@@ -2312,6 +2755,28 @@
           "plasticity": {
             "type": "object",
             "description": "Plasticity. Absent means the build is elastic, which is the same single solve it has always been. Given, the build uses J2 (von Mises) yield with isotropic linear hardening and a radial return at the Gauss points, and each layer is solved with a modified Newton loop on the elastic operator. A yield strength is a material property, not a knob: source and provenance are required. See docs/contracts/lpbf-build.md section 9.",
+            "anyOf": [
+              {
+                "properties": {
+                  "yield_strength": {},
+                  "source": {},
+                  "provenance": {}
+                },
+                "required": [
+                  "yield_strength",
+                  "source",
+                  "provenance"
+                ]
+              },
+              {
+                "properties": {
+                  "yield_strength": {
+                    "type": "null",
+                    "description": "absent: the assigned material gives the yield strength"
+                  }
+                }
+              }
+            ],
             "properties": {
               "yield_strength": {
                 "type": [
@@ -2325,8 +2790,7 @@
                   "number",
                   "string"
                 ],
-                "default": 0,
-                "description": "Linear isotropic hardening modulus H, e.g. \"1.95 GPa\". 0 is elastic-perfectly-plastic."
+                "description": "Linear isotropic hardening modulus H, e.g. \"1.95 GPa\". 0 is elastic-perfectly-plastic. Absent: 0 with a yield strength given here; the material's hardening_modulus_pa (0 when it states none) when the yield strength comes from the material."
               },
               "source": {
                 "type": "string",
@@ -2351,12 +2815,7 @@
                 "default": 1e-06,
                 "description": "Relative residual over the free equations at which a step is accepted. The default was measured, not chosen: on the cantilever 1e-6 moves the tip deflection by 0.009 per cent against 1e-8 and costs 38 per cent less, and 1e-5 moves it by 0.05 per cent."
               }
-            },
-            "required": [
-              "yield_strength",
-              "source",
-              "provenance"
-            ]
+            }
           },
           "cut": {
             "type": "object",
@@ -2602,7 +3061,6 @@
           }
         },
         "required": [
-          "material",
           "supports"
         ]
       }
@@ -2613,6 +3071,7 @@
       "kind": "mutation",
       "idempotent": true,
       "description": "Fits the in-plane inherent strain of one scan strategy to the measured tip deflection of a calibration cantilever, as a background job of kind lpbf_calibrate. An inherent strain is not a material property: it belongs to the model that produced it, to its element size, its simulation layer thickness and its material law, so a tensor calibrated in another tool is a cross-check and never a prediction. Given the measured deflection after the cut in BOTH build orientations, this adjusts exx and eyy until both simulated deflections match, on the same layer-by-layer build that lpbf_build_run performs. ezz is held, not fitted: two deflections cannot separate three components. The model is linear in the inherent strain, so a bounded secant (one finite-difference Jacobian, then Broyden updates) usually converges in one step; each trial costs two builds and the total is capped. The summary carries the fitted tensor with a source that names this fit and the cases it was fitted on, the achieved deflections and their errors, and the whole iteration history. Scope: the fit matches deflection only, so it is not evidence about stress, and it absorbs every error of the model it was fitted with.",
+      "served": {"same_as": "lpbf_build_run"},
       "input": {
         "type": "object",
         "properties": {
@@ -2695,9 +3154,61 @@
               "provenance"
             ]
           },
+          "scan_strategy": {
+            "type": "object",
+            "description": "as in lpbf_build_run (lpbf-build.md section 21)",
+            "properties": {
+              "start_angle_deg": {
+                "type": "number"
+              },
+              "rotation_per_layer_deg": {
+                "type": "number"
+              },
+              "angles_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 1,
+                "maxItems": 64
+              },
+              "printed_layer": {
+                "type": "object",
+                "properties": {
+                  "thickness": {
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "maxLength": 159
+                  }
+                },
+                "additionalProperties": false
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "published",
+                  "measured",
+                  "calibrated",
+                  "inferred",
+                  "assumed"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 159
+              }
+            },
+            "additionalProperties": false
+          },
           "inherent_strain": {
             "type": "object",
-            "description": "Optional starting point for the fit. It changes the path, not the answer; give the tensor of a neighbouring strategy to save a step. exx and eyy are used; ezz comes from fit.ezz.",
+            "description": "Optional starting point for the fit. It changes the path, not the answer; give the tensor of a neighbouring strategy to save a step. exx and eyy are used (e_parallel and e_perpendicular with frame scan and a scan_strategy, fitted for that schedule); ezz comes from fit.ezz.",
             "properties": {
               "exx": {
                 "type": "number"
@@ -2706,6 +3217,19 @@
                 "type": "number"
               },
               "ezz": {
+                "type": "number"
+              },
+              "frame": {
+                "type": "string",
+                "description": "machine (the default) or scan, read by the first word (so a summary's own frame text reads back): scan takes e_parallel along the scan vectors, e_perpendicular across them, e_zz vertical, turned per printed layer by scan_strategy"
+              },
+              "e_parallel": {
+                "type": "number"
+              },
+              "e_perpendicular": {
+                "type": "number"
+              },
+              "e_zz": {
                 "type": "number"
               },
               "provenance": {
@@ -2722,6 +3246,53 @@
                 "type": "string",
                 "maxLength": 159,
                 "description": "free text naming the fit or the document"
+              },
+              "fitted": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "what an lpbf_calibrate fit was made on, as its summary writes it (docs/contracts/lpbf-build.md section 22.1): given back with the fitted tensor, the build records it in model.inherent_strain.fitted. Optional; it does not change the strain",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "maxLength": 31
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "target_source": {
+                    "type": "string",
+                    "maxLength": 191
+                  },
+                  "target_provenance": {
+                    "type": "string",
+                    "maxLength": 23
+                  },
+                  "tip_uz_after_cut_x_mm": {
+                    "type": "number"
+                  },
+                  "tip_uz_after_cut_y_mm": {
+                    "type": "number"
+                  },
+                  "element_size_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "layer_thickness_mm": {
+                    "type": "number"
+                  },
+                  "frame": {
+                    "type": "string",
+                    "enum": [
+                      "machine",
+                      "scan"
+                    ]
+                  }
+                }
               }
             }
           },
@@ -2736,7 +3307,7 @@
               },
               "tolerance_pct": {
                 "type": "number",
-                "minimum": 0.01,
+                "minimum": 1e-09,
                 "maximum": 25,
                 "default": 1.0,
                 "description": "Each simulated deflection must come within this percentage of its measurement."
@@ -2763,6 +3334,412 @@
           "material": {
             "type": "object",
             "description": "elastic constants. A body loaded only by an eigenstrain has a displacement field independent of the modulus; it sets the stresses",
+            "properties": {
+              "youngs_modulus": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "for example \"70000 MPa\""
+              },
+              "poissons_ratio": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.49
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "inferred",
+                  "calibrated",
+                  "default"
+                ],
+                "description": "required"
+              }
+            },
+            "required": [
+              "provenance"
+            ]
+          },
+          "plasticity": {
+            "type": "object",
+            "description": "Plasticity. Absent means the build is elastic, which is the same single solve it has always been. Given, the build uses J2 (von Mises) yield with isotropic linear hardening and a radial return at the Gauss points, and each layer is solved with a modified Newton loop on the elastic operator. A yield strength is a material property, not a knob: source and provenance are required. See docs/contracts/lpbf-build.md section 9.",
+            "anyOf": [
+              {
+                "properties": {
+                  "yield_strength": {},
+                  "source": {},
+                  "provenance": {}
+                },
+                "required": [
+                  "yield_strength",
+                  "source",
+                  "provenance"
+                ]
+              },
+              {
+                "properties": {
+                  "yield_strength": {
+                    "type": "null",
+                    "description": "absent: the assigned material gives the yield strength"
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "yield_strength": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Initial yield stress, e.g. \"292 MPa\"."
+              },
+              "hardening_modulus": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Linear isotropic hardening modulus H, e.g. \"1.95 GPa\". 0 is elastic-perfectly-plastic. Absent: 0 with a yield strength given here; the material's hardening_modulus_pa (0 when it states none) when the yield strength comes from the material."
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 191,
+                "description": "Where the yield strength comes from."
+              },
+              "provenance": {
+                "type": "string",
+                "description": "measured, published, user, assumed, inferred or calibrated."
+              },
+              "max_iterations": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "default": 80,
+                "description": "Newton iterations allowed per layer. A step that does not converge fails the job."
+              },
+              "tolerance": {
+                "type": "number",
+                "minimum": 1e-14,
+                "maximum": 0.1,
+                "default": 1e-06,
+                "description": "Relative residual over the free equations at which a step is accepted. The default was measured, not chosen: on the cantilever 1e-6 moves the tip deflection by 0.009 per cent against 1e-8 and costs 38 per cent less, and 1e-5 moves it by 0.05 per cent."
+              }
+            }
+          },
+          "cut": {
+            "type": "object",
+            "description": "separation from the plate: every element whose z extent crosses the kerf band is removed and the part re-equilibrates. Omit for no cut",
+            "properties": {
+              "height": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "height of the cut above the plate (\"2.5 mm\")"
+              },
+              "kerf": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "material the cut removes (\"0.3 mm\")"
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "inferred",
+                  "calibrated",
+                  "assumed"
+                ],
+                "description": "required; for the validation cantilever these two are assumed, not published"
+              },
+              "from_x": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "the cut acts only beyond this distance from the part's own minimum x (its fixed end), so what lies before it keeps the part on the plate (the wire enters from the free end and stops at the solid block). Measured from the part, not from the build frame, because the mesher centres the geometry. Default 0: the whole section is cut, which detaches the part"
+              }
+            },
+            "required": [
+              "height",
+              "kerf",
+              "provenance"
+            ]
+          },
+          "numerics": {
+            "type": "object",
+            "properties": {
+              "solver": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "direct",
+                  "iterative"
+                ],
+                "default": "auto"
+              },
+              "tolerance": {
+                "type": "number",
+                "minimum": 1e-12,
+                "maximum": 0.0001,
+                "default": 1e-10
+              }
+            }
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "allow_duplicate": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "measured"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "lpbf_compensate",
+      "title": "Pre-deform a metal-printed part against its predicted distortion",
+      "kind": "mutation",
+      "idempotent": true,
+      "description": "Distortion compensation, the loop from the print simulation back to the CAD, as a background job of kind lpbf_compensate. Takes the same settings as lpbf_build_run, read by the same code (the meshed body; the material assigned to the body gives E and nu, and an inline material must agree with it; the inherent strain as three typed numbers with a provenance or as {\"library\": id}, and with neither the call is refused; the cut, the supports, the plasticity) and builds the part with the same layer-by-layer inherent-strain model. Its final displacement u (after the cut and the support removal) is read at every vertex of the body's STL, and the geometry is pre-deformed against it: with m_k the pre-deformation (m_0 = 0) and d_k = m_k + u_k the predicted as-built deviation from the design, m_{k+1} = m_k - alpha d_k, so the first update moves every vertex by -alpha u and a fixed point is a geometry whose build lands on the design. Each build runs on the nominal voxel mesh with its nodes moved by m_k, so the voxel staircase does not change between iterations; the STL is moved by the same field. Stops at the tolerance or after the iterations. The summary carries, per iteration, the largest and RMS deviation over the part's surface, the deviation at the named locations and a picture; and compensated_stl.path, the pre-deformed STL of the best build in the body's own file frame and units, ready for geometry_import. By default (compensation.alignment build_frame) no alignment: the deviation is in the plate's frame (or the 3-2-1 hold's), so a rigid spring-back is pre-tilted into the CAD too; alignment best_fit corrects, selects and stops on the form deviation after a least-squares rigid alignment instead, and every iteration reports both. Scope: it makes the MODEL's part land on the design, so it is as good as the inherent strain; the supports and the cut are the nominal part's, moved with it. docs/contracts/lpbf-build.md sections 17 and 20.",
+      "served": {"same_as": "lpbf_build_run"},
+      "input": {
+        "type": "object",
+        "properties": {
+          "body": {
+            "type": "string",
+            "maxLength": 63,
+            "description": "the built body; the only meshed body by default"
+          },
+          "build_orientation": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "default": "X",
+            "description": "the machine axis the part's long axis lay along. Y swaps exx and eyy, because the strain is given in the machine frame and the mesh has the part's long axis along model x. Or that axis's machine angle in degrees from X toward Y (45 or \"45 deg\"): it turns the strain tensor relative to the mesh and moves nothing else, not the part, the plate, the cut or the recoater (lpbf-build.md section 21)"
+          },
+          "layer_thickness_sim": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "the simulation layer, which lumps many printed layers (\"1 mm\"); required for a layer-by-layer build"
+          },
+          "adaptive_mesh": {
+            "type": "object",
+            "description": "An adaptive voxel mesh: fine at the surface (the mesh's element size), coarse inside up to max_element_size in x and y, with neighbours differing by at most a factor of two and hanging-node constraints between them. Elements stay one layer tall, so coarsening is in x and y only. Absent keeps the uniform mesh. docs/contracts/adaptive-mesh.md.",
+            "properties": {
+              "max_element_size": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Largest element width inside the part, e.g. \"8 mm\"; a power-of-two multiple of the mesh size is used."
+              },
+              "fine_band_voxels": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8,
+                "default": 2,
+                "description": "Width, in voxels, of the fine band kept along every free surface. 2 by default: with 1, a 0.5 mm cantilever coarsened to 2 mm came out 3.3 per cent stiff; with 2, within 0.6 per cent."
+              }
+            },
+            "required": [
+              "max_element_size"
+            ]
+          },
+          "scan_strategy": {
+            "type": "object",
+            "description": "as in lpbf_build_run (lpbf-build.md section 21)",
+            "properties": {
+              "start_angle_deg": {
+                "type": "number"
+              },
+              "rotation_per_layer_deg": {
+                "type": "number"
+              },
+              "angles_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 1,
+                "maxItems": 64
+              },
+              "printed_layer": {
+                "type": "object",
+                "properties": {
+                  "thickness": {
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "maxLength": 159
+                  }
+                },
+                "additionalProperties": false
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "published",
+                  "measured",
+                  "calibrated",
+                  "inferred",
+                  "assumed"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 159
+              }
+            },
+            "additionalProperties": false
+          },
+          "inherent_strain": {
+            "type": "object",
+            "description": "the calibrated eigenstrain, in the machine frame: three numbers with a provenance and a source, or {\"library\": id} for an entry of the engine's sourced library (each entry records what it was fitted on and how far it carried; using it outside that is warned); or frame scan with a scan_strategy. Required: there is no default",
+            "properties": {
+              "library": {
+                "type": "string",
+                "maxLength": 63,
+                "description": "an id of src/ctl/lpbf_strains.json: in625_eos_m270_amb2018_bridge (IN625, EOS M270, 20 um, fitted on NIST AM-Bench 2018, 29 % low blind on IN718) or in718_ammt_amb2022_bridge (IN718, NIST AMMT, 40 um, fitted on NIST AM-Bench 2022 after its blind test); not together with exx, eyy, ezz"
+              },
+              "exx": {
+                "type": "number"
+              },
+              "eyy": {
+                "type": "number"
+              },
+              "ezz": {
+                "type": "number"
+              },
+              "exy": {
+                "type": "number",
+                "description": "optional tensor shears exy, eyz, ezx (eps_xy, not gamma_xy), machine frame"
+              },
+              "eyz": {
+                "type": "number"
+              },
+              "ezx": {
+                "type": "number"
+              },
+              "frame": {
+                "type": "string",
+                "description": "machine (the default) or scan, read by the first word (so a summary's own frame text reads back): scan takes e_parallel along the scan vectors, e_perpendicular across them, e_zz vertical, turned per printed layer by scan_strategy"
+              },
+              "e_parallel": {
+                "type": "number"
+              },
+              "e_perpendicular": {
+                "type": "number"
+              },
+              "e_zz": {
+                "type": "number"
+              },
+              "provenance": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "inferred",
+                  "calibrated",
+                  "assumed"
+                ],
+                "description": "where the tensor comes from; required"
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 159,
+                "description": "free text naming the fit or the document"
+              },
+              "fitted": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "what an lpbf_calibrate fit was made on, as its summary writes it (docs/contracts/lpbf-build.md section 22.1): given back with the fitted tensor, the build records it in model.inherent_strain.fitted. Optional; it does not change the strain",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "maxLength": 31
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "target_source": {
+                    "type": "string",
+                    "maxLength": 191
+                  },
+                  "target_provenance": {
+                    "type": "string",
+                    "maxLength": 23
+                  },
+                  "tip_uz_after_cut_x_mm": {
+                    "type": "number"
+                  },
+                  "tip_uz_after_cut_y_mm": {
+                    "type": "number"
+                  },
+                  "element_size_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "layer_thickness_mm": {
+                    "type": "number"
+                  },
+                  "frame": {
+                    "type": "string",
+                    "enum": [
+                      "machine",
+                      "scan"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "material": {
+            "type": "object",
+            "description": "elastic constants, optional: without them the material assigned to the body gives E and nu at 20 degC; given, they must agree with it (E within 1e-6 relative, nu within 1e-6) or the build is refused. A body loaded only by an eigenstrain has a displacement field independent of the modulus; it sets the stresses",
             "properties": {
               "youngs_modulus": {
                 "oneOf": [
@@ -2898,6 +3875,166 @@
               "provenance"
             ]
           },
+          "supports": {
+            "type": "object",
+            "description": "Supports (docs/contracts/supports.md). Absent means none, which is the build as it has always been. Given, supports are generated under the downward faces flatter than critical_angle_deg, as the chosen type, whose stiffness is derived by solving its unit cell explicitly (and, with plasticity, scales its yield stress). With supports the part may stand above the plate (place it with geometry_place). Supports are activated with their layer and strained like the part; they are removed after the cut, or after the build when remove is true, and the interface tear-off is reported. The wave-4 input, stiffness_fraction with provenance and source, is the type homogeneous.",
+            "properties": {
+              "stiffness_fraction": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "description": "Type homogeneous only: the lattice's stiffness as a fraction of the solid. No published default is known to this project."
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 191
+              },
+              "provenance": {
+                "type": "string",
+                "description": "assumed, user, published, measured, inferred or calibrated."
+              },
+              "remove": {
+                "type": "boolean",
+                "description": "Remove the supports at the end. Default: true when a cut is given."
+              },
+              "rule": {
+                "type": "string",
+                "enum": [
+                  "overhang",
+                  "every_column",
+                  "overhang_all"
+                ],
+                "default": "overhang",
+                "description": "overhang: a downward face gets support where the STL is flatter than critical_angle_deg over it and the column below reaches the plate through empty space (none inside a closed channel, none standing on the part). every_column: every voxel column under the part, the rule of wave 4. overhang_all: a sensitivity, the overhang faces supported down to the plate or to the part below, channels included."
+              },
+              "critical_angle_deg": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 90,
+                "description": "A downward face flatter than this, measured from the horizontal, needs support. No published default was found; 45 is assumed when absent."
+              },
+              "critical_angle_source": {
+                "type": "string",
+                "maxLength": 159
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "block",
+                  "thin_wall",
+                  "cone",
+                  "tree",
+                  "lattice",
+                  "homogeneous",
+                  "explicit"
+                ],
+                "description": "block: a square grid of thin walls; thin_wall: parallel walls; cone: a cone per grid point; tree: trunks branching to tips; lattice: body-centred cubic struts; homogeneous: a given stiffness fraction (needs stiffness_fraction). explicit: supports meshed with the part, the elements of the body inside region_mm (for support geometry exported with the part as one file; solid, scaled by relative_density)."
+              },
+              "wall_thickness": {
+                "$ref": "#/$defs/support_value",
+                "description": "block, thin_wall (default 0.2 mm, assumed)"
+              },
+              "spacing": {
+                "$ref": "#/$defs/support_value",
+                "description": "block, thin_wall: wall pitch (1 mm); cone: cone pitch (3 mm); tree: tip pitch (2 mm)"
+              },
+              "base_radius": {
+                "$ref": "#/$defs/support_value",
+                "description": "cone, at the plate (1 mm)"
+              },
+              "top_radius": {
+                "$ref": "#/$defs/support_value",
+                "description": "cone, at the part (0.45 mm)"
+              },
+              "trunk_radius": {
+                "$ref": "#/$defs/support_value",
+                "description": "tree (1 mm)"
+              },
+              "branch_radius": {
+                "$ref": "#/$defs/support_value",
+                "description": "tree (0.45 mm)"
+              },
+              "trunk_spacing": {
+                "$ref": "#/$defs/support_value",
+                "description": "tree (6 mm)"
+              },
+              "branch_height": {
+                "$ref": "#/$defs/support_value",
+                "description": "tree: height of the branching zone below the part (5 mm)"
+              },
+              "cell_size": {
+                "$ref": "#/$defs/support_value",
+                "description": "lattice (2 mm)"
+              },
+              "strut_diameter": {
+                "$ref": "#/$defs/support_value",
+                "description": "lattice (0.5 mm)"
+              },
+              "relative_density": {
+                "$ref": "#/$defs/support_value",
+                "description": "of the printed support material against the part, 0 to 1 (1: printed like the part)"
+              },
+              "offset_from_part": {
+                "$ref": "#/$defs/support_value",
+                "description": "no support column within this horizontal distance of a part wall (0)"
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "x",
+                  "y"
+                ],
+                "description": "thin_wall: the walls run along the model's x (default) or y."
+              },
+              "interface": {
+                "type": "object",
+                "description": "The tooth interface of wall types: in the top tooth_height the walls touch the part only on teeth of tooth_pitch covering contact_fraction of it. Absent: no teeth.",
+                "properties": {
+                  "tooth_height": {
+                    "$ref": "#/$defs/support_value"
+                  },
+                  "tooth_pitch": {
+                    "$ref": "#/$defs/support_value"
+                  },
+                  "contact_fraction": {
+                    "$ref": "#/$defs/support_value"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "height_above_plate": {
+                "$ref": "#/$defs/mech_quantity",
+                "description": "Checked against the placed part: the build is refused when they differ (place the part with geometry_place and mesh again)."
+              },
+              "channels": {
+                "type": "string",
+                "enum": [
+                  "excluded",
+                  "supported"
+                ],
+                "description": "excluded (default, the rule): no support whose column would stand on the part, as inside a channel; supported: the sensitivity overhang_all."
+              },
+              "region_mm": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 6,
+                "maxItems": 6,
+                "description": "explicit: [x0, y0, z0, x1, y1, z1] in mm, build frame; elements whose centre lies inside are supports."
+              }
+            },
+            "additionalProperties": false
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "layer_by_layer",
+              "whole_part"
+            ],
+            "default": "layer_by_layer",
+            "description": "whole_part activates and strains everything at once: the cross-check against an independent model, never a production answer"
+          },
           "numerics": {
             "type": "object",
             "properties": {
@@ -2925,12 +4062,87 @@
           "allow_duplicate": {
             "type": "boolean",
             "default": false
+          },
+          "compensation": {
+            "type": "object",
+            "description": "How to iterate. Every field has a default.",
+            "properties": {
+              "iterations": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "default": 3,
+                "description": "Compensation updates at most; each costs one more build of the whole part (iterations + 1 builds)."
+              },
+              "alpha": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1.5,
+                "default": 1,
+                "description": "Relaxation of the update m_{k+1} = m_k - alpha d_k. 1 is the full correction; below 1 converges more slowly and more safely when the distortion depends strongly on the geometry."
+              },
+              "tolerance": {
+                "$ref": "#/$defs/mech_quantity",
+                "description": "Stop when the largest deviation over the part's surface is at most this length, e.g. \"0.01 mm\" (a bare number is in metres). Absent or 0: run every iteration."
+              },
+              "refine_to": {
+                "$ref": "#/$defs/mech_quantity",
+                "description": "Split the STL's edges longer than this length first (at their midpoints; the surface does not move), so that flat faces made of a few long triangles can bend. Default: the mesh's element size. 0 keeps the STL as imported. A bare number is in metres."
+              },
+              "layers": {
+                "type": "string",
+                "enum": [
+                  "nominal",
+                  "moved"
+                ],
+                "default": "nominal",
+                "description": "Which simulation layer a pre-deformed element is built in: the one it has in the nominal part (default), or the one its moved centroid falls in. With moved layers, a pre-deformation of more than about half an element moves elements into another lumped layer and the iteration can stall."
+              },
+              "alignment": {
+                "type": "string",
+                "enum": [
+                  "build_frame",
+                  "best_fit"
+                ],
+                "default": "build_frame",
+                "description": "What the loop measures, corrects, picks the best build by and stops on. build_frame (default): the deviation in the frame the build leaves the part in (the plate's, or the 3-2-1 hold's), so a rigid tilt of the freed part is pre-tilted into the CAD as well. best_fit: the form deviation, what remains after a least-squares rigid alignment of the predicted as-built surface onto the design (Horn's quaternion method), so the loop corrects the shape and not the placement; refused when that rotation is ill-conditioned (relative eigenvalue gap below 1e-6, points near a line). Both report the raw and the aligned numbers. Every counted vertex of the STL weighs alike, so the aligned numbers depend on how the STL is tessellated and on refine_to. docs/contracts/lpbf-build.md section 20."
+              },
+              "renders": {
+                "type": "boolean",
+                "default": true,
+                "description": "One PNG per build (the predicted as-built surface coloured by its deviation from the design, one colour scale for all) and one of the compensated geometry."
+              }
+            },
+            "additionalProperties": false
+          },
+          "locations": {
+            "type": "array",
+            "maxItems": 16,
+            "description": "Named points whose deviation is reported per iteration, in the build frame in mm (the frame results_probe uses), on or in the nominal part, e.g. [{\"name\": \"tip\", \"point_mm\": [24, 0, 9]}].",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 47
+                },
+                "point_mm": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              },
+              "required": [
+                "name",
+                "point_mm"
+              ],
+              "additionalProperties": false
+            }
           }
         },
-        "required": [
-          "measured",
-          "material"
-        ],
         "additionalProperties": false
       },
       "output": {

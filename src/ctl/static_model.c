@@ -1,5 +1,7 @@
 /* static_model.c - static structural model assembly from a project setup, with setup validation */
 #include "../fem/hex8.h"
+#include "bctable.h"
+#include "cyclic.h"
 #include "matlib.h"
 #include "selection.h"
 #include "static_analysis.h"
@@ -100,6 +102,31 @@ void sa_face_load(const StaticModel *m, int face, const double t[3], double *fe,
 
 static double norm3(const double v[3]) { return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
+/* a pressure tabulated along the part (bctable.h) at a quadrature point of a mesh face: the table at the point's true
+ * position on the selection's STL triangles, acting along -n of the STL triangle behind the face, times the face's
+ * share of the condition (kept apart from the value, so that a share per face composes with it) */
+typedef struct {
+    const BcTable *table;
+    const BcSurface *surf;
+    double n[3];  /* unit normal of the STL triangle the face maps to */
+    double share; /* the face's share: its staircase weight times the selection's STL area over its load area */
+    bool failed;
+    double x[3], q[3], s;
+} PressurePoint;
+
+static void pressure_at(void *ctx, const double x[3], const double nf[3], double t[3]) {
+    (void)nf;
+    PressurePoint *pp = ctx;
+    double q[3], p = 0, s = 0;
+    bcsurface_project(pp->surf, x, q, NULL);
+    if (!bctable_eval(pp->table, q, &p, &s)) {
+        if (!pp->failed) memcpy(pp->x, x, sizeof pp->x), memcpy(pp->q, q, sizeof pp->q), pp->s = s;
+        pp->failed = true;
+        p = 0;
+    }
+    for (int k = 0; k < 3; k++) t[k] = -p * pp->n[k] * pp->share;
+}
+
 /* sorted, unique nodes of boundary faces; -1 on allocation failure */
 static int face_nodes(const StaticModel *m, const int *faces, int nf, int **out) {
     int *nodes = malloc((size_t)(nf > 0 ? 6 * nf : 1) * sizeof(int));
@@ -112,6 +139,27 @@ static int face_nodes(const StaticModel *m, const int *faces, int nf, int **out)
     for (int i = 0; i < k; i++)
         if (!u || nodes[i] != nodes[u - 1]) nodes[u++] = nodes[i];
     return u;
+}
+
+/* On a tetrahedral mesh a few boundary faces straddle a sharp edge the mesher could not follow (docs/contracts/tet-mesh.md
+ * section 12): they map to one of the edge's two surfaces while lying partly on the other. A condition that holds nodes
+ * to a surface (sliding, coupling, a cyclic cut) takes only the faces that lie on their STL triangle, their normal
+ * within 30 degrees of the triangle's; otherwise a node of the top face beside a turned symmetry plane would slide
+ * along the plane's normal (measured: 2.3 % of the radial displacement near such an edge). Voxel faces depart from
+ * their triangles by construction (a staircase) and are all kept. Compacts faces; returns the count kept. */
+static int faces_on_surface(const StaticModel *m, const HexMesh *hm, const Body *b, int *faces, int nf) {
+    if (!m->elem_type || !b || !b->build_normal) return nf;
+    const double c = cos(30.0 * 3.14159265358979323846 / 180.0);
+    double zero[3] = {0, 0, 0}, fe[30], area, nrm[3];
+    int w = 0;
+    for (int i = 0; i < nf; i++) {
+        int fc = faces[i], tri = hm->face_tri[fc];
+        if (tri < 0) continue;
+        sa_face_load(m, fc, zero, fe, &area, nrm);
+        const double *n = b->build_normal + 3 * (size_t)tri;
+        if (nrm[0] * n[0] + nrm[1] * n[1] + nrm[2] * n[2] >= c) faces[w++] = fc;
+    }
+    return w;
 }
 
 static int shared_triangles(const Selection *a, const Selection *b) {
@@ -169,8 +217,11 @@ static bool bc_target(Project *p, const BoundaryCondition *bc, BcTarget *t, Json
     return t->body != NULL;
 }
 
-static bool constraint_components(const BoundaryCondition *bc, const BcTarget *t, bool comp[3], double val[3], JsonValue *errors) {
+/* the prescribed components of a support; a frictionless support on a surface that is not a flat face normal to x, y or z
+ * (within 1 degree) prescribes none and slides in rotated frames instead (*sliding) */
+static bool constraint_components(const BoundaryCondition *bc, const BcTarget *t, bool comp[3], double val[3], bool *sliding, JsonValue *errors) {
     for (int k = 0; k < 3; k++) comp[k] = false, val[k] = 0;
+    *sliding = false;
     if (bc->kind == BC_FIXED) {
         comp[0] = comp[1] = comp[2] = true;
     } else if (bc->kind == BC_DISPLACEMENT) {
@@ -180,16 +231,48 @@ static bool constraint_components(const BoundaryCondition *bc, const BcTarget *t
         for (int k = 1; k < 3; k++)
             if (fabs(t->sel->normal[k]) > fabs(t->sel->normal[ax])) ax = k;
         const double c = cos(1.0 * 3.14159265358979323846 / 180.0);
-        for (int i = 0; i < t->sel->ntri; i++)
-            if (fabs(t->body->build_normal[3 * (size_t)t->sel->tris[i] + ax]) < c) {
-                issue(errors, NV_ERR_UNSUPPORTED, "use it on flat faces normal to x, y or z, or use a displacement condition with the normal component",
-                      NULL, "frictionless support '%s' needs a flat face normal to a build axis; faces of '%s' deviate by more than 1 degree", bc->name,
-                      t->sel->name);
-                return false;
-            }
-        comp[ax] = true;
+        bool on_axis = true;
+        for (int i = 0; i < t->sel->ntri && on_axis; i++) on_axis = fabs(t->body->build_normal[3 * (size_t)t->sel->tris[i] + ax]) >= c;
+        if (on_axis) comp[ax] = true;
+        else *sliding = true;
     }
     return true;
+}
+
+/* Normals of a sliding support at its nodes: the selection's mean normal when every STL triangle of it lies within 1
+ * degree of it (a plane at any angle), else at each node the mean of the STL normals of the mesh faces around it,
+ * weighted by their areas (a curved support). nodes: sorted. */
+static void slide_normals(const StaticModel *m, const HexMesh *hm, const Body *b, const Selection *sel, const int *faces, int nf, const int *nodes,
+                          int nnod, double *nrm) {
+    double mean[3] = {sel->normal[0], sel->normal[1], sel->normal[2]}, mn = norm3(mean);
+    bool flat = mn > 0;
+    for (int k = 0; k < 3 && flat; k++) mean[k] /= mn;
+    const double c = cos(1.0 * 3.14159265358979323846 / 180.0);
+    for (int i = 0; i < sel->ntri && flat; i++) {
+        const double *n = b->build_normal + 3 * (size_t)sel->tris[i];
+        flat = n[0] * mean[0] + n[1] * mean[1] + n[2] * mean[2] >= c;
+    }
+    for (int a = 0; a < nnod; a++)
+        for (int k = 0; k < 3; k++) nrm[3 * (size_t)a + k] = flat ? mean[k] : 0;
+    if (flat) return;
+    double zero[3] = {0, 0, 0}, fe[30], area, fn[3];
+    for (int f = 0; f < nf; f++) {
+        int fc = faces[f], tri = hm->face_tri[fc], fnodes[6];
+        if (tri < 0) continue;
+        const double *n = b->build_normal + 3 * (size_t)tri;
+        sa_face_load(m, fc, zero, fe, &area, fn);
+        int q = sa_face_nodes_of(m, fc, fnodes);
+        for (int j = 0; j < q; j++) {
+            const int *hit = bsearch(&fnodes[j], nodes, (size_t)nnod, sizeof(int), cmp_int);
+            if (!hit) continue;
+            size_t a = (size_t)(hit - nodes);
+            for (int k = 0; k < 3; k++) nrm[3 * a + k] += area * n[k];
+        }
+    }
+    for (int a = 0; a < nnod; a++) {
+        double l = norm3(nrm + 3 * (size_t)a);
+        for (int k = 0; k < 3; k++) nrm[3 * (size_t)a + k] = l > 0 ? nrm[3 * (size_t)a + k] / l : mean[k];
+    }
 }
 
 bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, JsonValue *errors, JsonValue *warnings) {
@@ -291,6 +374,7 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
     m->elem_body = dup_mem(hm->body, (size_t)ne);
     m->face_elem = dup_mem(hm->face_elem, (size_t)nf * sizeof(int));
     m->face_local = dup_mem(hm->face_local, (size_t)nf);
+    if (hm->face_tri) m->face_tri = dup_mem(hm->face_tri, (size_t)nf * sizeof(int)); /* kept with the results: faces to STL triangles */
     m->elem_mat = malloc((size_t)(ne ? ne : 1) * sizeof(int));
     m->fixed = calloc(3 * (size_t)(nn ? nn : 1), 1);
     m->fixed_value = calloc(3 * (size_t)(nn ? nn : 1), sizeof(double));
@@ -376,9 +460,9 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
         m->nsets++;
     }
 
-    /* supports: prescribed displacement components */
+    /* supports: prescribed displacement components, and sliding, coupled and cyclic conditions for the constraint map */
     size_t nerr_bcs = json_len(errors);
-    int nconstraints = 0;
+    int nconstraints = 0, nslide = 0, slide_cap = 0, ncouple = 0, couple_cap = 0, ntie = 0, tie_cap = 0;
     for (int i = 0; i < p->nbcs; i++) {
         const BoundaryCondition *bc = &p->bcs[i];
         if (!bc_is_constraint(bc->kind)) continue;
@@ -387,15 +471,71 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
             issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, NULL, "more than %d boundary conditions", SA_MAX_BCS);
             break;
         }
+        if (bc->at_point) { /* a point support: the used mesh node nearest to the point */
+            unsigned char *usedn = calloc((size_t)(nn ? nn : 1), 1);
+            int best = -1, npe = sa_npe(m);
+            double bd = INFINITY;
+            if (usedn) {
+                for (size_t q = 0; q < (size_t)npe * ne; q++) usedn[m->conn[q]] = 1;
+                for (int nd = 0; nd < nn; nd++) {
+                    if (!usedn[nd]) continue;
+                    double d = 0;
+                    for (int k = 0; k < 3; k++) d += (m->xyz[3 * (size_t)nd + k] - bc->point[k]) * (m->xyz[3 * (size_t)nd + k] - bc->point[k]);
+                    if (d < bd) bd = d, best = nd;
+                }
+                free(usedn);
+            }
+            if (best < 0) {
+                issue(errors, NV_ERR_MESH_INVALID, NULL, NULL, "point support '%s' finds no mesh node", bc->name);
+                continue;
+            }
+            SaBcInfo *info = &m->bc[m->nbc];
+            memset(info, 0, sizeof *info);
+            snprintf(info->name, sizeof info->name, "%s", bc->name);
+            info->kind = bc->kind, info->nodes = 1, info->couple = -1;
+            info->node_list = malloc(sizeof(int));
+            if (info->node_list) info->node_list[0] = best, info->nnode_list = 1;
+            memcpy(info->origin, m->xyz + 3 * (size_t)best, sizeof info->origin); /* where it holds */
+            info->gap_max = sqrt(bd);
+            for (int k = 0; k < 3; k++) {
+                bool on = bc->kind == BC_FIXED || bc->component[k];
+                size_t idx = 3 * (size_t)best + (size_t)k;
+                if (!on) continue;
+                double v = bc->kind == BC_FIXED ? 0 : bc->vec[k];
+                if (m->fixed[idx] && fabs(m->fixed_value[idx] - v) > 1e-12 + 1e-9 * fabs(v))
+                    warn(warnings, "CONSTRAINT_OVERLAP", "point support '%s' meets an earlier support at node %d; the earlier value is kept", bc->name, best);
+                else
+                    m->fixed[idx] = 1, m->fixed_value[idx] = v;
+            }
+            if (m->node_bc[best] < 0) m->node_bc[best] = m->nbc;
+            if (sqrt(bd) > 2 * fmax(m->h[0], fmax(m->h[1], m->h[2])))
+                warn(warnings, "POINT_SUPPORT_FAR", "point support '%s' holds the node nearest its point, %.4g mm away", bc->name, 1e3 * sqrt(bd));
+            m->nbc++;
+            continue;
+        }
         BcTarget t;
         if (!bc_target(p, bc, &t, errors)) {
             free(t.faces);
             continue;
         }
-        bool comp[3];
+        bool comp[3], sliding = false;
         double val[3];
-        int *nodes = NULL;
-        int nnod = constraint_components(bc, &t, comp, val, errors) ? face_nodes(m, t.faces, t.nfaces, &nodes) : -2;
+        int *nodes = NULL, dropped = 0;
+        bool comps_ok = constraint_components(bc, &t, comp, val, &sliding, errors);
+        if (comps_ok && (sliding || bc->kind == BC_COUPLED || bc->kind == BC_CYCLIC)) {
+            int kept = faces_on_surface(m, hm, t.body, t.faces, t.nfaces);
+            dropped = t.nfaces - kept;
+            t.nfaces = kept;
+            if (kept == 0) {
+                issue(errors, NV_ERR_MESH_INVALID, "refine the mesh", NULL, "no mesh face of '%s' lies on its surface", t.sel->name);
+                free(t.faces);
+                continue;
+            }
+        }
+        int nnod = comps_ok ? face_nodes(m, t.faces, t.nfaces, &nodes) : -2;
+        if (dropped > 0)
+            warn(warnings, "FACES_ACROSS_EDGES", "%d mesh faces of '%s' straddle an edge of the mesh (the mesher's rounding of a sharp edge) and are left out of "
+                 "'%s', which holds nodes to the surface", dropped, t.sel->name, bc->name);
         if (nnod < 0) {
             if (nnod == -1) issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, NULL, "out of memory applying '%s'", bc->name);
             free(nodes), free(t.faces);
@@ -447,9 +587,189 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
                      bc->name, ob->name, conflicts, 1e3 * where[0], 1e3 * where[1], 1e3 * where[2], ob->name);
             }
         }
+        info->couple = -1;
+        if (sliding || bc->kind == BC_COUPLED || bc->kind == BC_CYCLIC) { /* the model keeps the node list for reactions */
+            info->node_list = nodes, info->nnode_list = nnod;
+            nodes = NULL;
+        }
+        if (sliding) { /* a plane at any angle, or a curved support: each node slides along its own normal */
+            info->sliding = 1;
+            double *nrm = malloc(3 * (size_t)(nnod > 0 ? nnod : 1) * sizeof(double));
+            if (nslide + nnod > slide_cap) {
+                int nc = 2 * (nslide + nnod) + 64;
+                CmapSlide *ns = realloc(m->slides, (size_t)nc * sizeof *ns);
+                if (ns) m->slides = ns, slide_cap = nc;
+            }
+            if (!nrm || nslide + nnod > slide_cap) {
+                free(nrm), free(t.faces);
+                issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, NULL, "out of memory applying '%s'", bc->name);
+                m->nbc++;
+                continue;
+            }
+            slide_normals(m, hm, t.body, t.sel, t.faces, t.nfaces, info->node_list, nnod, nrm);
+            info->slide0 = nslide, info->nslide = nnod;
+            for (int a = 0; a < nnod; a++) {
+                m->slides[nslide] = (CmapSlide){info->node_list[a], {nrm[3 * (size_t)a], nrm[3 * (size_t)a + 1], nrm[3 * (size_t)a + 2]}};
+                nslide++;
+            }
+            free(nrm);
+        }
+        if (bc->kind == BC_COUPLED) { /* one shared displacement along d, the resultant along it applied to that unknown */
+            if (ncouple == couple_cap) {
+                int nc = 2 * couple_cap + 4;
+                CmapCouple *ncp = realloc(m->couples, (size_t)nc * sizeof *ncp);
+                if (ncp) m->couples = ncp, couple_cap = nc;
+            }
+            int *cn = malloc((size_t)(nnod > 0 ? nnod : 1) * sizeof(int));
+            if (!cn || ncouple == couple_cap) {
+                free(cn), free(t.faces);
+                issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, NULL, "out of memory applying '%s'", bc->name);
+                m->nbc++;
+                continue;
+            }
+            memcpy(cn, info->node_list, (size_t)nnod * sizeof(int));
+            m->couples[ncouple] = (CmapCouple){nnod, cn, {bc->vec[0], bc->vec[1], bc->vec[2]}, bc->magnitude};
+            info->couple = ncouple++;
+            memcpy(info->direction, bc->vec, sizeof info->direction);
+        }
+        if (bc->kind == BC_CYCLIC) {
+            /* side B, turned back by the angle, tied to the faces of side A (src/ctl/cyclic.h) */
+            Selection *ps = project_selection(p, bc->partner);
+            int nbf = ps && !ps->stale ? selection_mesh_faces(p, ps, NULL, 0, NULL) : 0;
+            int npf = m->elem_type == SOLID_ELEM_TET10 ? 6 : (m->elem_type ? 3 : 4);
+            if (!ps || ps->stale || strcmp(ps->set_hash, bc->partner_hash) != 0 || nbf <= 0) {
+                issue(errors, NV_ERR_STALE_REFERENCE, "check the partner selection, then re-apply the condition with boundary_apply (replace: true)", NULL,
+                      "the partner selection '%s' of '%s' is missing, stale, changed since the condition was applied, or carries no mesh face",
+                      bc->partner, bc->name);
+            } else if (npf == 3) {
+                issue(errors, NV_ERR_UNSUPPORTED, "mesh with tet10 or voxels", NULL, "cyclic symmetry '%s' is not available on TET4 meshes", bc->name);
+            } else {
+                int *bf = malloc((size_t)nbf * sizeof(int)), *bn = NULL, *afn = malloc((size_t)t.nfaces * 6 * sizeof(int));
+                if (bf) {
+                    selection_mesh_faces(p, ps, bf, nbf, NULL);
+                    nbf = faces_on_surface(m, hm, project_body(p, ps->body), bf, nbf); /* side B as side A: faces on the cut */
+                }
+                int nb = bf && nbf > 0 ? face_nodes(m, bf, nbf, &bn) : -1;
+                if (nb > 0 && ntie + nb > tie_cap) {
+                    int nc = 2 * (ntie + nb) + 64;
+                    CmapTie *nt = realloc(m->ties, (size_t)nc * sizeof *nt);
+                    if (nt) m->ties = nt, tie_cap = nc;
+                }
+                int *axis = nb > 0 ? malloc((size_t)nb * sizeof(int)) : NULL;
+                if (!bf || nb <= 0 || !afn || !axis || ntie + nb > tie_cap) {
+                    issue(errors, NV_ERR_RESOURCE_LIMIT, NULL, NULL, "out of memory applying '%s'", bc->name);
+                    free(bn), free(axis);
+                } else {
+                    for (int f = 0; f < t.nfaces; f++) sa_face_nodes_of(m, t.faces[f], afn + (size_t)npf * f);
+                    /* a node on both cuts away from the axis would be tied to itself */
+                    int shared = -1;
+                    for (int a = 0; a < nb && shared < 0; a++)
+                        if (bsearch(&bn[a], info->node_list, (size_t)info->nnode_list, sizeof(int), cmp_int)) shared = bn[a];
+                    double hmax = fmax(m->h[0], fmax(m->h[1], m->h[2]));
+                    CyclicFaces A = {t.nfaces, npf, afn};
+                    CyclicStats cst;
+                    int nt = 0, nax = 0;
+                    char cerr[512] = "";
+                    /* voxel cuts are staircases a cell apart at most; the cuts of a conforming mesh are the STL's own surfaces, but the
+                     * mesher rounds sharp edges about a cell wide where its feature recovery cannot follow them (tet-mesh.md section 12) */
+                    double max_gap = m->elem_type ? hmax : 2 * hmax;
+                    bool ok_t = cyclic_ties(m->xyz, &A, bn, nb, bc->origin, bc->vec, bc->magnitude, true, max_gap + 1e-9, m->ties + ntie, &nt, axis,
+                                            &nax, &cst, cerr, sizeof cerr);
+                    bool shared_off_axis = false;
+                    for (int a = 0; a < nt && shared >= 0; a++) shared_off_axis |= m->ties[ntie + a].node == shared;
+                    if (!ok_t) {
+                        issue(errors, NV_ERR_INVALID_PARAMS, "check the axis, the angle and the two selections", NULL, "cyclic symmetry '%s': %s", bc->name, cerr);
+                        free(bn), free(axis);
+                    } else if (shared_off_axis) {
+                        issue(errors, NV_ERR_INVALID_PARAMS, "the two cuts may meet only on the axis", NULL,
+                              "cyclic symmetry '%s': node %d lies on both cuts away from the axis", bc->name, shared);
+                        free(bn), free(axis);
+                    } else {
+                        ntie += nt;
+                        /* a node on the axis turns onto itself: it may move along the axis only */
+                        if (nslide + 2 * nax > slide_cap) {
+                            int nc = 2 * (nslide + 2 * nax) + 64;
+                            CmapSlide *ns = realloc(m->slides, (size_t)nc * sizeof *ns);
+                            if (ns) m->slides = ns, slide_cap = nc;
+                        }
+                        double a3[3] = {bc->vec[0], bc->vec[1], bc->vec[2]}, e1[3], e2[3];
+                        int lo = fabs(a3[0]) <= fabs(a3[1]) && fabs(a3[0]) <= fabs(a3[2]) ? 0 : (fabs(a3[1]) <= fabs(a3[2]) ? 1 : 2);
+                        double ek[3] = {lo == 0, lo == 1, lo == 2}, dd = ek[0] * a3[0] + ek[1] * a3[1] + ek[2] * a3[2];
+                        for (int k = 0; k < 3; k++) e1[k] = ek[k] - dd * a3[k];
+                        double l1 = norm3(e1);
+                        for (int k = 0; k < 3; k++) e1[k] /= l1;
+                        e2[0] = a3[1] * e1[2] - a3[2] * e1[1], e2[1] = a3[2] * e1[0] - a3[0] * e1[2], e2[2] = a3[0] * e1[1] - a3[1] * e1[0];
+                        for (int a = 0; a < nax && nslide + 2 <= slide_cap; a++) {
+                            m->slides[nslide++] = (CmapSlide){axis[a], {e1[0], e1[1], e1[2]}};
+                            m->slides[nslide++] = (CmapSlide){axis[a], {e2[0], e2[1], e2[2]}};
+                        }
+                        info->node_list_b = bn, info->nnode_list_b = nb;
+                        memcpy(info->direction, bc->vec, sizeof info->direction);
+                        memcpy(info->origin, bc->origin, sizeof info->origin);
+                        info->angle = cst.angle, info->gap_max = cst.gap_max, info->gap_mean = cst.gap_mean, info->on_axis = nax;
+                        for (int a = 0; a < nb; a++)
+                            if (m->node_bc[bn[a]] < 0) m->node_bc[bn[a]] = m->nbc;
+                        if (cst.gap_max > 0.25 * hmax && m->elem_type)
+                            warn(warnings, "CYCLIC_GAP", "'%s': nodes of side B turned back by %.4g degrees lie up to %.4g mm from side A (%.4g mm on average): "
+                                 "the two cuts are not the same surface turned; check the angle and the axis", bc->name, cst.angle * 180 / 3.14159265358979323846,
+                                 1e3 * cst.gap_max, 1e3 * cst.gap_mean);
+                        free(axis);
+                    }
+                }
+                free(bf), free(afn);
+            }
+        }
         free(nodes), free(t.faces);
         m->nbc++;
     }
+    /* a node tied by a cyclic condition takes its displacement from side A: its own prescribed, sliding and coupled
+     * directions are left to the tie (they hold on side A when the support is symmetric) */
+    if (ntie > 0) {
+        unsigned char *tied = calloc((size_t)(nn ? nn : 1), 1);
+        int stripped = 0;
+        if (tied) {
+            for (int i = 0; i < ntie; i++) tied[m->ties[i].node] = 1;
+            for (int nd = 0; nd < nn; nd++)
+                for (int k = 0; k < 3 && tied[nd]; k++)
+                    if (m->fixed[3 * (size_t)nd + k]) m->fixed[3 * (size_t)nd + k] = 0, m->fixed_value[3 * (size_t)nd + k] = 0, stripped++;
+            /* one pass in order; each sliding support's range follows its entries (cyclic axis nodes lie outside any range) */
+            int *newidx = malloc((size_t)(nslide > 0 ? nslide : 1) * sizeof(int)), w = 0;
+            for (int i = 0; i < nslide; i++) {
+                if (!tied[m->slides[i].node]) {
+                    if (newidx) newidx[i] = w;
+                    m->slides[w++] = m->slides[i];
+                } else {
+                    if (newidx) newidx[i] = -1;
+                    stripped++;
+                }
+            }
+            for (int b = 0; b < m->nbc && newidx; b++) {
+                SaBcInfo *bi = &m->bc[b];
+                if (bi->nslide <= 0) continue;
+                int start = -1, kept = 0;
+                for (int i = bi->slide0; i < bi->slide0 + bi->nslide; i++)
+                    if (newidx[i] >= 0) {
+                        if (start < 0) start = newidx[i];
+                        kept++;
+                    }
+                bi->slide0 = start < 0 ? 0 : start, bi->nslide = kept;
+            }
+            free(newidx);
+            nslide = w;
+            for (int c = 0; c < ncouple; c++) {
+                int *cn = (int *)m->couples[c].nodes, wc = 0;
+                for (int i = 0; i < m->couples[c].nnodes; i++)
+                    if (!tied[cn[i]]) cn[wc++] = cn[i];
+                    else stripped++;
+                m->couples[c].nnodes = wc;
+            }
+            free(tied);
+        }
+        if (stripped)
+            warn(warnings, "CYCLIC_TIE_GOVERNS", "%d prescribed, sliding or coupled directions on nodes of a cyclic side B are taken from side A through the tie "
+                 "(hold side A the same way)", stripped);
+    }
+    m->cset = (CmapSet){nslide, m->slides, ncouple, m->couples, ntie, m->ties};
 
     /* loads: consistent nodal forces; surface loads reproduce their resultant on the STL surface */
     int nloads = 0, nthermal = 0;
@@ -505,11 +825,30 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
             for (int f = 0; f < t.nfaces; f++) load_area += mesh_voxel_face_area(hm, t.faces[f]) * m->face_weight[t.faces[f]];
         }
         double scale = load_area > 0 ? t.sel->area / load_area : 1, req[3] = {0, 0, 0}, reqm[3] = {0, 0, 0};
+        bool ptable = bc->kind == BC_PRESSURE && bc->table[0];
+        BcTable ptab[2];
+        bool phas[2] = {false, false};
+        BcSurface psurf;
+        memset(&psurf, 0, sizeof psurf);
         if (bc->kind == BC_FORCE || bc->kind == BC_TRACTION) {
             /* uniform over the selected STL area: the resultant acts at the area centroid */
             for (int k = 0; k < 3; k++) req[k] = bc->kind == BC_FORCE ? bc->vec[k] : bc->vec[k] * t.sel->area;
             const double *c = t.sel->centroid;
             reqm[0] = c[1] * req[2] - c[2] * req[1], reqm[1] = c[2] * req[0] - c[0] * req[2], reqm[2] = c[0] * req[1] - c[1] * req[0];
+        } else if (ptable) {
+            /* a pressure that varies along the part: the resultant and its moment over the STL triangles in closed form */
+            BcStlIntegrals si;
+            char perr[400];
+            if (!bc_stl_integrals(bc, t.body, t.sel, &si, perr, sizeof perr) || !bc_tables_load(bc, t.body, ptab, phas, perr, sizeof perr) ||
+                !bcsurface_build(&psurf, t.body, t.sel)) {
+                issue(errors, NV_ERR_OUT_OF_RANGE, "extend the table to cover the selection, or narrow the selection", NULL, "%s", perr);
+                bc_tables_free(ptab, phas);
+                free(t.faces);
+                continue;
+            }
+            memcpy(req, si.force, sizeof req);
+            memcpy(reqm, si.moment, sizeof reqm);
+            info->tabulated = 1;
         } else {
             for (int a = 0; a < t.sel->ntri; a++) {
                 int tri = t.sel->tris[a];
@@ -522,20 +861,27 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
                 reqm[0] += c[1] * ft[2] - c[2] * ft[1], reqm[1] += c[2] * ft[0] - c[0] * ft[2], reqm[2] += c[0] * ft[1] - c[1] * ft[0];
             }
         }
-        /* A force is its resultant. On a tetrahedral mesh it is spread over the areas the faces are integrated over,
-         * not the selection's mesh area, which on the C-ring's tip was 1.9 to 2.8 % smaller (GOALS.md G17 step 4), so
-         * that exactly the requested force is applied; on a voxel mesh it is spread over the corrected area above. */
+        /* A force is its resultant. On a tetrahedral mesh every load is spread over the areas the faces are integrated
+         * over (the curved six-node faces of TET10), not the selection's mesh area of flat corner triangles: a force so
+         * applies exactly the requested resultant (on the C-ring's tip the flat area was 1.9 to 2.8 % smaller, GOALS.md
+         * G17 step 4), and a uniform traction exactly its value times the STL area (on a block whose rounded edges
+         * bulge, the flat area left it 6.8e-4 short, G22 item 2); on a voxel mesh loads are spread over the corrected
+         * area above. */
         double force_area = load_area;
-        if (bc->kind == BC_FORCE && m->elem_type) {
+        if (m->elem_type) {
             double sum = 0, zero[3] = {0, 0, 0}, fe[30], area, nrm[3];
             for (int f = 0; f < t.nfaces; f++) {
                 sa_face_load(m, t.faces[f], zero, fe, &area, nrm);
                 sum += area;
             }
-            if (sum > 0) force_area = sum;
+            if (sum > 0) {
+                force_area = sum;
+                if (bc->kind != BC_FORCE) load_area = sum, scale = t.sel->area / sum;
+            }
         }
         info->load_area = bc->kind == BC_FORCE ? force_area : load_area;
-        for (int f = 0; f < t.nfaces; f++) {
+        bool pfailed = false;
+        for (int f = 0; f < t.nfaces && !pfailed; f++) {
             int fc = t.faces[f], e = m->face_elem[fc], npe = sa_npe(m);
             double tr[3], fe[30], area, nrm[3], w = m->face_weighted ? m->face_weight[fc] : 1;
             for (int k = 0; k < 3; k++) {
@@ -543,7 +889,25 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
                 else if (bc->kind == BC_TRACTION) tr[k] = bc->vec[k] * (w * scale);
                 else tr[k] = -bc->magnitude * t.body->build_normal[3 * (size_t)hm->face_tri[fc] + k] * (w * scale);
             }
-            sa_face_load(m, fc, tr, fe, &area, nrm);
+            if (ptable) { /* the table at every quadrature point of the face, at its true position */
+                PressurePoint pp = {&ptab[0], &psurf, {0, 0, 0}, w * scale, false, {0, 0, 0}, {0, 0, 0}, 0}; /* the face's share */
+                memcpy(pp.n, t.body->build_normal + 3 * (size_t)hm->face_tri[fc], sizeof pp.n);
+                double X[10][3];
+                sa_elem_coords(m, e, X);
+                if (m->elem_type) tet_face_load_fn(m->elem_type, (const double (*)[3])X, m->face_local[fc], pressure_at, &pp, fe);
+                else hex8_face_load_fn((const double (*)[3])X, m->face_local[fc], pressure_at, &pp, fe);
+                if (pp.failed) {
+                    issue(errors, NV_ERR_OUT_OF_RANGE, "extend the table to cover the surface (stating the values there), or narrow the selection", NULL,
+                          "'%s': a quadrature point of a mesh face at (%.6g, %.6g, %.6g) mm, at its true position (%.6g, %.6g, %.6g) mm on selection '%s', "
+                          "lies at %.6g mm along the pressure table, outside its range [%.6g, %.6g] mm: a table is not extrapolated",
+                          bc->name, 1e3 * pp.x[0], 1e3 * pp.x[1], 1e3 * pp.x[2], 1e3 * pp.q[0], 1e3 * pp.q[1], 1e3 * pp.q[2], t.sel->name, 1e3 * pp.s,
+                          1e3 * ptab[0].at[0], 1e3 * ptab[0].at[ptab[0].n - 1]);
+                    pfailed = true;
+                    break;
+                }
+            } else {
+                sa_face_load(m, fc, tr, fe, &area, nrm);
+            }
             for (int a = 0; a < npe; a++) {
                 int nd = m->conn[(size_t)npe * e + a];
                 const double *x = m->xyz + 3 * (size_t)nd, *fa = fe + 3 * a;
@@ -555,6 +919,14 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
                 info->applied_moment[1] += x[2] * fa[0] - x[0] * fa[2];
                 info->applied_moment[2] += x[0] * fa[1] - x[1] * fa[0];
             }
+        }
+        if (ptable) {
+            bc_tables_free(ptab, phas);
+            bcsurface_free(&psurf);
+        }
+        if (pfailed) {
+            free(t.faces);
+            continue;
         }
         int *nodes = NULL;
         int nnod = face_nodes(m, t.faces, t.nfaces, &nodes), cn = 0;
@@ -591,7 +963,7 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
     } else if (json_len(errors) == nerr_bcs) {
         HexModel hmod = {nn, ne, m->xyz, m->conn, m->elem_mat, m->nmat, m->mat, s->formulation, NULL, .elem_type = m->elem_type};
         ConstraintReport rep;
-        if (!solid_check_constraints(&hmod, m->fixed, &rep)) {
+        if (!solid_check_constraints_set(&hmod, m->fixed, &m->cset, &rep)) {
             for (int k = 0; k < rep.nissues; k++) {
                 const ConstraintIssue *is = &rep.issue[k];
                 char text[1024];
@@ -608,7 +980,7 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
         }
     }
 
-    if (nthermal)
+    if (nthermal && !s->thermal_load)
         warn(warnings, "THERMAL_CONDITIONS_IGNORED",
              "%d thermal conditions (temperature, flux, convection, radiation or heat source) are part of the setup but do not act in a static structural "
              "analysis; run a thermal or thermomechanical analysis to use them",
@@ -626,15 +998,19 @@ bool static_model_build(Project *p, const StaticSettings *s, StaticModel *m, Jso
     }
     if (hm->edge_contacts > 0)
         warn(warnings, "EDGE_CONTACTS", "%d mesh nodes join regions only along edges or corners; such joints are not realistic load paths", hm->edge_contacts);
-    warn(warnings, "STAIRCASE_BOUNDARY",
-         "the voxel mesh approximates inclined and curved surfaces by steps (boundary faces lie up to %.3g mm from the STL surface); stresses at those "
-         "surfaces and at re-entrant steps depend on the mesh",
-         1e3 * hm->max_face_distance);
+    if (!m->elem_type) /* a tetrahedral mesh follows the surface: its own report carries the distances */
+        warn(warnings, "STAIRCASE_BOUNDARY",
+             "the voxel mesh approximates inclined and curved surfaces by steps (boundary faces lie up to %.3g mm from the STL surface); stresses at those "
+             "surfaces and at re-entrant steps depend on the mesh",
+             1e3 * hm->max_face_distance);
     return json_len(errors) == nerr0;
 }
 
 void static_model_free(StaticModel *m) {
-    free(m->xyz), free(m->conn), free(m->elem_mat), free(m->elem_body), free(m->face_elem), free(m->face_local), free(m->face_weight);
+    for (int i = 0; i < m->nbc; i++) free(m->bc[i].node_list), free(m->bc[i].node_list_b);
+    for (int c = 0; c < m->cset.ncouple; c++) free((int *)m->couples[c].nodes);
+    free(m->slides), free(m->couples), free(m->ties);
+    free(m->xyz), free(m->conn), free(m->elem_mat), free(m->elem_body), free(m->face_elem), free(m->face_local), free(m->face_weight), free(m->face_tri);
     free(m->fixed), free(m->fixed_value), free(m->nodal_force), free(m->node_bc), free(m->concave_seg);
     for (int i = 0; i < m->nsets; i++) free(m->set[i].nodes), free(m->set[i].faces);
     memset(m, 0, sizeof *m);
@@ -649,7 +1025,7 @@ JsonValue *static_model_summary_json(const StaticModel *m) {
     json_set_int(o, "dofs", 3LL * m->nnodes);
     json_set_int(o, "prescribed_dofs", prescribed);
     json_set_int(o, "free_dofs", 3LL * m->nnodes - prescribed);
-    json_set_string(o, "element", "hex8");
+    json_set_string(o, "element", sa_element_name(m));
     json_set_string(o, "formulation", static_formulation_name(m->settings.formulation));
     json_set(o, "element_size_mm", json_vec3(1e3 * m->h[0], 1e3 * m->h[1], 1e3 * m->h[2]));
     json_set_number(o, "reference_temperature_c", m->settings.reference_temperature_k - 273.15);
@@ -680,10 +1056,34 @@ JsonValue *static_model_summary_json(const StaticModel *m) {
             json_set_number(bo, "stl_area_mm2", b->stl_area * 1e6);
             if (!bc_is_constraint(b->kind) && b->load_area > 0) json_set_number(bo, "load_area_mm2", b->load_area * 1e6);
         }
+        if (b->kind == BC_FRICTIONLESS) json_set_string(bo, "held", b->sliding ? "normal of each node (rotated frames)" : "normal component");
+        if (!b->selection[0] && b->nnode_list == 1 && (b->kind == BC_FIXED || b->kind == BC_DISPLACEMENT)) {
+            json_set(bo, "node_mm", json_vec3(1e3 * b->origin[0], 1e3 * b->origin[1], 1e3 * b->origin[2]));
+            json_set_number(bo, "distance_from_point_mm", 1e3 * b->gap_max);
+        }
+        if (b->kind == BC_COUPLED) json_set(bo, "direction", json_vec3(b->direction[0], b->direction[1], b->direction[2]));
+        if (b->kind == BC_CYCLIC) {
+            json_set_number(bo, "angle_deg", b->angle * 180 / 3.14159265358979323846);
+            json_set(bo, "axis_origin_mm", json_vec3(1e3 * b->origin[0], 1e3 * b->origin[1], 1e3 * b->origin[2]));
+            json_set(bo, "axis_direction", json_vec3(b->direction[0], b->direction[1], b->direction[2]));
+            json_set_int(bo, "tied_nodes", b->nnode_list_b - b->on_axis);
+            json_set_int(bo, "nodes_on_axis", b->on_axis);
+            json_set_number(bo, "tie_gap_max_mm", 1e3 * b->gap_max);
+            json_set_number(bo, "tie_gap_mean_mm", 1e3 * b->gap_mean);
+        }
         if (!bc_is_constraint(b->kind)) {
             json_set(bo, "resultant_on_stl_n", json_vec3(b->requested[0], b->requested[1], b->requested[2]));
             json_set(bo, "resultant_applied_n", json_vec3(b->applied[0], b->applied[1], b->applied[2]));
             if (b->constrained_nodes) json_set_int(bo, "loaded_nodes_on_supports", b->constrained_nodes);
+        }
+        if (b->tabulated) { /* a pressure tabulated along the part: closed form on the STL beside what the mesh applies */
+            JsonValue *tb = json_set_object(bo, "tabulated");
+            json_set(tb, "resultant_stl_closed_form_n", json_vec3(b->requested[0], b->requested[1], b->requested[2]));
+            json_set(tb, "resultant_applied_n", json_vec3(b->applied[0], b->applied[1], b->applied[2]));
+            json_set(tb, "moment_stl_closed_form_n_m", json_vec3(b->requested_moment[0], b->requested_moment[1], b->requested_moment[2]));
+            json_set(tb, "moment_applied_n_m", json_vec3(b->applied_moment[0], b->applied_moment[1], b->applied_moment[2]));
+            json_set_string(tb, "evaluated", "at every quadrature point of the mesh faces (2 x 2 on a voxel face, 6 on a tetrahedral face), each at its true "
+                                             "position on the selection's STL triangles; moments about the build-frame origin");
         }
         json_push(bcs, bo);
     }

@@ -1,10 +1,16 @@
-/* kn_lu.c - see kn_lu.h. Accelerate takes compressed columns: the rows MFEM assembles are turned into columns first. */
+/* kn_lu.c - see kn_lu.h. Accelerate takes compressed columns: the rows MFEM assembles are turned into columns first.
+ * SPDIRECT_NO_ACCELERATE builds the other systems' branch on a Mac (docs/lab/kernel.md S7). kn_lu_available is defined
+ * in spdirect.c, which every build links, so that a program that asks it links without MFEM (2026-11-08). */
 #include "kn_lu.h"
 
-#include <Accelerate/Accelerate.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../magnet/spdirect.h"
+
+#if defined(__APPLE__) && !defined(SPDIRECT_NO_ACCELERATE)
+#include <Accelerate/Accelerate.h>
 
 struct KnLU {
     int n;
@@ -16,6 +22,7 @@ struct KnLU {
 };
 
 KnLU *kn_lu_factor(int n, const int *row_ptr, const int *col, const double *val, char *err, size_t errlen) {
+    if (!kn_lu_available(err, errlen)) return NULL;
     KnLU *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = n;
@@ -80,3 +87,34 @@ void kn_lu_free(KnLU *s) {
     if (s->f.status == SparseStatusOK) SparseCleanup(s->f);
     free(s->starts), free(s->rows), free(s->vals), free(s);
 }
+
+#else /* no Accelerate: no LU yet */
+
+struct KnLU {
+    int n;
+};
+
+KnLU *kn_lu_factor(int n, const int *row_ptr, const int *col, const double *val, char *err, size_t errlen) {
+    (void)n, (void)row_ptr, (void)col, (void)val;
+    kn_lu_available(err, errlen);
+    return NULL;
+}
+
+bool kn_lu_solve(KnLU *s, double *x) {
+    (void)s, (void)x;
+    return false;
+}
+
+double kn_lu_bytes(const KnLU *s) {
+    (void)s;
+    return 0;
+}
+
+const char *kn_lu_method(const KnLU *s) {
+    (void)s;
+    return "none";
+}
+
+void kn_lu_free(KnLU *s) { free(s); }
+
+#endif

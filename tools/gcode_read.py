@@ -15,7 +15,13 @@ import json, math, re, sys
 from pathlib import Path
 
 SUPPORT = {"support", "support interface", "support transition"}
-SKIP = {"custom", "skirt", "brim", "prime tower", "wipe tower"}
+
+
+def is_support(feat):
+    """OrcaSlicer's and Bambu Studio's names above, PrusaSlicer's "support material" and "support material interface" too"""
+    return feat in SUPPORT or feat.startswith("support")
+
+SKIP = {"custom", "skirt", "brim", "skirt/brim", "prime tower", "wipe tower"}  # "skirt/brim": PrusaSlicer's name for both
 
 
 def read(path):
@@ -23,6 +29,7 @@ def read(path):
     x = y = z = 0.0
     rel_e, e_abs = True, 0.0
     per = {}  # feature -> [length of filament mm, path length mm]
+    skipped = {}  # feature beside the part -> length of filament mm
     box = {"part": [[1e9] * 3, [-1e9] * 3], "support": [[1e9] * 3, [-1e9] * 3]}
     layers, zs_support = 0, []
     want = ("layer_height", "initial_layer_print_height", "nozzle_temperature", "hot_plate_temp", "textured_plate_temp",
@@ -30,7 +37,10 @@ def read(path):
             "tree_support_branch_diameter", "tree_support_tip_diameter", "tree_support_branch_angle",
             "tree_support_branch_distance", "support_top_z_distance", "support_object_xy_distance",
             "sparse_infill_density", "sparse_infill_pattern", "wall_loops", "line_width", "nozzle_diameter",
-            "enable_support", "printer_model", "filament_settings_id", "chamber_temperatures")
+            "enable_support", "printer_model", "filament_settings_id", "chamber_temperatures",
+            # PrusaSlicer's names for the same settings
+            "temperature", "bed_temperature", "first_layer_height", "support_material", "support_material_threshold",
+            "support_material_style", "fill_density", "fill_pattern", "perimeters")
     head = {}
     for ln in open(path, errors="replace"):
         if ln.startswith(";"):
@@ -41,6 +51,9 @@ def read(path):
                 continue
             if s.startswith(("CHANGE_LAYER", "LAYER_CHANGE")):
                 layers += 1
+                continue
+            if s.startswith("estimated printing time (normal mode)"):  # PrusaSlicer's estimate
+                head["model printing time"] = s.split("=", 1)[1].strip()
                 continue
             m = re.match(r"([\w \[\]]+?)\s*[=:]\s*(.+)", s)
             if m:
@@ -86,20 +99,23 @@ def read(path):
                 length = r * d
             else:
                 length = math.hypot(nx - x, ny - y)
+            if de > 0 and length > 0 and feat in SKIP:  # extruded beside the part: skirt, brim, purge line, wipe tower
+                skipped[feat] = skipped.get(feat, 0.0) + de
             if de > 0 and length > 0 and feat not in SKIP:
                 p = per.setdefault(feat, [0.0, 0.0])
                 p[0] += de
                 p[1] += length
-                b = box["support" if feat in SUPPORT else "part"]
+                b = box["support" if is_support(feat) else "part"]
                 for k, (lo, hi) in enumerate(((x, nx), (y, ny), (nz, nz))):
                     b[0][k] = min(b[0][k], lo, hi)
                     b[1][k] = max(b[1][k], lo, hi)
-                if feat in SUPPORT: zs_support.append(nz)
+                if is_support(feat): zs_support.append(nz)
             x, y, z = nx, ny, nz
     area = math.pi * fil_d ** 2 / 4
     vol = {f: round(v[0] * area / 1000, 3) for f, v in per.items()}  # cm3
-    v_sup = sum(v for f, v in vol.items() if f in SUPPORT)
-    v_part = sum(v for f, v in vol.items() if f not in SUPPORT)
+    beside = {f: round(v * area / 1000, 3) for f, v in skipped.items()}
+    v_sup = sum(v for f, v in vol.items() if is_support(f))
+    v_part = sum(v for f, v in vol.items() if not is_support(f))
 
     def secs(t):
         return sum(int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([dhms])", t or ""))
@@ -107,7 +123,7 @@ def read(path):
     t_model = secs(head.get("model printing time", ""))
     out = {
         "file": Path(path).name, "header": head, "settings": settings, "layers": layers,
-        "volume_cm3": {"part": round(v_part, 3), "support": round(v_sup, 3), "by_feature": vol},
+        "volume_cm3": {"part": round(v_part, 3), "support": round(v_sup, 3), "by_feature": vol, "beside_the_part": beside},
         "box_mm": {k: {"min": [round(a, 2) for a in b[0]], "max": [round(a, 2) for a in b[1]],
                        "size": [round(h - l, 2) for l, h in zip(b[0], b[1])]} for k, b in box.items() if b[0][0] < 1e8},
         "support_top_z_mm": round(max(zs_support), 2) if zs_support else None,

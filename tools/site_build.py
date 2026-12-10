@@ -19,7 +19,12 @@ Nothing is written unless every check passes:
     patterns that must not be named even in this repository are read, when present, from
     ~/.openphysicsai/site-never-public.txt, one regular expression per line;
   - the lab page's module and scenarios (site.json "web", made by tools/web_build.py) were built and checked from the
-    very commit the site describes, with this checkout's src/web/ and site/lab/catalogue.json.
+    very commit the site describes, with this checkout's src/web/ and site/lab/catalogue.json;
+  - the films page (site.json "showcase") is rendered from its manifest, site/films/films.json: only the entries with
+    "show": true, each with its domain, title, line, description, solver and the check of its solver (a link into the
+    physics map or the lab page), and an encoded film and poster (tools/site_films.py) that exist, match the manifest
+    and stay under the film limit; only their files are published;
+  - no file is larger than Cloudflare Pages serves (25 MiB).
 Exit 0 when the site is written and clean; 1 with the problems listed. Python 3.9 or later, no dependencies.
 """
 from __future__ import annotations
@@ -27,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import re
 import shutil
@@ -39,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "site"
 MARKER = ".site-build"  # written into the output, so a rebuild only ever deletes a folder this script made
 PRIVATE_PATTERNS = Path.home() / ".openphysicsai" / "site-never-public.txt"
+PAGES_FILE_LIMIT = 25 * 1024 * 1024  # the largest file Cloudflare Pages serves
 
 # The public site carries the project, its downloads, its documents, its flags and a neutral way to get in touch.
 # Nothing is offered for sale, nobody is asked to sign up, and the internal program name is not used as a name.
@@ -151,6 +158,173 @@ def web_files(web: dict | None, ref: str, problems: list[str]) -> dict[str, Path
     return {str(f.relative_to(base)): f for f in sorted(base.rglob("*")) if f.is_file() and not f.name.startswith(".")}
 
 
+def jpeg_size(path: Path) -> tuple[int, int] | None:
+    """Width and height of a JPEG, from its first start-of-frame marker."""
+    data = path.read_bytes()
+    i = 2
+    while i + 9 < len(data) and data[i] == 0xFF:
+        marker, length = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + length
+    return None
+
+
+ICON_PLAY = ('<svg class="i-play" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">'
+             '<path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>')
+ICON_PAUSE = ('<svg class="i-pause" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">'
+              '<path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor"/></svg>')
+ICON_EXPAND = ('<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 '
+               '15v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+               '</svg>')
+
+
+def showcase(cfg: dict, repo: str, problems: list[str]) -> tuple[dict[str, str], dict[str, Path]]:
+    """The films page (site.json "showcase"): its HTML, rendered from the manifest, and the films and posters it
+    publishes. Only entries with "show": true are rendered and copied, and each is checked before it is."""
+    sc = cfg.get("showcase")
+    if not sc:
+        return {}, {}
+    where = sc["manifest"]
+    try:
+        doc = json.loads((SITE / where).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        problems.append(f"{where}: cannot be read ({e})")
+        return {}, {}
+    media, limit = SITE / sc["media"], int(sc.get("film_limit_bytes", 8_000_000))
+    films_to, posters_to, prefix = sc.get("films_to", "media/films"), sc.get("posters_to", "media/posters"), sc.get("prefix", "film-")
+    out: dict[str, Path] = {}
+
+    def esc(s) -> str:
+        return html.escape(str(s), quote=True)
+
+    def media_files(ident: str, made: dict, what: str) -> tuple[str, str] | None:
+        """The film and poster of one entry, checked against the manifest; their published paths."""
+        film, poster = media / f"{ident}.mp4", media / f"{ident}.jpg"
+        for f in (film, poster):
+            if not f.is_file():
+                problems.append(f"{where}: {what} has no {f.relative_to(ROOT)}; run python3 tools/site_films.py encode")
+                return None
+        size = film.stat().st_size
+        if size > limit:
+            problems.append(f"{where}: {what}'s film is {size / 1e6:.1f} MB, over the limit of {limit / 1e6:.1f} MB")
+        if made.get("bytes") != size:
+            problems.append(f"{where}: {what}'s film is not the one its \"made\" block describes; encode it again")
+        if jpeg_size(poster) != (made.get("width"), made.get("height")):
+            problems.append(f"{where}: {what}'s poster is not {made.get('width')}x{made.get('height')}, the size of its film")
+        dest_film, dest_poster = f"{films_to}/{prefix}{ident}.mp4", f"{posters_to}/{prefix}{ident}.jpg"
+        out[dest_film], out[dest_poster] = film, poster
+        return "/" + dest_film, "/" + dest_poster
+
+    def link(path: str) -> str:
+        return f"{repo}/blob/main/{path}"
+
+    domains = {d["id"]: d for d in doc.get("domains", [])}
+    if len(domains) != len(doc.get("domains", [])):
+        problems.append(f"{where}: two domains share an id")
+    shown, seen = [], set()
+    for e in doc.get("films", []):
+        ident = e.get("id", "")
+        what = f"film '{ident}'"
+        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", ident):
+            problems.append(f"{where}: {what}: an id is lower case letters, digits and hyphens")
+        if ident in seen or ident == "reel":
+            problems.append(f"{where}: {what} appears twice, or takes the reel's name")
+        seen.add(ident)
+        if not e.get("show"):
+            continue
+        missing = [k for k in ("domain", "title", "line", "alt", "solver", "run") if not str(e.get(k, "")).strip()]
+        checked = e.get("checked") or {}
+        if not str(checked.get("says", "")).strip():
+            missing.append("checked.says")
+        if missing:
+            problems.append(f"{where}: {what} is shown without {', '.join(missing)}")
+            continue
+        if e["domain"] not in domains:
+            problems.append(f"{where}: {what} names the domain '{e['domain']}', which is not in the list of domains")
+            continue
+        if not re.fullmatch(r"docs/(map/PHYSICS\.md|LAB\.md)(#[a-z0-9-]+)?", checked.get("href", "")):
+            problems.append(f"{where}: {what}: how its solver was checked must link into docs/map/PHYSICS.md or docs/LAB.md")
+            continue
+        if len(e["line"]) > 140:
+            problems.append(f"{where}: {what}: its line is {len(e['line'])} characters; one short sentence, 140 at most")
+        paths = media_files(ident, e.get("made") or {}, what)
+        if paths:
+            shown.append((e, paths))
+
+    # the reel is the first view, so its poster loads at once; its scenes are buttons that play it from there
+    reel_html = ""
+    reel = doc.get("reel")
+    if reel:
+        made = reel.get("made") or {}
+        paths = media_files("reel", made, "the reel")
+        names = {e["id"] for e, _ in shown}
+        for clip in reel.get("clips", []):
+            if clip.get("film") not in names:
+                problems.append(f"{where}: the reel shows '{clip.get('film')}', which is not a shown film")
+            if "start_s" not in clip:
+                problems.append(f"{where}: the reel's scene '{clip.get('film')}' has no start; run python3 tools/site_films.py reel")
+        if paths:
+            chips = "\n      ".join(
+                f'<button class="chip" type="button" data-t="{float(c.get("start_s", 0)):.2f}">'
+                f'{esc(c.get("label") or c.get("film"))}</button>' for c in reel.get("clips", []))
+            reel_html = (
+                f'<figure class="screen reel">\n'
+                f'    <div class="fmedia reel-media">\n'
+                f'      <img class="poster" src="{paths[1]}" width="{made["width"]}" height="{made["height"]}" '
+                f'alt="{esc(reel.get("alt", ""))}" fetchpriority="high">\n'
+                f'      <video class="sfilm reel-film" muted loop playsinline preload="none" width="{made["width"]}" '
+                f'height="{made["height"]}" data-start="{float(made.get("start_s", 0)):.2f}" aria-hidden="true" tabindex="-1">'
+                f'<source src="{paths[0]}" type="video/mp4"></video>\n'
+                f'      <button class="ftoggle" type="button" data-name="the reel" aria-label="Play the reel">{ICON_PLAY}{ICON_PAUSE}</button>\n'
+                f'    </div>\n'
+                f'    <figcaption class="chips" role="group" aria-label="Scenes in the reel; each plays the reel from that scene">\n'
+                f'      {chips}\n'
+                f'    </figcaption>\n'
+                f'  </figure>')
+
+    sections, nav = [], []
+    for d in doc.get("domains", []):
+        cards = []
+        for e, (film, poster) in [(e, p) for e, p in shown if e["domain"] == d["id"]]:
+            m, run, title = e["made"], e["run"], esc(e["title"])
+            note = f'\n          <p class="fnote">{esc(e["note"])}</p>' if e.get("note") else ""
+            cards.append(
+                f'      <article class="card fcard" id="film-{esc(e["id"])}">\n'
+                f'        <div class="fmedia">\n'
+                f'          <img class="poster" src="{poster}" width="{m["width"]}" height="{m["height"]}" loading="lazy" '
+                f'decoding="async" alt="{esc(e["alt"])}">\n'
+                f'          <video class="sfilm" muted loop playsinline preload="none" width="{m["width"]}" height="{m["height"]}" '
+                f'data-start="{float(m.get("start_s", 0)):.2f}" aria-hidden="true" tabindex="-1"><source src="{film}" type="video/mp4"></video>\n'
+                f'          <button class="ftoggle" type="button" data-name="{title}" aria-label="Play: {title}">{ICON_PLAY}{ICON_PAUSE}</button>\n'
+                f'          <button class="fexpand" type="button" aria-label="Watch large: {title}">{ICON_EXPAND}</button>\n'
+                f'        </div>\n'
+                f'        <div class="ftext">\n'
+                f'          <h3>{title}</h3>\n'
+                f'          <p class="fline">{esc(e["line"])}</p>{note}\n'
+                f'          <p class="fmeta"><span class="fsolver">{esc(e["solver"])}</span>'
+                f'<a href="{link(e["checked"]["href"])}">How we checked it<span class="vh"> ({title})</span></a></p>\n'
+                f'        </div>\n'
+                f'        <div class="fdetail" hidden>\n'
+                f'          <p class="fsays"><b>Checked against</b> {esc(e["checked"]["says"])}</p>\n'
+                f'          <p class="flinks"><a href="{link(run)}">{"The trial" if run.endswith("FLAG.md") else "Run it yourself"}'
+                f'<span class="vh"> ({title})</span></a></p>\n'
+                f'        </div>\n'
+                f'      </article>')
+        if not cards:
+            continue
+        n, ident, name = len(cards), esc(d["id"]), esc(d["title"])
+        nav.append(f'<a href="#{ident}">{name}<span>{n}<span class="vh"> {"film" if n == 1 else "films"}</span></span></a>')
+        sections.append(
+            f'<section class="wrap domain" id="{ident}" aria-labelledby="{ident}-title">\n'
+            f'    <div class="domain-head"><h2 id="{ident}-title">{name}</h2>'
+            f'<span class="count">{n} {"film" if n == 1 else "films"}</span></div>\n'
+            f'    <div class="fgrid">\n' + "\n".join(cards) + '\n    </div>\n  </section>')
+    pieces = {"%FILMS_REEL%": reel_html, "%FILMS_NAV%": "\n    ".join(nav), "%FILMS_GRID%": "\n\n  ".join(sections),
+              "%FILMS_COUNT%": str(len(shown))}
+    return pieces, out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=str(ROOT / "build" / "site"))
@@ -167,9 +341,12 @@ def main() -> int:
     problems: list[str] = []
 
     # render the pages in memory first; nothing touches the output folder until every check has passed
+    films_page, films_files = showcase(cfg, repo, problems)
     pages = {}
     for name in cfg["pages"]:
         text = (SITE / name).read_text(encoding="utf-8")
+        for key, piece in films_page.items():
+            text = text.replace(key, piece)
         text = text.replace("%BRAND%", brand).replace("%REPO%", repo).replace("%URL%", site_url).replace("%DATE%", built_on)
         left = sorted(set(re.findall(r"%[A-Z_]+%", text)))
         if left:
@@ -194,8 +371,15 @@ def main() -> int:
             files[dest] = p
         else:
             problems.append(f"site.json maps {dest} to {src}, which does not exist")
+    for dest, src in films_files.items():
+        if dest in files:
+            problems.append(f"the films page publishes {dest}, which another file of the site already is")
+        files[dest] = src
     web = web_files(cfg.get("web"), args.ref or cfg.get("publish_ref", "origin/main"), problems)
     files.update(web)
+    for dest, src in files.items():
+        if src.stat().st_size > PAGES_FILE_LIMIT:
+            problems.append(f"{dest} is {src.stat().st_size / 2**20:.1f} MiB; Cloudflare Pages serves no file over 25 MiB")
 
     # a stylesheet, script or icon is named with a hash of its content, so a browser never keeps an old one
     for item in list(cfg["copy"]) + [n for n in web if n.endswith((".wasm", "scenarios.json"))]:
@@ -291,6 +475,9 @@ def main() -> int:
           f"{total / 1e6:.1f} MB in all, {first_view / 1e3:.0f} kB for the first view; "
           f"links checked against {branch_name}; "
           f"{len(patterns)} never-public patterns ({len(patterns) - len(NEVER_PUBLIC)} private) found nothing")
+    if films_files:
+        print(f"site_build: the films page shows {films_page.get('%FILMS_COUNT%')} films and its reel, "
+              f"{sum(p.stat().st_size for p in films_files.values()) / 1e6:.1f} MB of films and posters")
     return 0
 
 

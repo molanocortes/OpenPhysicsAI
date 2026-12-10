@@ -12,14 +12,17 @@ python3 tools/site_build.py --brand "NAME"  # the same site under another name
 ```
 
 On the development machine the output is registered with the local router as
-<http://openphysicsai-site.localhost:8080>; anywhere else, any static file server on `build/site/` shows it.
+<http://openphysicsai-site.localhost:8080>; anywhere else, any static file server on `build/site/` shows it. A plain
+file server answers no byte ranges, so Safari plays no film from it and Chrome cannot jump inside one;
+`python3 tools/site_serve.py` serves `build/site/` the way Cloudflare does (ranges, and the headers of `_headers`), on
+a free port to put behind the router with `register.py add NAME --proxy 127.0.0.1:PORT`.
 
 | File | What it is |
 |---|---|
 | `index.html` | the page, a template: `%BRAND%` and `%REPO%` are filled in from `site.json` |
 | `style.css` | the studio look of [docs/app/DESIGN.md](../docs/app/DESIGN.md): its tokens, its type, the house colour map as the only gradient; light only |
 | `site.js` | names the visitor's system on the download button, adds copy buttons, plays a film only while it is on screen; makes no network request and stores nothing |
-| `site.json` | the name, the repository, the branch the links must exist on, and the films copied in from `docs/media` and `flags/` |
+| `site.json` | the name, the repository, the branch the links must exist on, the films copied in from `docs/media` and `flags/`, and the films page's manifest (`showcase`) |
 | `media/posters/` | one still per film, so the page paints from about 190 kB before any film loads; made with `tools/site_poster.swift` |
 | `media/films/` | the films as small H.264 videos (4.6 MB for all fifteen, against 45 MB of GIF and WebP), made with `tools/site_video.swift`; each plays only while on screen |
 | `media/card.jpg`, `apple-touch-icon.png` | the share card shown when a link to the site is posted, and the iPhone home-screen icon; made with `tools/site_card.swift` |
@@ -62,6 +65,47 @@ swiftc -O tools/site_video.swift -o /tmp/site_video
 /tmp/site_video docs/media/tile-motor.gif site/media/films/tile-motor.mp4 450      # kbps; 1300 for the hero
 ```
 
+## The films page (`/films/`)
+
+Built 2026-10-09 on the owner's request for a section of real films and highlights of what the lab simulates, to
+promote it; nothing of it is published until he chooses, item by item. A reel of the strongest films at the top
+(muted, looping, with scene buttons that take it to each film), the domains as a row of links, then a card per film:
+its poster and film, a title, one line, the solver and a link to how that solver was checked. A film plays only while
+it is on screen, from the frame its poster shows, never by itself when the visitor asks for less motion or to save
+data; every film has a play and pause button, and opens large in a dialog with the browser's own controls.
+
+| File | What it is |
+|---|---|
+| `films/films.json` | the manifest: the domains, the reel's scenes, and one entry per film (title, line, description, solver, how it was checked with a link into the physics map, the public film it is made from, how it is encoded, and what was made). The page shows the entries with `"show": true`, and only their files are published |
+| `films/index.html` | the page, a template: `tools/site_build.py` fills `%FILMS_REEL%`, `%FILMS_NAV%`, `%FILMS_GRID%` and `%FILMS_COUNT%` from the manifest, so no film is written by hand |
+| `films/films.css`, `films/films.js` | the page's look (the studio tokens of `style.css`; a dark variant is written but off, see below) and its films: play while on screen, the buttons, the reel's scenes, the large view; no request of its own, nothing stored |
+| `films/media/` | the encoded films and posters (`ID.mp4`, `ID.jpg`, `reel.mp4`, `reel.jpg`), published as `media/films/film-ID.mp4` and `media/posters/film-ID.jpg` so the worker answers their byte ranges |
+| `films/CANDIDATES.md` | the inventory: every real film considered, its source, solver, check and size, and why it is shown or not ([read it](films/CANDIDATES.md)); not published |
+
+To add a film, from a public film in the repository: write its entry in `films.json` (`"show": false` until the owner
+chooses it), then encode it and build. From the showcase gallery (GOALS.md G25, fetched by `tools/showcase/collect.py`),
+`add` writes the entry from the gallery's own record:
+
+```bash
+python3 tools/site_films.py encode ID          # film and poster into site/films/media/, and the entry's "made" block
+python3 tools/site_films.py add RUN_ID --domain shocks   # a showcase film, with its title, caption, solver and check
+python3 tools/site_films.py reel               # the reel again, after its scenes change
+python3 tools/site_films.py list               # every entry, shown or not, with its size
+python3 tools/site_build.py                    # the page, checked
+```
+
+`tools/site_film.swift` does the encoding: the film whole on a 4:3 canvas (16:9 for the reel), never cropped and never
+enlarged on a card, the margins made by carrying the film's own edge outward and easing it into a calmer colour, so a
+card shows one picture rather than a picture in a box; frames keep their durations; the poster is the frame the page
+starts from. The build refuses an entry without its check or its files, a film that is not the one its entry
+describes, a poster of the wrong size, a line over 140 characters and a film over 8 MB, and any file over the 25 MiB
+Cloudflare Pages serves. `node tools/site_films_check.mjs URL SHOTS` drives the page in a headless Google Chrome with
+real clicks (playback, buttons, scenes, the large view, reduced motion, a phone's width, a system set to dark, the
+headers of every page) and saves screenshots; serve it with `tools/site_serve.py` for that, since it jumps in films.
+
+The page is light, like the rest of the site. A dark variant is written in `films.css` under `data-theme="dark"`, which
+nothing sets: the house rule is light only, and it waits for the owner's word.
+
 ## The rules it keeps, and the build checks them
 
 - **Every claim already stands in the public README.** The page says nothing about the lab that the README on the
@@ -98,9 +142,11 @@ cd build/site && zip -q -r -X ../openphysicsai-site.zip . -x .site-build
 ```
 
 then, in the Cloudflare dashboard, Workers & Pages, `openphysicsai`, **Create deployment**, choose **Preview** with a
-name first, check the preview address it gives, and deploy the same zip to **Production**. The zip is about 5 MB, so
-a session's browser tool (10 MB at most) can do the upload itself. A muted video in a hidden browser tab neither
-loads nor plays, so a check of the films needs a visible tab or a person.
+name first, check the preview address it gives, and deploy the same zip to **Production**. Without the films page
+the zip is about 6 MB, which a session's browser tool (10 MB at most) can upload itself; with all its films it is about
+22 MB, so the owner drags it into the dashboard himself. A muted video in a hidden browser tab neither
+loads nor plays, so a check of the films needs a visible tab, a person, or `tools/site_films_check.mjs`, whose headless
+page is visible.
 
 What to watch afterwards, none of it collected by the page: download counts of the release assets once packaged
 builds exist (the GitHub API keeps them), stars and forks, and the repository's traffic (GitHub keeps only 14 days,

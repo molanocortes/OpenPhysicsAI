@@ -56,7 +56,7 @@ the app; type `lab open /tmp/tooth.lab` in its terminal panel to turn the result
 
 ## Connect an AI agent
 
-`openphysics-mcp` is an MCP server on stdio. It serves 75 typed engineering operations (geometry, meshing, materials
+`openphysics-mcp` is an MCP server on stdio. It serves 76 typed engineering operations (geometry, meshing, materials
 with sources, structural and thermal analysis, 3D printing, comparison studies with evidence records), and with
 `--lab` also the physics lab's tools (the scenario library and `lab_run`). Replace `/path/to/OpenPhysicsAI` with the
 folder of your clone.
@@ -82,9 +82,9 @@ claude mcp add --scope user openphysics -- /path/to/OpenPhysicsAI/openphysics-mc
 ```
 
 **Any other MCP client:** start `/path/to/OpenPhysicsAI/openphysics-mcp --lab /path/to/OpenPhysicsAI` on stdio. It
-speaks MCP 2025-11-25 and accepts 2025-06-18, 2025-03-26 and 2024-11-05. `--lean` (with `--lab`) serves 16 tools instead
-of 88, for small contexts; `--allow-read DIR` lets it read your STL files; `--embedded` keeps the engine in its own
-process. [Every client and option](docs/mcp-clients.md)
+speaks MCP 2025-11-25 and accepts 2025-06-18, 2025-03-26 and 2024-11-05. `--lean` (with `--lab`) serves 32 tools instead
+of 105 (counted on the Mac, 2026-11-04), for small contexts; `--allow-read DIR` lets it read your STL files;
+`--embedded` keeps the engine in its own process. [Every client and option](docs/mcp-clients.md)
 
 ## What needs macOS
 
@@ -95,10 +95,14 @@ Everything above runs on macOS and Linux. These parts need macOS for now:
   `wing_3d_10` run on Linux with `"engine": "cpu"` added to the scenario, more slowly; `flag_3d` and `heart_valve`
   need the GPU engine, because the sheet in their flow lives there.
 - **The physics kernel and 3D magnetics**, which use Apple's Accelerate: twelve examples, the nine `kernel_*`,
-  `pm_motor_3d`, `pm_motor_3d_drive` and `induction_gear`.
+  `pm_motor_3d`, `pm_motor_3d_drive` and `induction_gear`. Since 2026-11-07 the kernel is also set up to build on
+  Linux, on the engine's own sparse Cholesky (verified on macOS through it; not yet built or run on Linux, so there it
+  links only with `make PHYSICS_KERNEL=1` after `make mfem`;
+  [kernel.md](docs/lab/kernel.md#without-accelerate-the-built-in-sparse-solver-2026-11-07)); 3D magnetics and a field
+  that convects still need macOS.
 
-On Linux 58 of the 77 examples run as shipped, 61 with that change. Two run nowhere for now: `crossflow_fan` and
-`seat_climate` lack two fluid properties. [What works where](docs/release/INSTALL.md#what-works-where)
+On Linux 61 of the 78 examples run as shipped, 64 with that change; `make test-examples` starts every one of them and
+says which are held back by the platform. [What works where](docs/release/INSTALL.md#what-works-where)
 
 ## The lab in pictures
 

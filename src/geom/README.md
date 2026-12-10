@@ -14,11 +14,14 @@ Up: [module map](../../docs/map/MODULES.md#srcgeom--geometry) · [AGENTS.md](../
 | `tetmesh.h` | `tetmesh_generate`: a conforming tetrahedral mesh (TET4 or curved TET10) by isosurface stuffing on a graded BCC lattice, with its quality report; contract [docs/contracts/tet-mesh.md](../../docs/contracts/tet-mesh.md) |
 | `surface.h` | `surface_build`: welding, edge topology, shells, self-intersections, thickness — the input diagnostics an agent is shown |
 | `patches.h` | `patches_build`: planar and smooth regions, so a face can be named and selected instead of picked by index |
-| `mesh.h` | STL import/export, normals, statistics |
+| `mesh.h` | STL import/export, normals, statistics; the 16-bit attribute field of binary records (`mesh_load_stl_attr`, `mesh_save_stl_attr`), where surface tags travel ([contract](../../docs/contracts/stl-tags.md)) |
 | `bvh.h` | ray and closest-point queries (picking, projection, thickness) |
 
 Also here: `voxel.h` (fluid lattice voxelisation, used by the app) and `shapes.h` (the built-in bodies behind the
-app's `scene` command).
+app's `scene` command). `repair.h` (`mesh_repair`, behind `geometry_repair`) keeps the shell a part is made of and fills
+small holes; `mesh_repair_tagged` carries a tag per facet through it: a kept facet keeps its own, a facet that fills a
+hole takes the tag that owns most of the hole's boundary (2026-10-08, GOALS.md G22 item 3; the sidecar that names the
+tags is `src/ctl/stltags.c`).
 
 ## Talks to
 
@@ -34,8 +37,8 @@ make headless && ./build/surftest && ./build/meshtest
 make tools && ./build/geomtest       # developer target: shapes, STL I/O, voxeliser, performance
 ```
 
-`meshtest` checks patches and hex meshes against exact answers; `surftest` checks topology, repair reporting, shells,
-self-intersections and thickness.
+`meshtest` checks patches and hex meshes against exact answers, and the STL attribute field and a repair that carries
+surface tags (TG1, TG2); `surftest` checks topology, repair reporting, shells, self-intersections and thickness.
 
 ## What to know before trusting a mesh
 

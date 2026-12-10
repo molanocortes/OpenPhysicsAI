@@ -6,6 +6,7 @@ flags: [flags/README.md](../../flags/README.md)
 | Domain | Document | Scenarios |
 |---|---|---|
 | Compressible flow (supersonic, hypersonic) | [gas.md](gas.md) | [examples/lab/](../../examples/lab/) |
+| A nozzle's thrust from its contour, and its wall loads for the structure (MCP `nozzle_flow`, `nozzle_wall_loads`) | [nozzle-flow.md](nozzle-flow.md) | made from the contour by [tools/nozzle_flow.py](../../tools/nozzle_flow.py) |
 | Sound in rooms | [acoustic.md](acoustic.md) | [shoebox_hall.json](../../examples/lab/shoebox_hall.json) |
 | Orbits: planets, asteroids, relativity | [orbit.md](orbit.md) | [apophis_2029.json](../../examples/lab/apophis_2029.json), [apophis_flyby.json](../../examples/lab/apophis_flyby.json) |
 | Electromagnetic waves | [em.md](em.md) | [radar_pulse.json](../../examples/lab/radar_pulse.json) |
@@ -22,6 +23,7 @@ flags: [flags/README.md](../../flags/README.md)
 | Rooms in 3D: an office's ventilation, a data hall's aisles, a fire in a room with a doorway | [rooms.md](rooms.md) | [office_hvac_3d.json](../../examples/lab/office_hvac_3d.json), [data_centre_3d.json](../../examples/lab/data_centre_3d.json), [room_fire_3d.json](../../examples/lab/room_fire_3d.json) |
 | Batteries: twelve lithium-ion cells in parallel on a cold plate under a heavy load | [battery.md](battery.md) | [battery_module.json](../../examples/lab/battery_module.json) |
 | Impact of metals | [impact.md](impact.md) | [taylor_copper.json](../../examples/lab/taylor_copper.json), [sphere_plate.json](../../examples/lab/sphere_plate.json) |
+| A first nozzle design for a cold gas (or any perfect gas): size, ideal and estimated thrust, losses with their sources, separation and condensation checks, the contour for the CAD program (MCP `nozzle_design`) | [nozzle-design.md](nozzle-design.md) | the requests in it |
 | Compose a new application from the kernel's library (heat, elasticity, thermal strain; formulas for any number) instead of programming a solver | [kernel.md](kernel.md) | [kernel_heated_ring.json](../../examples/lab/kernel_heated_ring.json), [kernel_cantilever.json](../../examples/lab/kernel_cantilever.json) |
 | Mechanisms: gears and elastic parts in contact, transmission error, root stress; helical gears; gear trains of any layout (planetary stages in series, Wolfrom stages, parallel-shaft gearboxes) | [mechanism.md](mechanism.md) | [nasa_gear_pair_film.json](../../examples/lab/nasa_gear_pair_film.json), [lisle_tooth_root.json](../../examples/lab/lisle_tooth_root.json), [robot_gearbox_two_stage_helical.json](../../examples/lab/robot_gearbox_two_stage_helical.json), [robot_wolfrom_stage.json](../../examples/lab/robot_wolfrom_stage.json) |
 
@@ -38,11 +40,15 @@ make lab
 A scenario is JSON; every number carries its unit in its key (`length_m`, `pressure_pa`, `temperature_k`). The last
 line `labrun` prints is a JSON record of the run: the scenario's SHA-256, frames, steps, wall time and the solver's
 diagnostics.
+`labrun SCENARIO OUT --frames N` stops once N frames are written (the record then carries `"stopped_at_frame_limit":true`):
+the start check of `make test-examples`, which runs every example in `examples/lab` this way for a few seconds
+([tools/examples_check.py](../../tools/examples_check.py)). `build/labdiff A.lab B.lab` says how far apart two results are.
 
 The examples in `examples/lab/` are shipped ready to run; copy one and change it. (`python3 tools/lab_scenarios.py`
 writes some of them again from their generator and is for maintainers: it overwrites the tracked files.) The commands
-above run on macOS and Linux; the app (below), the headset link, the Metal GPU engines and the physics kernel need
-macOS ([what works where](../release/INSTALL.md#what-works-where)).
+above run on macOS and Linux; the app (below), the headset link, the Metal GPU engines, 3D magnetics and the physics
+kernel's convecting fields need macOS, and the rest of the kernel is set up for Linux since 2026-11-07 but not yet
+built or run there ([what works where](../release/INSTALL.md#what-works-where)).
 
 ## In the app
 

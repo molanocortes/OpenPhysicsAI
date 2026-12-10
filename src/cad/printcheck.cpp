@@ -1,5 +1,6 @@
 // printcheck.cpp - can a part be printed as it is (see printcheck.h; GOALS.md G23 step 6)
 #include "printcheck.h"
+#include "cadpreview.h"
 
 #include "cadmesh.h"
 
@@ -536,6 +537,32 @@ JsonValue *printcheck_run(const JsonValue *req, const std::string &outdir) {
         JsonValue *files = json_set_object(rec, "files");
         json_set_string(files, "stl", stl.c_str());
         json_set_string(files, "all", full.c_str());
+        /* the picture: the part in metal, its issues in the coloured STL's colours (docs/cad.md#the-picture) */
+        {
+            const cadpreview::Rgb red{0.824f, 0.231f, 0.231f}, blue{0.231f, 0.435f, 0.824f}, magenta{0.690f, 0.247f, 0.690f}, orange{0.910f, 0.553f, 0.110f};
+            std::vector<double> tris;
+            std::vector<cadpreview::Rgb> col;
+            bool any[4] = {false, false, false, false};
+            tris.reserve(9 * nt), col.reserve(nt);
+            for (size_t t = 0; t < nt; t++) {
+                for (int k = 0; k < 3; k++) {
+                    V3 q = p.m.corner(t, k);
+                    tris.insert(tris.end(), {q.x, q.y, q.z});
+                }
+                bool o = oh.tri_area[t] > 0, w = thin[t] != 0, v = p.shells[(size_t)p.shell_of[t]].volume_mm3 < 0;
+                int c = o && w ? 2 : o ? 0 : w ? 1 : v ? 3 : -1;
+                if (c >= 0) any[c] = true;
+                col.push_back(c == 0 ? red : c == 1 ? blue : c == 2 ? magenta : c == 3 ? orange : cadpreview::metal());
+            }
+            std::vector<cadpreview::Key> legend;
+            if (any[0]) legend.push_back({"overhang", red});
+            if (any[1]) legend.push_back({"thinner than min_wall_mm", blue});
+            if (any[2]) legend.push_back({"both", magenta});
+            if (any[3]) legend.push_back({"enclosed void", orange});
+            std::string png = outdir + "/check.png", why;
+            if (cadpreview::write_png(tris, col, legend, "printability check", png, &why)) json_set_string(files, "preview_png", png.c_str());
+            else json_set_string(rec, "preview_error", why.c_str());
+        }
         return rec;
     } catch (Refusal &r) {
         JsonValue *o = json_object(), *e;

@@ -63,13 +63,23 @@ static int face_geometry(const StaticModel *m, int fc, int nodes[6], double w[6]
 bool static_region_displacement(const StaticResults *r, const char *selection, const double dir[3], StaticRegionDisplacement *out, char *err,
                                 size_t errlen) {
     memset(out, 0, sizeof *out);
-    const StaticModel *m = &r->model;
-    const SaSet *set = find_set(m, selection);
+    const SaSet *set = find_set(&r->model, selection);
     if (!set || set->nfaces <= 0) {
         snprintf(err, errlen,
                  "selection '%s' has no mesh faces in this result: it was not defined when the analysis ran, was stale, or is smaller than the "
                  "elements",
                  selection ? selection : "");
+        return false;
+    }
+    return static_region_displacement_set(r, set, dir, out, err, errlen);
+}
+
+bool static_region_displacement_set(const StaticResults *r, const SaSet *set, const double dir[3], StaticRegionDisplacement *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof *out);
+    const StaticModel *m = &r->model;
+    const char *selection = set->name;
+    if (set->nfaces <= 0) {
+        snprintf(err, errlen, "selection '%s' has no mesh faces in this result", selection);
         return false;
     }
     double dn = norm3(dir);

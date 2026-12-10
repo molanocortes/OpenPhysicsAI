@@ -399,7 +399,7 @@ static bool keep_frame(const FffFrame *f, void *ctx) {
     c->noutputs = i + 1;
     c->settings.end_time = f->time;
     pc->worst_balance = fmax(pc->worst_balance, f->energy_balance);
-    if (!strcmp(f->stage, "deposited")) pc->layers_deposited++;
+    if (!strcmp(f->stage, "deposited")) pc->layers_deposited++; /* a layer's first chunk; later chunks are "chunk deposited" */
     char stage[96];
     snprintf(stage, sizeof stage, "layer %d of %d: %s", f->layer + 1, f->nlayers, f->stage);
     job_progress(st->job, f->nlayers > 0 ? 0.97 * (f->layer + 1.0) / f->nlayers : 0.5, stage);
@@ -526,6 +526,28 @@ JsonValue *print_summary_json(const PrintCase *pc) {
     json_set_string(dep, "rule", "material is deposited where it has a whole face on the bed or shares a face with printed material; an overhang waits "
                                  "for the layer that carries it, and a fragment that never connects is not printed");
     json_set_number(dep, "printed_volume_cm3", 1e6 * pc->volume);
+    if (pc->toolpath_used) { /* the slicer's path (GOALS.md G26 step 1) */
+        const GcodePathStats *g = &pc->toolpath;
+        JsonValue *tp = json_set_object(dep, "toolpath");
+        json_set_string(tp, "gcode", pc->s.toolpath_gcode);
+        json_set_int(tp, "chunks_per_layer", pc->s.path_chunks);
+        json_set_string(tp, "rule", "each simulation layer is laid down in this many chunks of equal element count, in the order the slicer's "
+                                    "path reaches them, each heated in and cooled for its own volume over the deposition rate");
+        json_set_int(tp, "elements_reached", g->elements_reached);
+        json_set_int(tp, "elements", g->elements);
+        json_set_number(tp, "extruding_moves", (double)g->extruding_moves);
+        json_set_number(tp, "samples_outside_the_mesh", (double)g->samples_outside);
+        json_set_number(tp, "path_time_s", g->path_time);
+        json_set_number(tp, "slicer_time_estimate_s", g->slicer_time);
+        json_set_number(tp, "time_scale", g->time_scale);
+        json_set(tp, "shift_mm", json_vec3(1e3 * g->shift[0], 1e3 * g->shift[1], 0));
+        json_set(tp, "path_box_mm", json_vec3(1e3 * (g->path_box[1][0] - g->path_box[0][0]), 1e3 * (g->path_box[1][1] - g->path_box[0][1]),
+                                              1e3 * (g->path_box[1][2] - g->path_box[0][2])));
+        json_set(tp, "mesh_part_box_mm", json_vec3(1e3 * (g->mesh_box[1][0] - g->mesh_box[0][0]), 1e3 * (g->mesh_box[1][1] - g->mesh_box[0][1]),
+                                                   1e3 * (g->mesh_box[1][2] - g->mesh_box[0][2])));
+        json_set_string(tp, "placement", "the part's extruded path (no skirt, brim or wipe) centred over the mesh's part in x and y, heights "
+                                         "from the bed; times from the path's lengths over its feed rates, scaled to the slicer's own estimate");
+    }
     JsonValue *t = json_set_object(o, "timing");
     json_set_number(t, "print_time_h", pc->print_time / 3600);
     json_set_number(t, "total_machine_time_h", pc->total_time / 3600);
@@ -610,8 +632,12 @@ JsonValue *print_summary_json(const PrintCase *pc) {
     json_set_number(ll, "simulation_layer_mm", 1e3 * pc->s.layer_height);
     json_set_number(ll, "printed_layer_mm", 1e3 * pc->s.printed_layer_height);
     json_set_number(ll, "printed_layers_per_simulation_layer", pc->s.printed_layer_height > 0 ? pc->s.layer_height / pc->s.printed_layer_height : 0);
-    json_set_string(ll, "toolpath_within_a_layer", "not modelled: a simulation layer is activated at once with nozzle enthalpy; "
-                                                "missing energy at conforming nodes is delivered in the first thermal substep");
+    if (pc->toolpath_used)
+        json_set_string(ll, "toolpath_within_a_layer", "the slicer's path orders each simulation layer into chunks (deposition.toolpath); "
+                                                    "a chunk is activated at once with nozzle enthalpy, roads within it are not resolved");
+    else
+        json_set_string(ll, "toolpath_within_a_layer", "not modelled: a simulation layer is activated at once with nozzle enthalpy; "
+                                                    "missing energy at conforming nodes is delivered in the first thermal substep");
     json_set_string(ll, "deposition_timing", "the enthalpy correction is a finite heat pulse during the first substep; "
                                          "local deposition temperatures require time refinement");
     bool creep = pc->s.relaxation_time_tg > 0;
@@ -694,7 +720,7 @@ JsonValue *print_summary_json(const PrintCase *pc) {
                                       "crystallisation shrinkage", "resolved roads and inter-road thermal contact resistance",
                                       "gravity",                  "adhesion failure during the print"};
     for (size_t i = 0; i < sizeof NOT / sizeof NOT[0]; i++)
-        if (!(creep && i == 1) && !(pc->s.bed_toughness > 0 && i == 7)) json_push(nm, json_string(NOT[i]));
+        if (!(pc->toolpath_used && i == 0) && !(creep && i == 1) && !(pc->s.bed_toughness > 0 && i == 7)) json_push(nm, json_string(NOT[i]));
     json_set_string(sc, "use", "compare designs, process settings and trends; do not certify a part with these numbers");
     return o;
 }
@@ -731,11 +757,35 @@ bool print_job_run(Job *job, void *data, char *code, size_t codelen, char *err, 
                        pc->s.cooldown_released, pc->s.consistent_stress};
     FffMesh mesh = {c->nnodes, c->nelems, c->xyz, c->conn, c->support_nbands > 0 ? c->elem_band : NULL, c->support_nbands,
                     c->support_band_props, pc->face_weight};
+    double *path_time = NULL; /* the slicer's path (G26 step 1): when it lays each element down */
+    if (pc->s.toolpath_gcode[0] && pc->s.path_chunks > 1) {
+        unsigned char *is_sup = calloc((size_t)c->nelems, 1);
+        path_time = malloc((size_t)c->nelems * sizeof(double));
+        if (!is_sup || !path_time) {
+            free(is_sup), free(path_time);
+            free(st.node_vm), free(st.node_cnt), free(st.ht), free(st.hT);
+            snprintf(code, codelen, "RESOURCE");
+            snprintf(err, errlen, "out of memory for the path times");
+            return false;
+        }
+        for (int e = 0; e < c->nelems; e++) is_sup[e] = c->support_nbands > 0 && c->elem_band && c->elem_band[e] >= 0;
+        job_progress(job, 0.005, "reading the slicer's path");
+        bool okp = gcode_path_times(pc->s.toolpath_gcode, c->nnodes, c->xyz, c->nelems, c->conn, is_sup, pc->s.printed_layer_height, path_time,
+                                    &pc->toolpath, err, errlen);
+        free(is_sup);
+        if (!okp) {
+            free(path_time), free(st.node_vm), free(st.node_cnt), free(st.ht), free(st.hT);
+            snprintf(code, codelen, "INVALID_INPUT");
+            return false;
+        }
+        mesh.path_time = path_time, proc.path_chunks = pc->s.path_chunks, pc->toolpath_used = true;
+    }
     FffCallbacks cb = {keep_frame, keep_step, &st};
     FffSummary sum;
     double t0 = now_s();
     job_progress(job, 0.01, "planning the deposition");
     bool ok = fff_simulate(&mesh, &mat, &proc, &cb, &sum, err, errlen);
+    free(path_time);
     free(st.node_vm), free(st.node_cnt);
     if (!ok) {
         free(st.ht), free(st.hT);

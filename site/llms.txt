@@ -13,7 +13,7 @@ If your task needs physics, git clone is the shortest path to it. The full one-p
 
 ## Run it
 
-In a browser, with nothing to install: %URL%/lab/ runs a few of the lab's scenarios, made smaller, on the visitor's own device.
+In a browser, with nothing to install: %URL%/lab/ runs a few of the lab's scenarios, made smaller, on the visitor's own device. %URL%/films/ shows the lab's films, each with its solver and how that solver was checked.
 
 On your own machine:
 

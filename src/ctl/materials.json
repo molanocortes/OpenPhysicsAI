@@ -382,6 +382,18 @@
     "source": "Renishaw, RenAM 500 series material data sheet, Aluminium AlSi10Mg, part no. H-5800-6790-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/download/data-sheet-renam-500-series-aluminium-alsi10mg-material-data-sheet--138868?userLanguage=en (accessed 2026-09-27), page 5, as built: 283 +- 4 MPa (XY), 263 +- 8 MPa (Z)",
     "note": "Mean of XY and Z."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 283000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series material data sheet, Aluminium AlSi10Mg, part no. H-5800-6790-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/download/data-sheet-renam-500-series-aluminium-alsi10mg-material-data-sheet--138868?userLanguage=en (accessed 2026-09-27), page 5, as built: 283 +- 4 MPa (XY), 263 +- 8 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 263000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series material data sheet, Aluminium AlSi10Mg, part no. H-5800-6790-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/download/data-sheet-renam-500-series-aluminium-alsi10mg-material-data-sheet--138868?userLanguage=en (accessed 2026-09-27), page 5, as built: 283 +- 4 MPa (XY), 263 +- 8 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
+   },
    "hardening_modulus_pa": {
     "value": 2157600000.0,
     "provenance": "inferred",
@@ -435,6 +447,18 @@
     "provenance": "published",
     "source": "EOS GmbH, Material data sheet EOS Titanium Ti64 400W, 07.2022 (bound in the same PDF after the M290 06.2022 sheet; PDF pages 8 and 9), https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/titan/ti64/eos_ti64_9011-0014_9011-0039_m290_mds_06-22_en.pdf (accessed 2026-09-19), as built: Rp0.2 1140 +- 50 MPa (XY) and 1120 +- 80 MPa (Z)",
     "note": "Mean of XY and Z. Renishaw gives annealed values only (908 to 994 MPa)."
+   },
+   "yield_strength_along_layers_pa": {
+    "value": 1140000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS Titanium Ti64 400W, 07.2022 (bound in the same PDF after the M290 06.2022 sheet; PDF pages 8 and 9), https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/titan/ti64/eos_ti64_9011-0014_9011-0039_m290_mds_06-22_en.pdf (accessed 2026-09-19), as built: Rp0.2 1140 +- 50 MPa (XY) and 1120 +- 80 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 1120000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS Titanium Ti64 400W, 07.2022 (bound in the same PDF after the M290 06.2022 sheet; PDF pages 8 and 9), https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/titan/ti64/eos_ti64_9011-0014_9011-0039_m290_mds_06-22_en.pdf (accessed 2026-09-19), as built: Rp0.2 1140 +- 50 MPa (XY) and 1120 +- 80 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
    },
    "strength_pa": {
     "value": 1265000000.0,
@@ -543,6 +567,18 @@
     "provenance": "published",
     "source": "Renishaw, RenAM 500 series stainless steel 316L (1.4404) material data sheet, H-5800-6796-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-stainless-steel-316l-14404-material-data-sheet--138902 (accessed 2026-09-19), page 4, as built: 591 +- 3 MPa (XY), 532 +- 5 MPa (Z)",
     "note": "Mean of XY and Z. Range: Renishaw other sets 495 to 565 MPa; EOS 530 (XY) and 470 (Z) MPa."
+   },
+   "yield_strength_along_layers_pa": {
+    "value": 591000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series stainless steel 316L (1.4404) material data sheet, H-5800-6796-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-stainless-steel-316l-14404-material-data-sheet--138902 (accessed 2026-09-19), page 4, as built: 591 +- 3 MPa (XY), 532 +- 5 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 532000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series stainless steel 316L (1.4404) material data sheet, H-5800-6796-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-stainless-steel-316l-14404-material-data-sheet--138902 (accessed 2026-09-19), page 4, as built: 591 +- 3 MPa (XY), 532 +- 5 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
    },
    "strength_pa": {
     "value": 679500000.0,
@@ -715,6 +751,18 @@
     "source": "Renishaw, RenAM 500 series Inconel 718 material data sheet, H-5800-6794-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-718-material-data-sheet--139233 (accessed 2026-09-19), page 6, as built: 735 +- 6 MPa (XY), 632 +- 3 MPa (Z, meander)",
     "note": "Mean of XY and Z. Page 7 as built: 731 (XY), 588 (Z) MPa. EOS NickelAlloy IN718 data sheet 01.2023 (EOS M 290, 40 um, page 7), as manufactured: 800 (horizontal), 650 (vertical) MPa."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 735000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Inconel 718 material data sheet, H-5800-6794-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-718-material-data-sheet--139233 (accessed 2026-09-19), page 6, as built: 735 +- 6 MPa (XY), 632 +- 3 MPa (Z, meander)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 632000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Inconel 718 material data sheet, H-5800-6794-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-718-material-data-sheet--139233 (accessed 2026-09-19), page 6, as built: 735 +- 6 MPa (XY), 632 +- 3 MPa (Z, meander)",
+    "note": "the source's Z, meander specimens: loaded along the build direction"
+   },
    "strength_pa": {
     "value": 1026500000.0,
     "provenance": "published",
@@ -862,6 +910,18 @@
     "provenance": "published",
     "source": "Renishaw, RenAM 500 series Inconel 625 material data sheet, H-5800-6792-03-A, issued 09.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-625-material-data-sheet--139232 (accessed 2026-09-19), page 5, as built: 724 +- 8 MPa (XY), 618 +- 10 MPa (Z, meander)",
     "note": "Mean of XY and Z. Page 4 (30 um) Z: 585 MPa; page 6: 718 (XY), 639 (Z) MPa."
+   },
+   "yield_strength_along_layers_pa": {
+    "value": 724000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Inconel 625 material data sheet, H-5800-6792-03-A, issued 09.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-625-material-data-sheet--139232 (accessed 2026-09-19), page 5, as built: 724 +- 8 MPa (XY), 618 +- 10 MPa (Z, meander)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 618000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Inconel 625 material data sheet, H-5800-6792-03-A, issued 09.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-inconel-625-material-data-sheet--139232 (accessed 2026-09-19), page 5, as built: 724 +- 8 MPa (XY), 618 +- 10 MPa (Z, meander)",
+    "note": "the source's Z, meander specimens: loaded along the build direction"
    },
    "strength_pa": {
     "value": 999500000.0,
@@ -1023,6 +1083,18 @@
     "source": "EOS GmbH, EOS StainlessSteel 17-4PH IndustryLine material data sheet (EOS M 290), PDF pages 3 and 4, https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/stainlesssteel/material_datasheet_industryline_17-4ph_m290_en_screen.pdf (accessed 2026-09-19), as built: Rp0.2 mean 860.6 MPa (XY, n = 72) and 861.3 MPa (Z, n = 84)",
     "note": "Mean of XY and Z."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 860600000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, EOS StainlessSteel 17-4PH IndustryLine material data sheet (EOS M 290), PDF pages 3 and 4, https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/stainlesssteel/material_datasheet_industryline_17-4ph_m290_en_screen.pdf (accessed 2026-09-19), as built: Rp0.2 mean 860.6 MPa (XY, n = 72) and 861.3 MPa (Z, n = 84)",
+    "note": "the source's XY, n = 72 specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 861300000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, EOS StainlessSteel 17-4PH IndustryLine material data sheet (EOS M 290), PDF pages 3 and 4, https://www.eos.info/03_system-related-assets/material-related-contents/metal-materials-and-examples/metal-material-datasheet/stainlesssteel/material_datasheet_industryline_17-4ph_m290_en_screen.pdf (accessed 2026-09-19), as built: Rp0.2 mean 860.6 MPa (XY, n = 72) and 861.3 MPa (Z, n = 84)",
+    "note": "the source's Z, n = 84 specimens: loaded along the build direction"
+   },
    "strength_pa": {
     "value": 905100000.0,
     "provenance": "published",
@@ -1128,6 +1200,18 @@
     "source": "EOS GmbH, Material data sheet EOS MaragingSteel MS1/400W, TMS, WEIL / 05.2014, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2021/08/6-Maraging-Steel-MS1.pdf (accessed 2026-09-19), as built: Rp0.2 typ. 1100 +- 100 MPa (XY), 930 +- 150 MPa (Z)",
     "note": "Mean of XY and Z. Renishaw as built: 972 (XY), 882 to 902 (Z) MPa at 60 um; 822 MPa (Z) at 50 um; Renishaw, RenAM 500 series Maraging Steel M300 (1.2709) material data sheet, H-5800-6795-03-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-maraging-steel-m300-12709-material-data-sheet--139234 (accessed 2026-09-19)."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 1100000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS MaragingSteel MS1/400W, TMS, WEIL / 05.2014, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2021/08/6-Maraging-Steel-MS1.pdf (accessed 2026-09-19), as built: Rp0.2 typ. 1100 +- 100 MPa (XY), 930 +- 150 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 930000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS MaragingSteel MS1/400W, TMS, WEIL / 05.2014, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2021/08/6-Maraging-Steel-MS1.pdf (accessed 2026-09-19), as built: Rp0.2 typ. 1100 +- 100 MPa (XY), 930 +- 150 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
+   },
    "strength_pa": {
     "value": 1150000000.0,
     "provenance": "published",
@@ -1194,6 +1278,18 @@
     "provenance": "published",
     "source": "EOS GmbH, Material data sheet EOS CobaltChrome MP1, WEIL, JMK / 10.2011, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2018/05/EOS_CobaltChrome_MP1-Material-Data-Sheet.pdf (accessed 2026-09-19), as built: Rp0.2 1060 +- 100 MPa (XY), 800 +- 100 MPa (Z)",
     "note": "Mean of XY and Z. Renishaw as built Z: 689 MPa."
+   },
+   "yield_strength_along_layers_pa": {
+    "value": 1060000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS CobaltChrome MP1, WEIL, JMK / 10.2011, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2018/05/EOS_CobaltChrome_MP1-Material-Data-Sheet.pdf (accessed 2026-09-19), as built: Rp0.2 1060 +- 100 MPa (XY), 800 +- 100 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 800000000.0,
+    "provenance": "published",
+    "source": "EOS GmbH, Material data sheet EOS CobaltChrome MP1, WEIL, JMK / 10.2011, pages 3 to 5 (mirror of the EOS document), https://www.rapiddmls.com/wp-content/uploads/2018/05/EOS_CobaltChrome_MP1-Material-Data-Sheet.pdf (accessed 2026-09-19), as built: Rp0.2 1060 +- 100 MPa (XY), 800 +- 100 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
    },
    "strength_pa": {
     "value": 1275000000.0,
@@ -1359,6 +1455,18 @@
     "source": "Renishaw, RenAM 500 series Aluminium AlSi7Mg material data sheet, H-5800-6831-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-aluminium-alsi7mg-material-data-sheet-pdf--139238 (accessed 2026-09-19), page 4, as built: 280 +- 1 MPa (XY), 241 +- 2 MPa (Z)",
     "note": "Mean of XY and Z. Page 5: 262 (XY), 233 (Z) MPa."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 280000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Aluminium AlSi7Mg material data sheet, H-5800-6831-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-aluminium-alsi7mg-material-data-sheet-pdf--139238 (accessed 2026-09-19), page 4, as built: 280 +- 1 MPa (XY), 241 +- 2 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 241000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Aluminium AlSi7Mg material data sheet, H-5800-6831-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-aluminium-alsi7mg-material-data-sheet-pdf--139238 (accessed 2026-09-19), page 4, as built: 280 +- 1 MPa (XY), 241 +- 2 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
+   },
    "strength_pa": {
     "value": 435500000.0,
     "provenance": "published",
@@ -1432,6 +1540,18 @@
     "source": "Nikon SLM Solutions, Scalmalloy material data sheet MDS_Scalmalloy_2024-11.1_EN, pages 2 and 4 (SLM 280, parameter set Scalmalloy_SLM280_PREC_MBP3_V1, 30 um), https://nikon-slm-solutions.com/wp-content/uploads/2024/07/mds5143.pdf (accessed 2026-09-19), page 4, non-heat-treated, machined: Rp0.2 mean 325 MPa (vertical), 345 MPa (horizontal)",
     "note": "Mean of the two directions. Heat treated (ANN): 525 to 540 MPa."
    },
+   "yield_strength_along_layers_pa": {
+    "value": 345000000.0,
+    "provenance": "published",
+    "source": "Nikon SLM Solutions, Scalmalloy material data sheet MDS_Scalmalloy_2024-11.1_EN, pages 2 and 4 (SLM 280, parameter set Scalmalloy_SLM280_PREC_MBP3_V1, 30 um), https://nikon-slm-solutions.com/wp-content/uploads/2024/07/mds5143.pdf (accessed 2026-09-19), page 4, non-heat-treated, machined: Rp0.2 mean 325 MPa (vertical), 345 MPa (horizontal)",
+    "note": "the source's horizontal specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 325000000.0,
+    "provenance": "published",
+    "source": "Nikon SLM Solutions, Scalmalloy material data sheet MDS_Scalmalloy_2024-11.1_EN, pages 2 and 4 (SLM 280, parameter set Scalmalloy_SLM280_PREC_MBP3_V1, 30 um), https://nikon-slm-solutions.com/wp-content/uploads/2024/07/mds5143.pdf (accessed 2026-09-19), page 4, non-heat-treated, machined: Rp0.2 mean 325 MPa (vertical), 345 MPa (horizontal)",
+    "note": "the source's vertical specimens: loaded along the build direction"
+   },
    "strength_pa": {
     "value": 372500000.0,
     "provenance": "published",
@@ -1486,6 +1606,18 @@
     "provenance": "published",
     "source": "Renishaw, RenAM 500 series Copper CPCu material data sheet, H-5800-6861-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-copper-cpcu-material-data-sheet-pdf--139239 (accessed 2026-09-19), page 4 (30 um, CPCu_500S_B30_M_01_A), as built: 155 +- 3 MPa (XY), 123 +- 8 MPa (Z)",
     "note": "Mean of XY and Z. Heat treated (650 degC 4 h): 80 and 71 MPa."
+   },
+   "yield_strength_along_layers_pa": {
+    "value": 155000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Copper CPCu material data sheet, H-5800-6861-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-copper-cpcu-material-data-sheet-pdf--139239 (accessed 2026-09-19), page 4 (30 um, CPCu_500S_B30_M_01_A), as built: 155 +- 3 MPa (XY), 123 +- 8 MPa (Z)",
+    "note": "the source's XY specimens: loaded in the plane of the layers"
+   },
+   "yield_strength_across_layers_pa": {
+    "value": 123000000.0,
+    "provenance": "published",
+    "source": "Renishaw, RenAM 500 series Copper CPCu material data sheet, H-5800-6861-01-A, issued 08.2024, https://www.renishaw.com/resourcecentre/en/download/data-sheet-renam-500-series-copper-cpcu-material-data-sheet-pdf--139239 (accessed 2026-09-19), page 4 (30 um, CPCu_500S_B30_M_01_A), as built: 155 +- 3 MPa (XY), 123 +- 8 MPa (Z)",
+    "note": "the source's Z specimens: loaded along the build direction"
    },
    "strength_pa": {
     "value": 175500000.0,

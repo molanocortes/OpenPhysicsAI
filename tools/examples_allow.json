@@ -1,0 +1,11 @@
+{
+ "about": "Tracked lab scenarios that cannot start from the repository as it stands, by design, each with its reason and a substring of the refusal it gives. tools/examples_check.py --all-tracked still starts them: the refusal must contain the message, any other refusal fails, and an entry without a reason or naming no tracked lab scenario fails the run. A refusal that is a defect is fixed or opened as a task first, never only listed here (docs/release/GATES.md criterion (m)). An entry marked held_back names a scenario that .release-exclude keeps out of the public tree; in a tree without that file (the public tree) such an entry is skipped where its scenario is absent, and in this tree the mark must agree with .release-exclude both ways: a held-back scenario listed without the mark fails as well. Learned from the first run of 2026-11-07.",
+ "entries": [
+  {
+   "scenario": "docs/media/research/agent-application-trials/source/fuel_rod_tet.json",
+   "held_back": true,
+   "message": "cannot open 'cylinder.stl'",
+   "reason": "the fuel rod trial's check on the tetrahedral mesher (GOALS.md G24 step 4) reads cylinder.stl, which source/make_stl.py writes into the folder it is run from; the STL is not tracked. Generated first in a scratch folder (python3 make_stl.py), the scenario starts and is still computing after 5 s (2026-11-07)."
+  }
+ ]
+}

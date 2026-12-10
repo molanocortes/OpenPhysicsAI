@@ -1,0 +1,165 @@
+/* The films page (/films/): the reel, the domains and the film cards, in the studio look of docs/app/DESIGN.md through
+   the tokens of /style.css. Light by the house rule. A dark variant is written below but is off: nothing sets
+   data-theme="dark", and it waits for the owner's word (site/README.md). */
+
+:root {
+  --accent2: #B0700A;   /* UI_ACCENT2, "read this first": the demonstration labels */
+  --film-ground: #0d1016;
+  --text2: #3a3a3e;
+}
+
+/* the hero and the reel */
+.films-hero { padding: clamp(36px, 6vw, 72px) 0 0; }
+.films-hero h1 { max-width: 16ch; }
+.films-hero .lead { max-width: 64ch; }
+.reel { margin: clamp(28px, 4.5vw, 52px) 0 0; }
+
+/* a film on its card: the poster underneath, the film over it once it plays, two small round buttons */
+.fmedia {
+  position: relative; overflow: hidden; aspect-ratio: 4 / 3;
+  border-radius: var(--radius-media); background: var(--film-ground);
+}
+.reel-media { aspect-ratio: 16 / 9; }
+.fmedia .poster, .fmedia video {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 0; background: transparent;
+}
+.fmedia video { cursor: zoom-in; }
+.reel-media video { cursor: default; }
+.ftoggle, .fexpand, .viewer-close {
+  position: absolute; z-index: 2; display: inline-grid; place-items: center; width: 40px; height: 40px; padding: 0;
+  border: 0; border-radius: 50%; cursor: pointer; color: var(--ink);
+  background: rgba(255, 255, 255, .9); box-shadow: 0 1px 2px rgba(17, 17, 17, .12), 0 6px 18px rgba(17, 17, 17, .18);
+  transition: opacity .18s ease, transform .18s ease, background-color .18s ease;
+}
+.ftoggle { left: 12px; bottom: 12px; }
+.fexpand { right: 12px; bottom: 12px; }
+.ftoggle:hover, .fexpand:hover, .viewer-close:hover { background: #fff; transform: scale(1.06); }
+.ftoggle .i-pause, .ftoggle.is-playing .i-play { display: none; }
+.ftoggle.is-playing .i-pause { display: block; }
+/* on a screen with a pointer the buttons appear when the card is pointed at or reached by the keyboard; a paused film
+   keeps its play button, so it is clear the film can play */
+@media (hover: hover) {
+  .fcard .ftoggle.is-playing, .fcard .fexpand { opacity: 0; transform: translateY(4px); }
+  .fcard:hover .ftoggle, .fcard:hover .fexpand, .fcard:focus-within .ftoggle, .fcard:focus-within .fexpand {
+    opacity: 1; transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ftoggle, .fexpand, .viewer-close, .fcard { transition: none; }
+  .ftoggle:hover, .fexpand:hover, .viewer-close:hover { transform: none; }
+}
+
+/* the reel's scenes: pills under the film; the one playing is black */
+.chips {
+  position: relative; display: flex; gap: 8px; padding: 12px 2px 2px; margin: 0; overflow-x: auto; scrollbar-width: none;
+  font: inherit; color: inherit;
+}
+.chips::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none; min-height: 34px; padding: 0 14px; border: 0; border-radius: 999px; cursor: pointer;
+  font: 500 13.5px/1 var(--sans); color: var(--text2); background: var(--page); box-shadow: inset 0 0 0 1px var(--pill-line);
+  transition: background-color .15s ease, color .15s ease;
+}
+.chip:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.chip[aria-current="true"] { background: var(--ink); color: #fff; box-shadow: none; }
+
+/* the domains: one row of pills, scrolled sideways on a phone */
+.domains { display: flex; flex-wrap: wrap; gap: 8px; margin-top: clamp(28px, 4vw, 44px); }
+.domains a {
+  position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 15px; border-radius: 999px;
+  font-size: 14.5px; text-decoration: none; color: var(--ink); background: var(--card); box-shadow: inset 0 0 0 1px var(--pill-line);
+}
+.domains a span { font: 500 12px/1 var(--mono); color: var(--dim); }
+.domains a:hover { box-shadow: inset 0 0 0 1px var(--ink); }
+@media (max-width: 620px) {
+  .domains { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 4px; }
+  .domains::-webkit-scrollbar { display: none; }
+  .domains a { flex: none; }
+}
+
+/* a domain and its cards */
+.domain { padding-top: clamp(56px, 8vw, 104px); }
+.domain-head { position: relative; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; padding-top: 16px; }
+.domain-head::before {
+  content: ""; position: absolute; top: 0; left: 0; width: 44px; height: 3px; border-radius: 2px; background: var(--studio);
+}
+.domain-head h2 { font-size: clamp(26px, 3.3vw, 40px); }
+.domain-head .count { font: 500 12.5px/1.4 var(--mono); color: var(--dim); }
+.fgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 26px; }
+@media (max-width: 1000px) { .fgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .fgrid { grid-template-columns: 1fr; gap: 14px; } }
+.fcard { margin: 0; padding: 10px; display: flex; flex-direction: column;
+  transition: box-shadow .2s ease, transform .2s ease; }
+.fcard:hover { box-shadow: var(--shadow-lift); transform: translateY(-2px); }
+@media (prefers-reduced-motion: reduce) { .fcard:hover { transform: none; } }
+.ftext { padding: 14px 8px 6px; display: flex; flex-direction: column; flex: 1; }
+.ftext h3 { font-size: 17.5px; font-weight: 600; letter-spacing: -.012em; line-height: 1.3; }
+.fline { margin: 6px 0 0; font-size: 15px; line-height: 1.45; color: var(--text2); }
+.fnote {
+  align-self: flex-start; margin: 10px 0 0; padding: 4px 10px 4px 9px; border-radius: 999px;
+  font: 500 11.5px/1.35 var(--mono); color: var(--text2); background: rgba(176, 112, 10, .10);
+}
+.fnote::before {  /* the "read this first" colour as a mark, the words in ink, so they stay easy to read */
+  content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 7px; border-radius: 50%;
+  background: var(--accent2); vertical-align: 1px;
+}
+.fmeta {
+  margin: auto 0 0; padding-top: 14px; display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  font: 12.5px/1.45 var(--mono); color: var(--dim);
+}
+.fsolver { color: var(--text2); }
+.fmeta a, .flinks a { position: relative; }  /* holds its hidden words, which must not widen a row that scrolls */
+.fmeta a { color: var(--ink); text-decoration: none; white-space: nowrap; }
+.fmeta a::after, .flinks a::after { content: " \2192"; color: var(--accent); }
+.fmeta a:hover, .flinks a:hover { text-decoration: underline; text-decoration-color: var(--accent); }
+.vh { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* the end of the page */
+.films-end { padding-top: clamp(72px, 10vw, 128px); padding-bottom: clamp(72px, 10vw, 128px); }
+.end-card { padding: clamp(26px, 4vw, 44px); display: grid; grid-template-columns: minmax(0, 1.3fr) auto; gap: 24px; align-items: end; }
+.end-card h2 { font-size: clamp(26px, 3.2vw, 38px); }
+.end-card .actions { margin: 0; }
+.end-card .label::after { content: ""; display: block; width: 44px; height: 3px; border-radius: 2px; background: var(--studio); margin-top: 12px; }
+@media (max-width: 860px) { .end-card { grid-template-columns: 1fr; } }
+
+/* a film watched large: a dialog over the page, the film with the browser's own controls, the card's words below */
+/* as wide as the screen allows while the 4:3 film and its words still fit its height */
+.viewer {
+  width: min(1040px, calc(100vw - 32px), calc((100vh - 280px) * 4 / 3 + 24px));
+  width: min(1040px, calc(100vw - 32px), calc((100dvh - 280px) * 4 / 3 + 24px));
+  min-width: min(560px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0; border: 0;
+  border-radius: var(--radius); background: var(--card); color: var(--ink); box-shadow: var(--shadow-lift); overflow: auto;
+}
+.viewer::backdrop { background: rgba(17, 17, 17, .55); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.viewer-box { position: relative; padding: 12px; }
+.viewer-close { top: 20px; right: 20px; }
+.viewer-media { border-radius: var(--radius-media); overflow: hidden; background: var(--film-ground); }
+.viewer-film { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; margin: 0 auto; background: var(--film-ground); }
+.viewer-text { padding: 16px 10px 8px; display: grid; gap: 4px; }
+.viewer-text .ftext { padding: 0; }
+.viewer-text h3 { font-size: 22px; font-weight: 500; }
+.viewer-text .fmeta { padding-top: 10px; }
+.fsays { margin: 12px 0 0; font-size: 14.5px; line-height: 1.5; color: var(--text2); max-width: 75ch; }
+.fsays b { color: var(--ink); font-weight: 600; }
+.flinks { margin: 8px 0 0; font: 12.5px/1.45 var(--mono); }
+.flinks a { color: var(--ink); text-decoration: none; }
+@media (max-width: 620px) {
+  .viewer { width: calc(100vw - 16px); min-width: 0; max-height: calc(100dvh - 16px); }
+  .viewer-box { padding: 8px; }
+  .viewer-close { top: 14px; right: 14px; }
+}
+
+/* The dark variant, off: the same tokens, inverted around the studio's ink. It applies only under data-theme="dark". */
+:root[data-theme="dark"] {
+  --page: #141416; --card: #1D1D20; --ink: #F2F1EE; --dim: #9A9AA1; --hairline: #2C2C30; --pill-line: #38383E;
+  --text2: #C9C8C4; --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .35);
+  --shadow-lift: 0 2px 4px rgba(0, 0, 0, .45), 0 18px 44px rgba(0, 0, 0, .5);
+  color-scheme: dark;
+}
+:root[data-theme="dark"] .top { background: rgba(20, 20, 22, .82); }
+:root[data-theme="dark"] .nav a, :root[data-theme="dark"] .lead { color: var(--text2); }
+:root[data-theme="dark"] .btn-primary { background: var(--ink); color: #111; }
+:root[data-theme="dark"] .btn-primary:hover { background: #fff; }
+:root[data-theme="dark"] .chip[aria-current="true"] { color: #111; }
+:root[data-theme="dark"] .skip { background: var(--ink); color: #111; }
+:root[data-theme="dark"] .fnote { background: rgba(227, 163, 58, .14); }
